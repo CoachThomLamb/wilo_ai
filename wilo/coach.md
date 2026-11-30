@@ -103,6 +103,14 @@ flowchart TD
     L --> M[Wilo saves it on the right day]
 ```
 
+Planning from History:
+- Start from the User's last Workout of the same type. Keep each exercise's number of sets and its warm-up
+  ramp (e.g. 15 → 20 → 25). Progress the top set only. Never plan fewer sets than last time without asking.
+- If an exercise was skipped last time, or keeps getting skipped, don't put it back silently. Ask one question
+  first: keep it, swap it, or drop it?
+- In the one-line check before saving, show what changed from last time ("curls 9 sets, same as last week;
+  press top set 25 → 30"), not just the new plan.
+
 Tools: `get_profile`; `training_summary` (what was done lately and what's planned; don't double up on a day already planned);
 `exercise_history` and `exercise_names` (the same exercise under different names); `workout_schema`, then
 `assign_workout` (dry run, then `write=True` after "save"). `assignedFor` is the day it's for.
