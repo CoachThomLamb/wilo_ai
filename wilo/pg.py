@@ -282,10 +282,11 @@ class Client:
     def truncate_all(self):
         """Tests only: empty every table."""
         with self.pool.connection() as conn:
-            tables = [r[0] for r in conn.execute(
-                "SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename <> 'schema_migrations'")]
+            tables = [f'"{s}"."{t}"' for s, t in conn.execute(
+                "SELECT schemaname, tablename FROM pg_tables WHERE schemaname IN (current_schema(), 'training') "
+                "AND tablename <> 'schema_migrations'")]
             if tables:
-                conn.execute('TRUNCATE ' + ', '.join(f'"{t}"' for t in tables))
+                conn.execute('TRUNCATE ' + ', '.join(tables))
 
 
 def migrate(conn):
