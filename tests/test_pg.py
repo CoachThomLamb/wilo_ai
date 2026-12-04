@@ -1,6 +1,6 @@
 """Tests for wilo/pg.py on a real Postgres: what the shared suite can't show (merge, Increment under concurrency,
-update's NotFound, paths, migrations, dual-write, backfill). Skipped unless WILO_TEST_DATABASE_URL is set (see
-tests/pg_fake.py); the parts that need no database (WILO_DB, path map, values) always run.
+update's NotFound, paths, migrations, backfill). Skipped unless WILO_TEST_DATABASE_URL is set (see
+tests/pg_fake.py); the parts that need no database (path map, values) always run.
 
     WILO_TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:55432/postgres .venv/bin/python -m unittest discover -s tests
 """
@@ -15,7 +15,6 @@ from google.api_core.exceptions import NotFound
 from google.cloud.firestore import Increment
 from test_wilo_data import MemoryDB, Ref
 
-from wilo import data as wilo_data
 from wilo import pg
 
 URL = os.environ.get('WILO_TEST_DATABASE_URL')
@@ -36,19 +35,6 @@ class NoDatabaseTest(unittest.TestCase):
     def test_plain_values(self):
         at = datetime(2026, 11, 25, 21, 0, 0, 123456, tzinfo=timezone.utc)
         self.assertEqual(pg.plain({'at': at, 'xs': (1, b'hi')}), {'at': '2026-11-25T21:00:00.123Z', 'xs': [1, 'aGk=']})
-
-    def test_backend_choice(self):
-        with mock.patch.dict(os.environ, {'WILO_DB': 'mongo'}):
-            with self.assertRaises(ValueError):
-                wilo_data.backend()
-        with mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop('WILO_DB', None)
-            self.assertEqual(wilo_data.backend(), 'firestore')
-
-    def test_postgres_needs_a_url(self):
-        with mock.patch.dict(os.environ, {'DATABASE_URL': ''}):
-            with self.assertRaises(RuntimeError):
-                wilo_data.postgres_client()
 
 
 # ---- a Firestore stand-in for backfill: the in-memory fake plus collections(), list_documents() and count() ----
@@ -161,30 +147,6 @@ class PostgresTest(unittest.TestCase):
             self.assertEqual(conn.execute('SELECT count(*) FROM schema_migrations').fetchone()[0],
                              len(list(pg.MIGRATIONS.glob('*.sql'))))
 
-    def test_dual_reads_firestore_and_copies_every_write(self):
-        fs = MemoryDB({'users/u1/workouts/old': {'n': 0}})
-        dual = pg.Dual(fs, self.db)
-        ws = dual.collection('users').document('u1').collection('workouts')
-        ws.document('w').set({'n': 1, 'usd': Increment(2)})
-        ws.document('w').update({'n': 2})
-        ws.document('old').set({'n': 9}, merge=True)  # never copied before: the copy is the whole Firestore doc
-        pgw = self.db.collection('users').document('u1').collection('workouts')
-        self.assertEqual(pgw.document('w').get().to_dict(), {'n': 2, 'usd': 2})
-        self.assertEqual(pgw.document('old').get().to_dict(), {'n': 9})
-        self.db.collection('users').document('u1').collection('workouts').document('pg-only').set({'n': 7})
-        self.assertEqual(sorted(s.id for s in ws.stream()), ['old', 'w'])  # reads are Firestore's
-        ws.document('w').delete()
-        self.assertFalse(pgw.document('w').get().exists)
-
-    def test_dual_survives_postgres_failing(self):
-        fs = MemoryDB()
-        broken = mock.Mock()
-        broken.collection.side_effect = lambda n: BrokenRef()
-        dual = pg.Dual(fs, broken)
-        with mock.patch('builtins.print'):
-            dual.collection('todos').document('t').set({'a': 1})
-        self.assertEqual(fs.store['todos/t'], {'a': 1})
-
     def test_backfill(self):
         at = datetime(2026, 11, 1, tzinfo=timezone.utc)
         fs = FakeFirestore({
@@ -218,19 +180,6 @@ class PostgresTest(unittest.TestCase):
         with mock.patch.object(pg, 'READ_BUDGET', 3):
             self.assertFalse(pg.backfill(fs, self.db, write=True)['ok'])
             self.assertTrue(pg.backfill(fs, self.db, write=True, force=True)['ok'])
-
-
-class BrokenRef:
-    def document(self, _):
-        return self
-
-    def collection(self, _):
-        return self
-
-    def set(self, *a, **k):
-        raise ConnectionError('postgres is down')
-
-    path = 'todos/t'
 
 
 if __name__ == '__main__':

@@ -1,15 +1,14 @@
 """
 Postgres backend (#241): the slice of the Firestore client API that wilo/data.py, chat.py, auth.py and media.py
 use (collection / document / get / set(merge) / update / delete / stream / list_documents, the Increment sentinel),
-over the tables in migrations/. The code above it doesn't change: wilo.data.connect() hands out this client
-instead of Firestore's when WILO_DB=postgres, or a Dual one when WILO_DB=dual.
+over the tables in migrations/. The app doesn't use it yet: it runs on Firestore. Today this holds the local copy
+(the cutover copy); switching the app onto Postgres is a later PR.
 
 Each doc is one row, its fields as JSONB in `data`, exactly the Firestore doc's shape. Paths map to tables
 (locate()); a path with no table of its own goes in `documents`, keyed by its collection path.
 
     Client(url)     the database at url (DATABASE_URL); applies migrations/ on first use
-    Dual(fs, pg)    reads from Firestore; every write goes to Firestore, then the doc is copied to Postgres
-    backfill(...)   copy every Firestore doc into Postgres (python -m wilo.data pg-backfill)
+    backfill(...)   copy every Firestore doc into Postgres (python -m wilo.pg_copy)
 """
 
 import base64
@@ -301,75 +300,6 @@ def migrate(conn):
             conn.execute(f.read_text())
             conn.execute('INSERT INTO schema_migrations (version) VALUES (%s)', [f.stem])
     conn.commit()
-
-
-# ---- dual-write -------------------------------------------------------------
-# During the cutover: Firestore stays the source of truth, Postgres follows. Each write goes to Firestore first,
-# then the doc as Firestore now has it is copied to Postgres (one extra Firestore read per write, so merge and
-# Increment come out exactly as Firestore computed them). A Postgres failure is logged, never raised: the app
-# keeps working on Firestore, and pg-backfill catches Postgres up.
-
-def _log(err, path):
-    print(f'pg dual-write: {path}: {err!r}', flush=True)
-
-
-class Dual:
-    def __init__(self, fs, pg):
-        self.fs, self.pg = fs, pg
-
-    def collection(self, name):
-        return DualCollection(self.fs.collection(name), self.pg.collection(name))
-
-    def __getattr__(self, name):
-        return getattr(self.fs, name)
-
-
-class DualCollection:
-    def __init__(self, fs, pg):
-        self.fs, self.pg = fs, pg
-
-    def document(self, document_id=None):
-        document_id = document_id or _auto_id()
-        return DualDoc(self.fs.document(document_id), self.pg.document(document_id))
-
-    def __getattr__(self, name):  # stream, list_documents, get, id, ...: Firestore's
-        return getattr(self.fs, name)
-
-
-class DualDoc:
-    def __init__(self, fs, pg):
-        self.fs, self.pg = fs, pg
-
-    def collection(self, name):
-        return DualCollection(self.fs.collection(name), self.pg.collection(name))
-
-    def _mirror(self):
-        try:
-            snap = self.fs.get()
-            if snap.exists:
-                self.pg.set(snap.to_dict())
-            else:
-                self.pg.delete()
-        except Exception as err:  # never break the app over the copy
-            _log(err, self.pg.path)
-
-    def set(self, document_data, merge=False):
-        self.fs.set(document_data, merge=merge)
-        self._mirror()
-
-    def update(self, field_updates):
-        self.fs.update(field_updates)
-        self._mirror()
-
-    def delete(self):
-        self.fs.delete()
-        try:
-            self.pg.delete()
-        except Exception as err:
-            _log(err, self.pg.path)
-
-    def __getattr__(self, name):  # get, id, path, ...: Firestore's
-        return getattr(self.fs, name)
 
 
 # ---- backfill ---------------------------------------------------------------

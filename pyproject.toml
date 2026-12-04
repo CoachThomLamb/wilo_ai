@@ -9,9 +9,11 @@ dependencies = [
     "firebase-admin",
     "jsonschema",
     "mcp",
-    "psycopg[binary]",
-    "psycopg-pool",
 ]
+
+[project.optional-dependencies]
+# The local Postgres copy (#241). Not installed on Render: the app doesn't use Postgres yet.
+pg = ["psycopg[binary]", "psycopg-pool"]
 
 [build-system]
 requires = ["setuptools>=68"]
