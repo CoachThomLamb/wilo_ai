@@ -57,6 +57,7 @@ flowchart LR
 | **Repo** `CoachThomLamb/wilo_ai` | All code, docs, rules | GitHub (**public**) | `main` | — | $0 |
 | **Pages** `fe/` (`landing.html`, `index.html`, `day.html`, `week.html`, `chat.js`, `auth.js`) | Plain HTML pages: the landing page (signed-out visitors), the tracker (opens the next unfinished workout, ‹ › through done and planned ones, log sets, Finish), the Day page, the Week page (appointments) and the coach chat. Sign-in required except the landing page | Firebase Hosting `https://hiwilo.com` and `https://wilo2-1ee44.web.app` | `firebase.json` | GitHub Action on merge to `main`; PRs deploy to one fixed preview channel `dev` (#115) | $0 (Spark) |
 | **Firestore** database `wilo` | All workout data, todos, coach profiles + sign-in tokens | GCP `northamerica-northeast2` (Toronto) | `firestore.rules`, `config/wilo.json` | Rules: **manually** with `firebase deploy --only firestore:rules` (last 2026-10-12) | $0 (free quota) |
+| **Postgres** (#241, local only) | The database that will replace Firestore. Real training tables in the `training` schema (`migrations/002_training.sql`, `wilo/training.py`, loader `wilo/training_load.py`), plus a JSON copy of every Firestore doc (`migrations/001_init.sql`, `wilo/pg.py`). **The app doesn't use it yet**: it runs on Firestore; switching is a later PR. See [§5.3c](#53c-local-postgres-copy-241). Backups: `scripts/pg_backup.sh` (`pg_dump` to `~/Documents/wilo-backups/`) | Thom's laptop, docker container `wilo-pg` | `scripts/pg_local.sh` | `scripts/pg_local.sh copy --write` then `load` | $0 |
 | **Firebase Auth** | Google sign-in, one uid per person | Firebase project `wilo2-1ee44` | Console only (provider: Google; authorized domains) | Console | $0 |
 | **Data engine** `wilo/data.py` | All Firestore logic + CLI | Repo (runs wherever it's imported) | `config/wilo.json`, `schema/workout.schema.json` | With the connector | — |
 | **Connector** `wilo/mcp_server.py` + `wilo/auth.py` + `wilo/login.html` + `wilo/chat.py` | MCP server: 16 tools + OAuth sign-in, plus `/chat`: the tracker's coach chat (Claude API over the same tools, plus the chat-only `offer_choices` tool that shows tap-to-answer buttons, #246) | Render web service `wilo-connector` → `https://wilo-connector.onrender.com/mcp` | `Dockerfile`; env + secret file **in the Render dashboard** | Render auto-deploys every commit to `main` | $0 (sleeps after 15 min) |
@@ -190,6 +191,32 @@ The code-level guide for the connector is [`mcp-server-and-connector-guide.md`](
 - The phone uploads straight to B2 with a 10-minute signed PUT from `/media/upload`; `/media/done` checks the size (deletes oversized files); `/media/urls` signs 1-hour links to watch. See `wilo/media.py`.
 - CORS is a **B2 native** rule (`wiloApp`): GET/HEAD/PUT from `wilo2-1ee44.web.app`, `.firebaseapp.com`, `wilo2-1ee44--*.web.app` and `localhost:8001`. The S3 API can't change it while native rules exist; use `b2_update_bucket`.
 - Rebuild: create the bucket and key in the Backblaze console, set the CORS rule, set the env. Files are not backed up.
+
+### 5.3c Local Postgres copy (#241)
+
+A copy of the data on the laptop, in a docker container called `wilo-pg` (Postgres 17, only reachable from the
+laptop at 127.0.0.1:5432). The data stays in the docker volume `wilo-pgdata` when the container stops. The
+password is only in the container's settings, never in the repo; the script reads it from there.
+
+Two layers sit side by side in it:
+- **The JSON copy:** one row per Firestore doc (`public.workouts`, `public.chat_threads`, ...). Chat, days,
+  todos and everything else stays here.
+- **The training tables** (schema `training`): `workouts`, `workout_exercises`, `sets` (plan and what was done
+  on the same row), `edits` (one line for every change, whoever made it), `lifts`, `lift_groups`, `lift_names`,
+  and the `records` view (personal records, worked out from the sets each time). Only `wilo/training.py`'s
+  `write()` changes them, and it logs each change in `edits` in the same step.
+
+Steps:
+1. Start it: `scripts/pg_local.sh start` (the first time this makes the container).
+2. Fill the JSON copy (only when it's empty or old; it costs Firestore reads, so Thom OKs it first):
+   `scripts/pg_local.sh copy` (dry run: counts docs and the reads it will cost), then `scripts/pg_local.sh copy --write`.
+   Needs the Postgres extras once: `.venv/bin/pip install -e '.[pg]'`.
+3. Build the training tables: `scripts/pg_local.sh load`. It applies `migrations/`, rebuilds the training
+   tables from the JSON copy (Postgres only, no Firestore), and prints counts in vs out per source (wilo, hevy,
+   notebook). If a count doesn't match it says so loudly and changes nothing. Safe to run again: each run
+   rebuilds from scratch. The lift catalog and name links are kept.
+4. Look around: `scripts/pg_local.sh psql`, then e.g. `\dt training.*` or
+   `SELECT * FROM training.records LIMIT 20;`.
 
 ### 5.4 Python package `wilo/`
 - `pyproject.toml`: Python ≥ 3.12; dependencies `firebase-admin`, `jsonschema`, `mcp` are **unpinned**. **The code needs MCP SDK v2** (`MCPServer`). Working versions on 2026-10-09: Python 3.14.7, `mcp` 2.3.0, `firebase-admin` 7.7.0, `google-cloud-firestore` 2.31.0, `jsonschema` 4.26.0, `starlette` 1.7.0, `uvicorn` 0.54.0, `pydantic` 2.13.5.
