@@ -11,6 +11,7 @@ handed to the tools through mcp_server.CHAT_UID.
                   "screen": <optional: the workout on the tracker's screen, see screen_line>}
               →  {"chatId": "...", "reply": "...", "tools": ["recent_workouts", ...],
                   "choices": ["Yes", "No"] (only when the coach called offer_choices: the tracker shows buttons, #246)}
+             A message that is a tap on an option carrying an action runs that action with no Claude call (#254).
 
 Who may use it: WILO_CHAT_UIDS (comma-separated), default the uid in config/wilo.json. It spends our API key,
 so it is not open to every Google account that can sign in. Each user also has a daily cap (WILO_CHAT_DAILY_LIMIT).
@@ -22,7 +23,8 @@ Storage (server only; browsers are denied everything outside users/{uid} by fire
                                         included, go back to the API byte for byte.
     chat_threads/{chatId}/usage/{at}    uid, at, calls: one per model call (model, stop, usage as the API reports
                                         it, tools called). Every request, refusals included (#143: the real
-                                        token counts; scripts/token-cost/usage_report.py adds them up).
+                                        token counts; scripts/token-cost/usage_report.py adds them up). A tap that
+                                        ran its action without Claude (#254) has no calls and direct: the tool.
     chat_usage/{uid}_{date}             count: requests today
     chat_spend/{uid}                    usd: what this user's chat has cost in total (for the spend cap)
     chat_feedback/{chatId}              uid, chatId, rating (bad|good|great), note?, at: "How's Wilo doing?"
@@ -95,6 +97,24 @@ CHOICES_TOOL = {
                         'minItems': 2, 'maxItems': MAX_CHOICES,
                         'description': 'The button labels, in order, e.g. ["Yes", "No"].'},
             'question': {'type': 'string', 'description': 'Shown as your message if you wrote no text with it.'},
+            'actions': {
+                'type': 'array', 'maxItems': MAX_CHOICES,
+                'description': ('Optional. A tool call to make when an option is tapped, exactly as you would make it '
+                                'after the tap (with write: true for a change). The server makes it straight away, '
+                                'without another turn from you, and shows `done` as your reply. The result of this '
+                                'offer_choices call then tells you what was tapped, what ran and what it returned. If '
+                                'the call fails, you get the error and the turn is yours.'),
+                'items': {
+                    'type': 'object',
+                    'properties': {
+                        'option': {'type': 'string', 'description': 'One of the labels in options.'},
+                        'tool': {'type': 'string', 'description': 'The tool to call, e.g. change_workout.'},
+                        'input': {'type': 'object', 'description': "The tool's input."},
+                        'done': {'type': 'string', 'description': 'Your reply once it has worked, e.g. "Moved to Friday."'},
+                    },
+                    'required': ['option', 'tool', 'input', 'done'],
+                },
+            },
         },
         'required': ['options'],
     },
@@ -152,6 +172,62 @@ def clean_choices(args):
     if not MAX_CHOICES >= len(opts) >= 2 or not all(0 < len(o) <= MAX_CHOICE for o in opts) or len(set(opts)) < len(opts):
         return None
     return opts
+
+
+def clean_actions(args, options, tool_names=None):
+    """offer_choices' actions → {option: {tool, input, done}} ({} when there are none), or None if any is bad: an
+    option that isn't one of the labels or has two actions, a tool that isn't a connector tool, no done line."""
+    acts = args.get('actions') if isinstance(args, dict) else None
+    if acts is None:
+        return {}
+    if not isinstance(acts, list) or not options:
+        return None
+    out = {}
+    for a in acts:
+        if not isinstance(a, dict):
+            return None
+        option = ' '.join(str(a.get('option', '')).split())
+        tool, inp, done = a.get('tool'), a.get('input'), a.get('done')
+        if (option not in options or option in out or not isinstance(tool, str) or tool == CHOICES
+                or (tool_names is not None and tool not in tool_names) or not isinstance(inp, dict)
+                or not isinstance(done, str) or not done.strip()):
+            return None
+        out[option] = {'tool': tool, 'input': inp, 'done': ' '.join(done.split())}
+    return out
+
+
+BAD_CHOICES = (f'options must be 2-{MAX_CHOICES} distinct labels, each up to {MAX_CHOICE} characters; each action '
+               'needs one of those options (one action per option), a tool you have, an input object and a done line')
+
+
+def offer(args, tool_names):
+    """The labels to show, or None if the options or their actions are bad (the error goes back to Claude)."""
+    options = clean_choices(args)
+    return options if options and clean_actions(args, options, tool_names) is not None else None
+
+
+def tapped(history, message):
+    """(tool_use id, option, action) when the message is a tap on an option that carries an action (#254): the last
+    stored message is Wilo's offer_choices alone and the message is exactly one of its labels. Else None."""
+    last = history[-1] if history else None
+    if not last or last['role'] != 'assistant' or not isinstance(last['content'], list):
+        return None
+    uses = [b for b in last['content'] if b.get('type') == 'tool_use']
+    if len(uses) != 1 or uses[0]['name'] != CHOICES:
+        return None
+    options = clean_choices(uses[0]['input'])
+    action = (clean_actions(uses[0]['input'], options) or {}).get(' '.join(message.split()))
+    return (uses[0]['id'], ' '.join(message.split()), action) if action else None
+
+
+def took(result):
+    """Did a tool call do what a tap promised? Tools report a refusal as ok: false, and a change made without
+    write: true is only a dry run, so either means the done line would be untrue."""
+    try:
+        out = json.loads(result)
+    except ValueError:
+        return True
+    return not (isinstance(out, dict) and (out.get('ok') is False or out.get('dryRun') is True))
 
 
 def pending_results(history):
@@ -250,16 +326,36 @@ def reply_text(content):
     return '\n\n'.join(b['text'] for b in content if b.get('type') == 'text' and b.get('text')).strip()
 
 
-async def turn(ctx, history, message):
+async def turn(ctx, history, message, line=''):
     """Run one user message through Claude and the tools. Returns (new messages to store, reply, tools used, calls:
     each model call's usage, choices: offer_choices' buttons or None). A refusal stores no messages, so the
-    declined exchange never goes back to the API.
+    declined exchange never goes back to the API. line: the tracker's screen line, put in front of the message.
 
     offer_choices alone in a response ends the turn there, without a second model call: its tool result is owed and
-    goes in front of the user's next message (pending_results), so stored turns stay valid and unchanged."""
+    goes in front of the user's next message (pending_results), so stored turns stay valid and unchanged.
+
+    A tap on an option that carries an action (#254) makes that tool call here, with no model call: the owed tool
+    result says what ran and what it returned, and the action's done line is Wilo's reply. If the call fails, the
+    turn goes to Claude as usual, with the error in that tool result."""
     owed = pending_results(history)
-    new = [{'role': 'user', 'content': owed + [{'type': 'text', 'text': message}] if owed else message}]
     used, replies, calls, choices = [], [], [], None
+    tap = tapped(history, message)
+    if tap:
+        use_id, option, action = tap
+        result, failed = await run_tool(action['tool'], action['input'])
+        failed = failed or not took(result)
+        used.append(action['tool'])
+        ran = f"{action['tool']} {json.dumps(action['input'], ensure_ascii=False)}"
+        owed = [{'type': 'tool_result', 'tool_use_id': use_id, 'is_error': failed,
+                 'content': (f'The user tapped "{option}". Its action failed, so the turn is yours. Ran {ran}: {result}'
+                             if failed else f'The user tapped "{option}". Its action ran without you: {ran} returned '
+                             f'{result}. Your done line was shown as your reply.')}]
+        if not failed:
+            return ([{'role': 'user', 'content': owed + [{'type': 'text', 'text': message}]},
+                     {'role': 'assistant', 'content': [{'type': 'text', 'text': action['done']}]}],
+                    action['done'], used, calls, None)
+    message = f'{line}\n{message}' if line else message
+    new = [{'role': 'user', 'content': owed + [{'type': 'text', 'text': message}] if owed else message}]
     for _ in range(MAX_STEPS):
         resp = await client().beta.messages.create(
             model=MODEL, max_tokens=16000, betas=BETAS, fallbacks='default',
@@ -278,7 +374,8 @@ async def turn(ctx, history, message):
         if resp.stop_reason != 'tool_use':
             break
         uses = [b for b in content if b['type'] == 'tool_use']
-        offered = [clean_choices(b['input']) for b in uses if b['name'] == CHOICES]
+        names = {t['name'] for t in await tools()}
+        offered = [offer(b['input'], names) for b in uses if b['name'] == CHOICES]
         if uses and len(offered) == len(uses) and all(offered):
             used.append(CHOICES)
             choices = offered[-1]
@@ -290,10 +387,9 @@ async def turn(ctx, history, message):
         for block in uses:
             used.append(block['name'])
             if block['name'] == CHOICES:
-                opts = clean_choices(block['input'])
+                opts = offer(block['input'], names)
                 choices = opts or choices
-                text, failed = (CHOICES_SHOWN, False) if opts else (
-                    f'options must be 2-{MAX_CHOICES} distinct labels, each up to {MAX_CHOICE} characters', True)
+                text, failed = (CHOICES_SHOWN, False) if opts else (BAD_CHOICES, True)
             else:
                 text, failed = await run_tool(block['name'], block['input'])
             results.append({'type': 'tool_result', 'tool_use_id': block['id'], 'content': text, 'is_error': failed})
@@ -403,14 +499,19 @@ def add_chat_routes(s):
         line = screen_line(body.get('screen'))
         reset = srv.CHAT_UID.set(uid)
         try:
-            new, reply, used, calls, choices = await turn(ctx, history, f'{line}\n{message.strip()}' if line else message.strip())
+            new, reply, used, calls, choices = await turn(ctx, history, message.strip(), line)
         except anthropic.APIError as err:
             print(f'chat: API error {err!r}', flush=True)
             return fail(502, 'the coach is unavailable right now; try again in a minute')
         finally:
             srv.CHAT_UID.reset(reset)
-        ref.collection('usage').document(now.isoformat()).set({'uid': uid, 'at': now.isoformat(), 'calls': calls})
-        if capped:
+        # A tap that ran its action without Claude (#254) is saved with no calls and the tool it ran, so the usage
+        # report can count the model calls the confirm chips saved.
+        usage = {'uid': uid, 'at': now.isoformat(), 'calls': calls}
+        if new and not calls:
+            usage['direct'] = used[0]
+        ref.collection('usage').document(now.isoformat()).set(usage)
+        if capped and calls:
             add_spend(db, uid, calls, now)
         if new:
             n = len(list(ref.collection('turns').stream())) + 1

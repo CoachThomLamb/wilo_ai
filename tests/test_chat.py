@@ -210,6 +210,109 @@ class ChatTest(unittest.TestCase):
                     {'options': ['Yes', 3]}):
             self.assertIsNone(chat.clean_choices(bad), bad)
 
+    # ---- confirm chips: a tap that runs its action without Claude (#254) ----
+
+    SAVE = {'options': ['Save it', 'Change something'], 'question': 'Add the todo?',
+            'actions': [{'option': 'Save it', 'tool': 'add_todo', 'input': {'text': 'Buy chalk'}, 'done': 'Added.'}]}
+
+    def offered(self, args=None):
+        fake = self.claude(message('tool_use', tool_use(chat.CHOICES, args or self.SAVE, id='c1')))
+        r = self.post({'message': 'remind me to buy chalk'}).json()
+        self.assertEqual(len(fake.requests), 1)
+        return r
+
+    def todos(self):
+        return [v['text'] for k, v in self.db.store.items() if f'users/{ME}/todos/' in k]
+
+    def test_a_tap_on_an_action_runs_it_with_no_model_call(self):
+        chat_id = self.offered()['chatId']
+        spent = self.db.store[f'chat_spend/{ME}']['usd']
+        fake = self.claude()  # no responses: any model call would fail
+        r = self.post({'message': 'Save it', 'chatId': chat_id,
+                       'screen': {'docId': 'd', 'name': 'Legs', 'finished': True, 'exercises': 1, 'sets': 1, 'done': 1}})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(fake.requests, [])
+        self.assertEqual((r.json()['reply'], r.json()['tools']), ('Added.', ['add_todo']))
+        self.assertEqual(self.todos(), ['Buy chalk'])
+        usage = [v for k, v in self.db.store.items() if k.startswith(f'chat_threads/{chat_id}/usage/')]
+        self.assertEqual([(u['calls'], u.get('direct')) for u in usage if not u['calls']], [([], 'add_todo')])
+        self.assertEqual(self.db.store[f'chat_spend/{ME}']['usd'], spent, 'a tap costs nothing')
+        # The next message replays it as stored: the owed result says what ran, then the tap, then the done line.
+        nxt = self.claude(message('end_turn', text('Anything else?')))
+        self.post({'message': 'thanks', 'chatId': chat_id})
+        msgs = nxt.requests[0]['messages']
+        result, tap = msgs[2]['content']
+        self.assertEqual((result['tool_use_id'], result['is_error']), ('c1', False))
+        self.assertIn('The user tapped "Save it". Its action ran without you: add_todo {"text": "Buy chalk"}',
+                      result['content'])
+        self.assertEqual(tap, {'type': 'text', 'text': 'Save it'})
+        self.assertEqual(msgs[3], {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Added.'}]})
+        self.assertEqual(msgs[4], {'role': 'user', 'content': 'thanks'})
+
+    def test_an_option_without_an_action_goes_to_claude(self):
+        chat_id = self.offered()['chatId']
+        fake = self.claude(message('end_turn', text('What should change?')))
+        r = self.post({'message': 'Change something', 'chatId': chat_id}).json()
+        self.assertEqual(r['reply'], 'What should change?')
+        self.assertEqual(fake.requests[0]['messages'][2]['content'][0]['content'], chat.CHOICES_SHOWN)
+        self.assertEqual(self.todos(), [])
+
+    def test_typing_something_else_goes_to_claude(self):
+        chat_id = self.offered()['chatId']
+        fake = self.claude(message('end_turn', text('Sure.')))
+        self.post({'message': 'Save it but make it magnesium', 'chatId': chat_id})
+        self.assertEqual(len(fake.requests), 1)
+        self.assertEqual(self.todos(), [])
+
+    def test_a_failed_action_hands_the_turn_to_claude(self):
+        bad = {**self.SAVE, 'actions': [{**self.SAVE['actions'][0], 'tool': 'update_todo',
+                                         'input': {'doc_id': 'nope', 'done': True}}]}
+        chat_id = self.offered(bad)['chatId']
+        fake = self.claude(message('end_turn', text("Couldn't find that todo.")))
+        r = self.post({'message': 'Save it', 'chatId': chat_id}).json()
+        self.assertEqual(r['reply'], "Couldn't find that todo.")
+        result = fake.requests[0]['messages'][2]['content'][0]
+        self.assertTrue(result['is_error'])
+        self.assertIn('Its action failed, so the turn is yours', result['content'])
+
+    def test_a_dry_run_is_not_done(self):
+        # The coach forgot write: true, so nothing was saved: "Saved." would be a lie, so Claude takes the turn.
+        dry = {**self.SAVE, 'actions': [{**self.SAVE['actions'][0], 'tool': 'assign_workout',
+                                         'input': {'workout': MINIMAL}, 'done': 'Saved.'}]}
+        chat_id = self.offered(dry)['chatId']
+        fake = self.claude(message('end_turn', text('Saving it properly now.')))
+        r = self.post({'message': 'Save it', 'chatId': chat_id}).json()
+        self.assertEqual(r['reply'], 'Saving it properly now.')
+        self.assertTrue(fake.requests[0]['messages'][2]['content'][0]['is_error'])
+
+    def test_took(self):
+        self.assertTrue(chat.took('{"ok": true, "docId": "x"}'))
+        self.assertTrue(chat.took('plain text'))
+        self.assertFalse(chat.took('{"ok": false, "errors": ["not found"]}'))
+        self.assertFalse(chat.took('{"ok": true, "dryRun": true}'))
+
+    def test_bad_actions_go_back_to_claude(self):
+        for bad in ([{'option': 'Nope', 'tool': 'add_todo', 'input': {}, 'done': 'x'}],
+                    [{'option': 'Save it', 'tool': 'rm_rf', 'input': {}, 'done': 'x'}],
+                    [{'option': 'Save it', 'tool': chat.CHOICES, 'input': {}, 'done': 'x'}],
+                    [{'option': 'Save it', 'tool': 'add_todo', 'input': {}, 'done': ' '}],
+                    [{'option': 'Save it', 'tool': 'add_todo', 'input': {}, 'done': 'x'}] * 2):
+            fake = self.claude(message('tool_use', tool_use(chat.CHOICES, {**self.SAVE, 'actions': bad})),
+                               message('end_turn', text('Save it?')))
+            r = self.post({'message': 'x'}).json()
+            self.assertEqual(fake.requests[1]['messages'][-1]['content'][0]['content'], chat.BAD_CHOICES, bad)
+            self.assertNotIn('choices', r)
+
+    def test_tapped(self):
+        offer_ = {'role': 'assistant', 'content': [tool_use(chat.CHOICES, self.SAVE, id='c1')]}
+        self.assertEqual(chat.tapped([offer_], ' Save  it '), ('c1', 'Save it', {
+            'tool': 'add_todo', 'input': {'text': 'Buy chalk'}, 'done': 'Added.'}))
+        self.assertIsNone(chat.tapped([offer_], 'Change something'))
+        self.assertIsNone(chat.tapped([], 'Save it'))
+        self.assertIsNone(chat.tapped([offer_, {'role': 'user', 'content': 'x'}], 'Save it'))
+        both = {'role': 'assistant', 'content': [tool_use('list_todos', {}, id='t'), *offer_['content']]}
+        self.assertIsNone(chat.tapped([both], 'Save it'))
+
     def test_an_idle_chat_starts_fresh(self):
         # #143: after an hour the cache has expired, so carrying the chat would rewrite it all at 2x
         self.claude(message('end_turn', text('Hi.')))
