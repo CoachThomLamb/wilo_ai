@@ -97,11 +97,11 @@ The ~60% is the solid number. The ~90% assumes the classifier gets most messy ed
 
 ## Data check, last two weeks (Nov 22 – Dec 6)
 - All 5 active users trained in both weeks. One signup never started, and one user stopped after Nov 19.
-- **Biggest UX bug:** the tracker opens on the earliest workout that isn't done. A stale past workout then hides
-  today's, and one user asked twice why the wrong workout loaded. Proposed: open on today's workout. Issue not
-  written yet.
-- Stale open workouts from past days are still sitting there (3 old ones plus 2 from Dec 5). Deleting or fixing
-  them is a Firestore write, so it needs Thom's OK.
+- Stale open workouts from past days are still sitting there (3 old ones plus 2 from Dec 5). They no longer hide
+  today's workout: since #181 (Nov 30) the tracker jumps to today at startup. So they're clutter, not a bug.
+  Deleting or fixing them is a Firestore write, so it needs Thom's OK.
+- A `delete_workout` coach tool (planned workouts with no logged sets only, preview then write) was discussed and
+  parked as a nice-to-have.
 
 ## Where it stopped / next
 1. **#254:** open the PR (needs Thom's OK); Thom writes the `coach.md` line for when to attach actions.
@@ -109,4 +109,4 @@ The ~60% is the solid number. The ~90% assumes the classifier gets most messy ed
 3. Fix the cache-read price in `token_cost.py`.
 4. Lift-name matching: Thom finishes `ml/data/name_review.csv` → load it into `training.name_suggestions` → commit
    migration 003 + `scripts/name_suggestions.py` (still untracked on this branch). Then the step 3 rules.
-5. Write the "tracker opens on today" issue. Clean up the stale workouts once Thom OKs it.
+5. Clean up the stale workouts once Thom OKs it.
