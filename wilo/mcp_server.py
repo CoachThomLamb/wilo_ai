@@ -159,6 +159,12 @@ def reopen_workout(doc_id: str, write: bool = False) -> dict[str, Any]:
     return wilo_data.reopen(db(), current_uid(), doc_id, write, datetime.now(timezone.utc))
 
 
+def delete_workout(doc_id: str, write: bool = False) -> dict[str, Any]:
+    """Delete a workout that holds no training: not done and no set logged. Workouts with logged sets are
+    refused. Returns the deleted workout. Dry run unless write=True."""
+    return wilo_data.delete_workout(db(), current_uid(), doc_id, write)
+
+
 def list_todos(include_done: bool = False) -> dict[str, Any]:
     """The user's todos, open ones first: dated by due (earliest first), then undated. Each has a docId."""
     return {'todos': wilo_data.todos(db(), current_uid(), include_done)}
@@ -233,7 +239,7 @@ def delete_event(doc_id: str) -> dict[str, Any]:
 
 
 TOOLS = [coaching_method, get_profile, update_profile, workout_schema, current_workout, training_summary, recent_workouts, get_workout, exercise_history, exercise_names,
-         assign_workout, change_workout, reopen_workout, list_todos, add_todo, update_todo, delete_todo, get_day, recent_days, update_day,
+         assign_workout, change_workout, reopen_workout, delete_workout, list_todos, add_todo, update_todo, delete_todo, get_day, recent_days, update_day,
          list_events, add_event, update_event, delete_event]
 
 
