@@ -236,6 +236,31 @@ class DiffTest(unittest.TestCase):
         self.assertIn('not done', wilo_data.reopen(self.db, UID, self.doc_id, True, NOW)['errors'][0])
         self.assertFalse(wilo_data.reopen(self.db, UID, 'nope', True, NOW)['ok'])
 
+    def test_delete_a_workout_with_nothing_logged(self):
+        before = dict(self.db.store[self.path])
+        dry = wilo_data.delete_workout(self.db, UID, self.doc_id, False)
+        self.assertTrue(dry['dryRun'])
+        self.assertEqual(self.db.store[self.path], before)
+        done = wilo_data.delete_workout(self.db, UID, self.doc_id, True)
+        self.assertTrue(done['ok'])
+        self.assertEqual(done['deleted']['plan'], before['plan'])
+        self.assertNotIn(self.path, self.db.store)
+
+    def test_delete_refuses_done_logged_and_missing_workouts(self):
+        log = [{'exId': 'x1', 'name': 'squat', 'sets': [{'lbs': 135, 'reps': 5, 'done': True}]}]
+        for extra, why in (({'status': 'done'}, 'is done'), ({'log': log, 'status': 'in progress'}, 'logged sets')):
+            self.db.store[self.path] = {**self.db.store[self.path], **extra}
+            self.assertIn(why, wilo_data.delete_workout(self.db, UID, self.doc_id, True)['errors'][0])
+            self.assertIn(self.path, self.db.store)
+            self.db.store[self.path] = {**self.db.store[self.path], 'status': 'planned', 'log': []}
+        self.assertFalse(wilo_data.delete_workout(self.db, UID, 'nope', True)['ok'])
+
+    def test_delete_ignores_removed_log_entries_and_unticked_sets(self):
+        log = [{'exId': 'x1', 'name': 'squat', 'removed': True, 'sets': [{'reps': 5, 'done': True}]},
+               {'exId': 'x2', 'name': 'row', 'sets': [{'reps': 5, 'done': False}]}]
+        self.db.store[self.path] = {**self.db.store[self.path], 'log': log, 'status': 'in progress'}
+        self.assertTrue(wilo_data.delete_workout(self.db, UID, self.doc_id, True)['ok'])
+
 
 class ViewTest(unittest.TestCase):
     """What the coach reads in a list (#143: every result is resent on each later call of a chat)."""

@@ -216,6 +216,27 @@ def reopen(db, uid, doc_id, write, now):
     return {'ok': True, 'path': path, 'status': 'in progress'}
 
 
+def delete_workout(db, uid, doc_id, write):
+    """Delete a workout that holds no training: not done, and no set ticked in its log. A plan made by
+    mistake can be made again; logged sets can't, so those workouts are refused. Returns the deleted doc
+    (so the chat keeps a copy). Dry run unless write."""
+    path = f'users/{uid}/{WORKOUTS}/{doc_id}'
+    ref = collection(db, uid, WORKOUTS).document(doc_id)
+    snap = ref.get()
+    if not snap.exists:
+        return {'ok': False, 'errors': [f'{path} not found']}
+    doc = snap.to_dict()
+    if doc.get('status') == 'done':
+        return {'ok': False, 'errors': [f'{path} is done; its training is history and is not deleted']}
+    if any(s.get('done') for e in doc.get('log', []) if not e.get('removed') for s in e.get('sets', [])):
+        return {'ok': False, 'errors': [f'{path} has logged sets; it is not deleted']}
+    out = {'docId': doc_id, 'name': doc.get('name'), 'assignedFor': doc.get('assignedFor'), 'status': doc.get('status')}
+    if not write:
+        return {'ok': True, 'dryRun': True, 'path': path, **out}
+    ref.delete()
+    return {'ok': True, 'path': path, 'deleted': {**out, **doc}}
+
+
 # ---- reading ---------------------------------------------------------------
 
 def when(w):
