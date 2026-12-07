@@ -6,7 +6,7 @@ of Firestore (public.users, public.coach doc 'profile'). Reads only Postgres, ne
 
 Re-running makes the tables match the copy: upserts every user and profile, and deletes the ones gone from it
 (a user's profile goes with them). An empty section is NULL. It prints counts only, never names or uids.
-The coach's 'records' doc isn't loaded: training.personal_records works records out from the sets.
+The coach's 'records' doc isn't loaded: training.records works records out from the sets.
 """
 
 import os

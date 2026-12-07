@@ -61,8 +61,8 @@ class DatabaseTest(unittest.TestCase):
         tables = {r[0] for r in self.conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'app'")}
         self.assertEqual(tables, {'users', 'coach_profiles'})
         self.assertTrue(self.conn.execute("SELECT 1 FROM schema_migrations WHERE version = '005_users_coach'").fetchone())
-        self.assertTrue(self.conn.execute("SELECT 1 FROM pg_views WHERE schemaname = 'training' "
-                                          "AND viewname = 'personal_records'").fetchone())
+        views = {r[0] for r in self.conn.execute("SELECT viewname FROM pg_views WHERE schemaname = 'training'")}
+        self.assertEqual(views, {'records'})  # one records view
 
     def test_load_is_idempotent(self):
         self.seed_users()
@@ -99,13 +99,17 @@ class DatabaseTest(unittest.TestCase):
         self.conn.execute("DELETE FROM app.users WHERE uid = 'u1'")
         self.assertEqual(self.conn.execute("SELECT uid FROM app.coach_profiles").fetchall(), [('u2',)])
 
-    # ---- training.personal_records ------------------------------------------
+    # ---- training.records ---------------------------------------------------
 
     def view(self, uid):
+        """{record_key: {(lbs, reps)}} for a user with no variations, or {(record_key, variation): ...} if any."""
         out = {}
-        for key, lbs, reps in self.conn.execute('SELECT record_key, lbs, reps FROM training.personal_records '
-                                                'WHERE uid = %s', [uid]):
-            out.setdefault(key, set()).add((float(lbs), float(reps)))
+        rows = self.conn.execute('SELECT record_key, variation, lbs, reps FROM training.records WHERE uid = %s', [uid])
+        rows = rows.fetchall()
+        split = any(v for _, v, _, _ in rows)
+        for key, variation, lbs, reps in rows:
+            k = (key, json.dumps(variation, sort_keys=True)) if split else key
+            out.setdefault(k, set()).add((float(lbs), float(reps)))
         return out
 
     def load_workouts(self, docs_by_uid):
@@ -116,23 +120,42 @@ class DatabaseTest(unittest.TestCase):
                                   [uid, doc['id'], Jsonb(doc)])
         training_load.load(self.conn, lambda _: None)
 
+    @staticmethod
+    def plain_case(log):
+        """No variation (a custom value that isn't a side) and no warmup: where the view and merge_records agree."""
+        return not any(x.get('custom_name') and s_.get('custom') not in (None, '') and not data._side(s_.get('custom'))
+                       for x in log for s_ in x.get('sets') or [])
+
     def test_records_view_matches_merge_records(self):
         """Each shared record case's log as one workout: the view's front is merge_records' front."""
-        docs = {}
-        for i, case in enumerate(CASES):
-            log = [{**x, 'exId': f'u-{j}'} for j, x in enumerate(case['log'])]
-            docs[f'case{i}'] = [{'id': 'w1', 'status': 'done', 'assignedFor': '2026-11-01', 'log': log}]
-        docs['real'] = [wilo_doc(), hevy_doc()]
+        cases = [c for c in CASES if self.plain_case(c['log'])]
+        self.assertGreaterEqual(len(cases), len(CASES) - 1)
+        docs = {f'case{i}': [{'id': 'w1', 'status': 'done', 'assignedFor': '2026-11-01',
+                              'log': [{**x, 'exId': f'u-{j}'} for j, x in enumerate(c['log'])]}]
+                for i, c in enumerate(cases)}
+        docs['real'] = [wilo_doc()]
         self.load_workouts(docs)
-        for i, case in enumerate(CASES):
+        for i, case in enumerate(cases):
             with self.subTest(case['name']):
                 want, _ = data.merge_records({}, case['log'])
                 self.assertEqual(self.view(f'case{i}'), front(want))
-        want = {}
-        for doc in (hevy_doc(), wilo_doc()):
-            want, _ = data.merge_records(want, doc['log'])
+        want, _ = data.merge_records({}, wilo_doc()['log'])
         self.assertEqual(self.view('real'), front(want))
         self.assertIn('squat|left', want)  # the side came through the tag columns
+
+    def test_warmups_dont_count(self):
+        self.load_workouts({'u1': [hevy_doc()]})  # warmup 95x10, then 185x5 twice
+        self.assertEqual(self.view('u1'), {'bench press (barbell)|': {(185.0, 5.0)}})
+
+    def test_variations_split(self):
+        """A custom value that isn't a side is a variation, with its own front; a side isn't (it's in the key)."""
+        doc = {'id': 'w1', 'status': 'done', 'assignedFor': '2026-11-01', 'log': [
+            ex('u-1', 'Squat', [s(5, 100, True, 'box'), s(5, 120, True), s(3, 90, True, 'box'), s(5, 120, True, 'L')],
+               custom_name='Grip')]}
+        self.load_workouts({'u1': [doc]})
+        self.assertEqual(self.view('u1'), {('squat|', '{"Grip": "box"}'): {(100.0, 5.0)},
+                                           ('squat|', '{}'): {(120.0, 5.0)},
+                                           ('squat|left', '{}'): {(120.0, 5.0)}})
 
     def test_records_across_workouts(self):
         """Later workouts beat or don't beat earlier ones; the first day a record set was done comes along."""
@@ -147,9 +170,8 @@ class DatabaseTest(unittest.TestCase):
             want, _ = data.merge_records(want, doc['log'])
         self.assertEqual(self.view('u1'), front(want))
         self.assertEqual(front(want), {'bench|': {(20.0, 11.0), (35.0, 5.0)}})
-        days = self.conn.execute('SELECT reps, first_date::text, name FROM training.personal_records ORDER BY reps').fetchall()
+        days = self.conn.execute('SELECT reps, first_date::text, name FROM training.records ORDER BY reps').fetchall()
         self.assertEqual([(int(r), d, n) for r, d, n in days], [(5, '2026-11-15', 'Bench'), (11, '2026-11-08', 'Bench')])
-
 
 if __name__ == '__main__':
     unittest.main()
