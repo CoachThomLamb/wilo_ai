@@ -191,6 +191,23 @@ The code-level guide for the connector is [`mcp-server-and-connector-guide.md`](
 - CORS is a **B2 native** rule (`wiloApp`): GET/HEAD/PUT from `wilo2-1ee44.web.app`, `.firebaseapp.com`, `wilo2-1ee44--*.web.app` and `localhost:8001`. The S3 API can't change it while native rules exist; use `b2_update_bucket`.
 - Rebuild: create the bucket and key in the Backblaze console, set the CORS rule, set the env. Files are not backed up.
 
+### 5.3c Local Postgres (#241)
+
+The database that will replace Firestore. **The app doesn't use it yet.** For now it lives on the laptop in a docker
+container `wilo-pg` (Postgres 17, only on 127.0.0.1:5432, data in the volume `wilo-pgdata`; the password is only in
+the container's settings). Production is planned on Render Postgres (#241).
+
+- Schema (`migrations/`, applied by `wilo/pg.py`): `training` (workouts, exercises, sets, edits, lifts, name
+  suggestions, the `records` view), `traces` (chat turns, Claude calls, tool calls, ratings; spend and daily usage
+  are queries on them; `traces.expire_content(days)` blanks old message text) and `app` (users, coach profiles,
+  exercise media). No JSON copy of Firestore. Not moved: days, events, todos, OAuth docs, the old backups.
+- Load: `scripts/pg_local.sh start`, then `scripts/pg_local.sh load` (dry run: counts the docs, ~1 read per 1,000),
+  then `scripts/pg_local.sh load --write` (one Firestore read per doc; Thom OKs it first). Needs
+  `.venv/bin/pip install -e '.[pg]'` once. Safe to run again: each loader brings the tables up to date.
+- A database made by the old stacked PRs (#245, #258, #259) has other migration names: drop and recreate it
+  (`docker rm -f wilo-pg && docker volume rm wilo-pgdata`, then `start`).
+- Backups once it's on Render: `scripts/pg_backup.sh` (`pg_dump` to `~/Documents/wilo-backups/`).
+
 ### 5.4 Python package `wilo/`
 - `pyproject.toml`: Python ≥ 3.12; dependencies `firebase-admin`, `jsonschema`, `mcp` are **unpinned**. **The code needs MCP SDK v2** (`MCPServer`). Working versions on 2026-10-09: Python 3.14.7, `mcp` 2.3.0, `firebase-admin` 7.7.0, `google-cloud-firestore` 2.31.0, `jsonschema` 4.26.0, `starlette` 1.7.0, `uvicorn` 0.54.0, `pydantic` 2.13.5.
 - Docker base image `python:3.14-slim` (a tag, not a digest).
