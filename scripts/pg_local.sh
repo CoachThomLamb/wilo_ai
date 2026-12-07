@@ -5,6 +5,7 @@
 #   scripts/pg_local.sh copy [--write]   copy Firestore into the JSON tables (dry run unless --write; reads Firestore)
 #   scripts/pg_local.sh load    apply migrations/ and rebuild the training tables from the JSON copy
 #   scripts/pg_local.sh traces  apply migrations/ and add new chat turns to the traces tables (from the JSON copy)
+#   scripts/pg_local.sh users   apply migrations/ and refresh app.users / app.coach_profiles (from the JSON copy)
 #   scripts/pg_local.sh psql    open psql on it
 #   scripts/pg_local.sh url     print its DATABASE_URL
 #
@@ -33,7 +34,8 @@ case "${1:-}" in
   copy) shift; DATABASE_URL="$(url)" "$PY" -m wilo.pg_copy "$@" ;;
   load) DATABASE_URL="$(url)" "$PY" -m wilo.training_load ;;
   traces) DATABASE_URL="$(url)" "$PY" -m wilo.traces_load ;;
+  users) DATABASE_URL="$(url)" "$PY" -m wilo.users_load ;;
   psql) docker exec -it "$NAME" psql -U wilo -d wilo ;;
   url) url ;;
-  *) sed -n '2,11p' "$0"; exit 2 ;;
+  *) sed -n '2,12p' "$0"; exit 2 ;;
 esac

@@ -282,7 +282,7 @@ class Client:
         """Tests only: empty every table."""
         with self.pool.connection() as conn:
             tables = [f'"{s}"."{t}"' for s, t in conn.execute(
-                "SELECT schemaname, tablename FROM pg_tables WHERE schemaname IN (current_schema(), 'training', 'traces') "
+                "SELECT schemaname, tablename FROM pg_tables WHERE schemaname IN (current_schema(), 'training', 'traces', 'app') "
                 "AND tablename <> 'schema_migrations'")]
             if tables:
                 conn.execute('TRUNCATE ' + ', '.join(tables))
