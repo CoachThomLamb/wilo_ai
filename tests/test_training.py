@@ -197,7 +197,7 @@ class DatabaseTest(unittest.TestCase):
         self.seed(hevy_doc())
         training_load.load(self.conn, lambda _: None)
         rows = self.conn.execute('SELECT reps, lbs FROM training.records ORDER BY reps').fetchall()
-        self.assertEqual([(int(r), float(l)) for r, l in rows], [(5, 185.0)])  # the warmup doesn't count
+        self.assertEqual([(int(r), float(l)) for r, l in rows], [(5, 185.0), (10, 95.0)])  # warmups count (005)
 
     def test_write(self):
         from wilo.training import Who, write

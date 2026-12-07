@@ -122,7 +122,7 @@ class DatabaseTest(unittest.TestCase):
 
     @staticmethod
     def plain_case(log):
-        """No variation (a custom value that isn't a side) and no warmup: where the view and merge_records agree."""
+        """No variation (a custom value that isn't a side): where the view and merge_records agree."""
         return not any(x.get('custom_name') and s_.get('custom') not in (None, '') and not data._side(s_.get('custom'))
                        for x in log for s_ in x.get('sets') or [])
 
@@ -143,9 +143,9 @@ class DatabaseTest(unittest.TestCase):
         self.assertEqual(self.view('real'), front(want))
         self.assertIn('squat|left', want)  # the side came through the tag columns
 
-    def test_warmups_dont_count(self):
-        self.load_workouts({'u1': [hevy_doc()]})  # warmup 95x10, then 185x5 twice
-        self.assertEqual(self.view('u1'), {'bench press (barbell)|': {(185.0, 5.0)}})
+    def test_warmups_count(self):
+        self.load_workouts({'u1': [hevy_doc()]})  # warmup 95x10, then 185x5 twice: the warmup counts like any set
+        self.assertEqual(self.view('u1'), {'bench press (barbell)|': {(95.0, 10.0), (185.0, 5.0)}})
 
     def test_variations_split(self):
         """A custom value that isn't a side is a variation, with its own front; a side isn't (it's in the key)."""

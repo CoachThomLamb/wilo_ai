@@ -29,14 +29,14 @@ CREATE TABLE IF NOT EXISTS app.coach_profiles (
 );
 
 -- Personal records, the one records view (it replaces 002's training.records): the app's rule (wilo/data.py
--- merge_records, fe/index.html mergeRecords, #236) plus warmups and variations from 002. Per user, exercise and
+-- merge_records, fe/index.html mergeRecords, #236) plus variations from 002. Per user, exercise and
 -- variation, the done sets nothing beats, i.e. no other set at least as heavy AND at least as many reps. Worked
 -- out from the sets every time, so it replaces the stored users/{uid}/coach/records doc.
 -- The exercise is its typed name, case and spacing ignored, plus the side when the exercise has a custom column
 -- and the set says l / left / r / right (record_key). The variation is every tag (the exercise's, then the set's)
 -- except the ones that say how a set went (type, RPE, rest, pain, note, Hevy leftovers, distance) and the side,
 -- which is already in record_key. Reps of a timed exercise are its seconds; bodyweight is 0 lbs and counts; a
--- weighted set of over 100 reps is a typo (merge_records' cut). Warmups and removed exercises don't count.
+-- weighted set of over 100 reps is a typo (merge_records' cut). Warmups count (Thom's call); removed exercises don't.
 DROP VIEW IF EXISTS training.records;
 CREATE VIEW training.records AS
 WITH pts AS (
@@ -56,7 +56,7 @@ WITH pts AS (
     WHERE s.done AND we.status <> 'removed'
 ), kept AS (
     SELECT * FROM pts
-    WHERE reps > 0 AND NOT (lbs > 0 AND reps > 100) AND coalesce(all_tags ->> 'type', '') <> 'warmup'
+    WHERE reps > 0 AND NOT (lbs > 0 AND reps > 100)
 ), keyed AS (
     SELECT uid, name_key || '|' || side AS record_key, side, lbs, reps, date,
            (all_tags - ARRAY['type', 'rpe', 'rest', 'pain', 'note', 'hevy', 'distance'])
