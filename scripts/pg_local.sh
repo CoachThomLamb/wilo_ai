@@ -4,6 +4,7 @@
 #   scripts/pg_local.sh start   start the container (makes it the first time, with a random password)
 #   scripts/pg_local.sh copy [--write]   copy Firestore into the JSON tables (dry run unless --write; reads Firestore)
 #   scripts/pg_local.sh load    apply migrations/ and rebuild the training tables from the JSON copy
+#   scripts/pg_local.sh traces  apply migrations/ and add new chat turns to the traces tables (from the JSON copy)
 #   scripts/pg_local.sh psql    open psql on it
 #   scripts/pg_local.sh url     print its DATABASE_URL
 #
@@ -31,7 +32,8 @@ case "${1:-}" in
     ;;
   copy) shift; DATABASE_URL="$(url)" "$PY" -m wilo.pg_copy "$@" ;;
   load) DATABASE_URL="$(url)" "$PY" -m wilo.training_load ;;
+  traces) DATABASE_URL="$(url)" "$PY" -m wilo.traces_load ;;
   psql) docker exec -it "$NAME" psql -U wilo -d wilo ;;
   url) url ;;
-  *) sed -n '2,10p' "$0"; exit 2 ;;
+  *) sed -n '2,11p' "$0"; exit 2 ;;
 esac
