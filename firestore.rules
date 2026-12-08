@@ -12,26 +12,16 @@ service cloud.firestore {
       allow read, write: if isOwner(uid);
     }
 
-    // Workouts (#126): the coach (server) writes the plan; the tracker writes only
-    // the log, status, timestamps and how it felt (rating, #237). It may create a workout with no plan (one you
-    // log without the coach), and never deletes one.
+    // Workouts and the coach's notes moved to Postgres (#241, 2026-12-08). Firestore keeps them as a read-only
+    // backup: a tracker still on Firestore (opened before the switch) can't write here and split the data.
     match /users/{uid}/workouts/{workoutId} {
       allow read: if isOwner(uid);
-      allow create: if isOwner(uid)
-        && request.resource.data.plan.size() == 0
-        && request.resource.data.diffs.size() == 0
-        && request.resource.data.exercises.size() == 0
-        && request.resource.data.status in ['in progress', 'done'];
-      allow update: if isOwner(uid)
-        && request.resource.data.diff(resource.data).affectedKeys()
-             .hasOnly(['log', 'logBase', 'status', 'updatedAt', 'finishedAt', 'rating'])
-        && request.resource.data.status in ['planned', 'in progress', 'done'];
     }
 
-    // Everything else under the user (todos, coach profile, the old assigned and
-    // completed collections, ...).
+    // Everything else under the user: days, events, todos stay on Firestore (writable); coach/ is read-only.
     match /users/{uid}/{collection}/{document=**} {
-      allow read, write: if isOwner(uid) && collection != 'workouts';
+      allow read: if isOwner(uid);
+      allow write: if isOwner(uid) && !(collection in ['workouts', 'coach']);
     }
   }
 }
