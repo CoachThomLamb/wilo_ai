@@ -524,7 +524,7 @@
           <tbody>${ex.sets.map((s, i) => `
             <tr class="${s.done ? 'done' : ''}">
               <td><div class="setno">${i + 1}</div></td>
-              ${ex.timed ? '' : `<td><input type="number" inputmode="numeric" value="${s.lbs}" data-id="${ex.instanceId}" data-i="${i}" data-k="lbs"></td>`}
+              ${ex.timed ? '' : `<td><input type="number" inputmode="decimal" step="any" value="${s.lbs}" data-id="${ex.instanceId}" data-i="${i}" data-k="lbs"></td>`}
               <td><input type="number" inputmode="numeric" value="${s.reps}" data-id="${ex.instanceId}" data-i="${i}" data-k="reps"></td>
               ${ex.custom_name ? `<td><input type="text" value="${esc(s.custom || '')}" data-id="${ex.instanceId}" data-i="${i}" data-k="custom"></td>` : ''}
               <td><button class="check" data-id="${ex.instanceId}" data-i="${i}">&check;</button></td>
