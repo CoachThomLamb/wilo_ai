@@ -7,8 +7,15 @@ The file has one line per normalized name: key|suggested_name|movement|angle|equ
 (modifiers comma separated, confidence h/m/l; lines starting with # are comments). Every typed name in
 training.workout_exercises gets the suggestion for its key. A row someone already reviewed (status not
 'suggested') is never overwritten. Prints counts and any typed names with no suggestion.
+
+    DATABASE_URL=... .venv/bin/python scripts/name_suggestions.py --review ml/data/name_review.csv
+
+Applies a person's review: a CSV with suggested_name,typed_name,...,modifiers,confidence,status,note
+(modifiers separated by ';'). Every row marked 'accepted' or 'fixed' overwrites the suggestion for that exact
+typed name and stamps reviewed_at. Rows still 'suggested' are skipped.
 """
 
+import csv
 import os
 import re
 import sys
@@ -43,7 +50,36 @@ def read(path):
     return out
 
 
+def review(conn, path):
+    """Apply reviewed rows from the CSV. Returns (applied, skipped, unknown typed names)."""
+    applied, skipped, unknown = 0, 0, []
+    for r in csv.DictReader(open(path, encoding='utf-8', newline='')):
+        if r.get('status') not in ('accepted', 'fixed'):
+            skipped += 1
+            continue
+        cur = conn.execute(
+            'UPDATE training.name_suggestions SET suggested_name = %s, movement = %s, angle = %s, equipment = %s, '
+            'modifiers = %s, confidence = %s, status = %s, note = %s, reviewed_at = now() WHERE typed_name = %s',
+            [r['suggested_name'] or None, r['movement'] or None, r['angle'] or None, r['equipment'] or None,
+             [m.strip() for m in r['modifiers'].split(';') if m.strip()], r['confidence'] or None,
+             r['status'], r['note'] or None, r['typed_name']])
+        if cur.rowcount:
+            applied += 1
+        else:
+            unknown.append(r['typed_name'])
+    return applied, skipped, unknown
+
+
 def main(argv):
+    if argv[0] == '--review':
+        with psycopg.connect(os.environ['DATABASE_URL']) as conn:
+            pg.migrate(conn)
+            applied, skipped, unknown = review(conn, argv[1])
+            conn.commit()
+        print(f'reviewed rows applied: {applied}, still suggested (skipped): {skipped}, unknown: {len(unknown)}')
+        for typed in unknown:
+            print(f'  not in name_suggestions: {typed!r}')
+        return
     path, by = argv[0], (argv[1] if len(argv) > 1 else 'claude')
     suggestions = read(path)
     with psycopg.connect(os.environ['DATABASE_URL']) as conn:
