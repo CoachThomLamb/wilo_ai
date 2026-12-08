@@ -400,7 +400,7 @@ def _pg_set(lbs, reps, seconds, tags, key, done):
     n = reps if reps is not None else seconds
     out = {'lbs': '' if lbs is None else training._json(lbs), 'reps': '' if n is None else training._json(n),
            'done': bool(done)}
-    custom = tags.get(key) if key else _hevy_custom(tags)
+    custom = tags.get(key or 'custom') or _hevy_custom(tags)  # a value typed with no custom column is 'custom'
     if custom not in (None, ''):
         out['custom'] = custom
     return out
@@ -419,6 +419,11 @@ def _pg_exercise(x, sets, plan):
                 if v})
     out['sets'] = [_pg_set(s['lbs'], s['reps'], s['seconds'], s['tags'], key, s['done']) for s in sets]
     return out
+
+
+def _has_log(sets):
+    """Whether anything was logged in these set rows (a removed exercise with nothing logged stays out of the log)."""
+    return any(s['done'] or any(s[c] is not None for c in ('lbs', 'reps', 'seconds')) for s in sets or [])
 
 
 def _pg_workouts(conn, uid, doc_id=None):
@@ -446,7 +451,8 @@ def _pg_workouts(conn, uid, doc_id=None):
                'exercises': [_pg_exercise(x, sets.get(x['id'], []), True) for x in rows
                              if x['origin'] != 'user' and x['status'] == 'active'],
                'log': [] if w['status'] == 'planned' else [_pg_exercise(x, sets.get(x['id'], []), False)
-                                                           for x in rows if x['status'] != 'replaced'],
+                                                           for x in rows if x['status'] == 'active' or
+                                                           (x['status'] == 'removed' and _has_log(sets.get(x['id'])))],
                'nextExId': max(xs, default=0) + 1, 'changes': w['changes']}
         out[w['doc_id']] = {k: v for k, v in doc.items() if v not in (None, '', 0) or k in ('exercises', 'log')}
     return out
