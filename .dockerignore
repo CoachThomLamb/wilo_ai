@@ -5,4 +5,5 @@
 !wilo/
 !config/
 !schema/
+!migrations/
 **/__pycache__
