@@ -108,7 +108,8 @@ class ChangeTest(PgTestCase):
         self.assertEqual(doc['status'], 'in progress')
         self.assertEqual(doc['exercises'][0]['sets'], [{'lbs': 155, 'reps': 3, 'done': False}])
         self.assertEqual(doc['log'][0]['sets'][0], {'lbs': 135, 'reps': 5, 'done': True})  # what was done stays
-        self.assertEqual(len(doc['log'][0]['sets']), 3)  # sets no longer planned keep their row
+        self.assertEqual(self.count('training.sets WHERE NOT planned'), 2)  # sets no longer planned keep their row
+        self.assertEqual(len(doc['log'][0]['sets']), 1)  # but drop out of the log while nothing is logged on them
         self.conn.execute("UPDATE training.workouts SET status = 'done'")
         self.assertIn('is done', self.change([{'op': 'remove', 'exId': 'x1'}])['errors'][0])
 

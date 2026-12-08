@@ -10,78 +10,19 @@ join on (chat_id, at). Usage came in with #143, so older turns have no token cou
 messages. The n-th assistant message is the n-th call. A tool's result is the matching tool_result, which can sit
 in the next turn (offer_choices, #246), so results are looked up across the whole thread.
 
-Re-running adds only turns not loaded yet (unique on thread + `at`) and never brings back expired content.
+Each thread doc becomes a traces.threads row (its uid, createdAt and frozen context), so a chat open at cutover
+carries on. Re-running adds only threads and turns not loaded yet (unique on thread + `at`) and never brings back
+expired content.
 It prints counts only, never text or uids. All history is route 'claude': the router (#255) doesn't exist yet.
 """
 
 import json
-import re
 from collections import Counter
 from datetime import datetime
 
-from wilo.token_cost import call_cost
+from wilo.traces import insert_calls, tool_results, turn_rows, user_text  # noqa: F401 (user_text: tests)
 
-TRACKER_LINE = re.compile(r'^\[Tracker app[^\]]*\]\s*')
 RATINGS = ('bad', 'good', 'great')
-
-
-def user_text(messages):
-    """What the user typed: the turn's first message, text blocks only, the tracker's context line stripped."""
-    if not messages or messages[0].get('role') != 'user':
-        return None
-    content = messages[0].get('content')
-    if isinstance(content, list):
-        content = '\n'.join(b.get('text', '') for b in content if b.get('type') == 'text')
-    return TRACKER_LINE.sub('', content or '').strip() or None
-
-
-def tool_results(all_messages):
-    """tool_use id -> (content, is_error), from every tool_result block in a thread."""
-    out = {}
-    for m in all_messages:
-        if m.get('role') == 'user' and isinstance(m.get('content'), list):
-            for b in m['content']:
-                if b.get('type') == 'tool_result':
-                    out[b.get('tool_use_id')] = (b.get('content'), bool(b.get('is_error')))
-    return out
-
-
-def _int(v):
-    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
-
-
-def turn_rows(messages, usage, results, issues):
-    """One turn -> (turn fields, [(llm call fields, [tool call fields])])."""
-    calls = (usage or {}).get('calls') or []
-    replies = [m for m in messages or [] if m.get('role') == 'assistant']
-    if messages is not None and calls and len(calls) != len(replies) and not any(c.get('stop') == 'refusal' for c in calls):
-        issues['calls and assistant messages differ in number'] += 1
-    out = []
-    for seq in range(max(len(calls), len(replies))):
-        call = calls[seq] if seq < len(calls) else None
-        reply = replies[seq] if seq < len(replies) else None
-        llm = {'seq': seq, 'response_model': None, 'finish_reason': None, 'input_tokens': None, 'output_tokens': None,
-               'cache_read_tokens': None, 'cache_write_tokens': None, 'cost_usd': None}
-        if call:
-            u = call.get('usage') or {}
-            llm.update(response_model=call.get('model'), finish_reason=call.get('stop'),
-                       input_tokens=_int(u.get('input_tokens')), output_tokens=_int(u.get('output_tokens')),
-                       cache_read_tokens=_int(u.get('cache_read_input_tokens')),
-                       cache_write_tokens=_int(u.get('cache_creation_input_tokens')),
-                       cost_usd=call_cost(call) if u else None)
-        tools = []
-        for b in (reply or {}).get('content') or []:
-            if isinstance(b, dict) and b.get('type') == 'tool_use':
-                content, failed = results.get(b.get('id'), (None, False))
-                if b.get('id') not in results:
-                    issues['tool calls with no result'] += 1
-                tools.append({'tool_name': b.get('name') or '?', 'tool_call_id': b.get('id'), 'args': b.get('input'),
-                              'result': None if failed else content,
-                              'error': (content if isinstance(content, str) else json.dumps(content)) if failed else None})
-        out.append((llm, tools))
-    refused = any(c.get('stop') == 'refusal' for c in calls)
-    turn = {'user_text': user_text(messages), 'messages': messages, 'error': 'refusal' if refused else None}
-    return turn, out
 
 
 def _messages(turn):
@@ -110,6 +51,12 @@ def load(conn, threads, feedback=None, out=print):
     issues, added = Counter(), Counter()
     with conn.transaction():
         for chat_id in sorted(threads):
+            t = threads[chat_id].get('thread') or {}
+            if t.get('uid') and t.get('createdAt'):
+                if conn.execute('INSERT INTO traces.threads (id, uid, created_at, context) VALUES (%s, %s, %s, %s) '
+                                'ON CONFLICT (id) DO NOTHING RETURNING id',
+                                [chat_id, t['uid'], t['createdAt'], t.get('context')]).fetchone():
+                    added['threads'] += 1
             turns = joined(threads[chat_id])
             results = tool_results(m for _, msgs, _, _ in turns for m in msgs or [])
             for at, messages, usage, uid in turns:
@@ -129,23 +76,9 @@ def load(conn, threads, feedback=None, out=print):
                 if not row:
                     continue
                 added['turns'] += 1
-                for llm, tools in calls:
-                    call_id = conn.execute(
-                        'INSERT INTO traces.llm_calls (turn_id, uid, seq, at, response_model, finish_reason, '
-                        'input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd) '
-                        'VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id',
-                        [row[0], uid, llm['seq'], when, llm['response_model'], llm['finish_reason'], llm['input_tokens'],
-                         llm['output_tokens'], llm['cache_read_tokens'], llm['cache_write_tokens'],
-                         llm['cost_usd']]).fetchone()[0]
-                    added['llm_calls'] += 1
-                    for t in tools:
-                        conn.execute(
-                            'INSERT INTO traces.tool_calls (llm_call_id, uid, tool_name, tool_call_id, args, result, error) '
-                            'VALUES (%s, %s, %s, %s, %s, %s, %s)',
-                            [call_id, uid, t['tool_name'], t['tool_call_id'],
-                             Jsonb(t['args']) if t['args'] is not None else None,
-                             Jsonb(t['result']) if t['result'] is not None else None, t['error']])
-                        added['tool_calls'] += 1
+                n_llm, n_tools = insert_calls(conn, row[0], uid, when, calls)
+                added['llm_calls'] += n_llm
+                added['tool_calls'] += n_tools
         for chat_id, f in sorted((feedback or {}).items()):
             if not f.get('uid') or f.get('rating') not in RATINGS or not f.get('at'):
                 issues['ratings with no uid, rating or time (skipped)'] += 1

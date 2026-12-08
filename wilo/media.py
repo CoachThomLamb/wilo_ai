@@ -16,7 +16,8 @@ Where things are:
     B2  users/{uid}/{docId}/{exId}/{stamp}.{ext}   a client's form video/photo; the tracker keeps the key in the
                                                    workout's log, on the exercise: media: [{key, type, at}]
     B2  demos/{slug}/{stamp}.{ext}                 the coach's demo
-    Firestore exercise_media/{slug}                name, key, type, by, at: the current demo (server only)
+    Firestore exercise_media/{slug}                name, key, type, by, at: the current demo (server only);
+                                                   app.exercise_media on Postgres with WILO_DATABASE_URL set (#241)
 
 Who: a client sees their own files and every demo. The coach (WILO_COACH_UIDS, default the config uid) uploads demos
 and sees everyone's files. Video length (30 s form, 10 s demo) is checked in the browser; size is capped here.
@@ -116,6 +117,10 @@ def check_upload(key, head):
 def demos(db, names):
     """{name: {key, type}} for the names that have a demo."""
     out = {}
+    if wilo_data._pg(db):
+        found = {s: {'key': k, 'type': t} for s, k, t in db.execute(
+            'SELECT slug, key, type FROM app.exercise_media WHERE slug = ANY(%s)', [[slug(n) for n in names]])}
+        return {n: found[slug(n)] for n in names if slug(n) in found}
     for name in names:
         s = slug(name)
         snap = db.collection('exercise_media').document(s).get() if s else None
@@ -140,12 +145,8 @@ def add_media_routes(s):
                 def fail(status, error):
                     return JSONResponse({'error': error}, status_code=status, headers=headers)
 
-                from firebase_admin import auth as firebase_auth
-                db = srv.db()
-                try:
-                    token = request.headers.get('authorization', '').removeprefix('Bearer ').strip()
-                    uid = firebase_auth.verify_id_token(token)['uid']
-                except Exception:
+                uid, db = chat.verified_uid(request), srv.store()
+                if uid is None:
                     return fail(401, 'sign in again')
                 if uid not in chat.allowed_uids() and uid not in coach_uids():
                     return fail(403, 'uploads are not open for this account yet')
@@ -189,8 +190,15 @@ def add_media_routes(s):
             name = body.get('exercise') or ''
             if slug(name) != key.split('/')[1]:
                 raise ValueError('exercise does not match the upload')
-            db.collection('exercise_media').document(slug(name)).set(
-                {'name': name, 'key': key, 'type': media, 'by': uid, 'at': datetime.now(timezone.utc).isoformat()})
+            at = datetime.now(timezone.utc)
+            if wilo_data._pg(db):
+                db.execute('INSERT INTO app.exercise_media (slug, name, key, type, uploaded_by, at) VALUES '
+                           '(%s, %s, %s, %s, %s, %s) ON CONFLICT (slug) DO UPDATE SET name = EXCLUDED.name, '
+                           'key = EXCLUDED.key, type = EXCLUDED.type, uploaded_by = EXCLUDED.uploaded_by, at = EXCLUDED.at',
+                           [slug(name), name, key, media, uid, at])
+            else:
+                db.collection('exercise_media').document(slug(name)).set(
+                    {'name': name, 'key': key, 'type': media, 'by': uid, 'at': at.isoformat()})
         return {'key': key, 'type': media, 'size': size}
 
     @route('/media/urls')

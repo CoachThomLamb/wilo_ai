@@ -96,13 +96,14 @@ class DatabaseTest(DatabaseTestCase):
 
     def test_migration_applied(self):
         tables = {r[0] for r in self.conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'traces'")}
-        self.assertEqual(tables, {'turns', 'llm_calls', 'tool_calls', 'feedback'})
+        self.assertEqual(tables, {'threads', 'turns', 'llm_calls', 'tool_calls', 'feedback'})
         self.assertTrue(self.conn.execute("SELECT 1 FROM schema_migrations WHERE version = '003_traces'").fetchone())
 
     def test_load_is_idempotent(self):
         out = []
         report = traces_load.load(self.conn, threads(), out=out.append)
         self.assertEqual(self.counts(), (5, 6, 3))  # 5 turns (one a refusal), 6 calls, 3 tool calls
+        self.assertEqual(self.conn.execute('SELECT id, uid FROM traces.threads').fetchall(), [('c1', 'u1')])
         self.assertEqual(report['issues'], {'turns with no usage (before #143)': 1})
         self.assertFalse(any('u1' in line or 'plan my day' in line for line in out))  # counts only
         cost = self.conn.execute('SELECT sum(cost_usd) FROM traces.llm_calls').fetchone()[0]

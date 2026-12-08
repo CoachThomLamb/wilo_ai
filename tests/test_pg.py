@@ -90,7 +90,7 @@ class DatabaseTest(DatabaseTestCase):
             'public.schema_migrations',
             'training.lifts', 'training.lift_groups', 'training.lift_names', 'training.workouts',
             'training.workout_exercises', 'training.sets', 'training.edits', 'training.name_suggestions',
-            'traces.turns', 'traces.llm_calls', 'traces.tool_calls', 'traces.feedback',
+            'traces.threads', 'traces.turns', 'traces.llm_calls', 'traces.tool_calls', 'traces.feedback',
             'app.users', 'app.coach_profiles', 'app.exercise_media'})
 
     def test_every_traces_table_has_uid(self):

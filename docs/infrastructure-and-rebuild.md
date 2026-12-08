@@ -193,10 +193,14 @@ The code-level guide for the connector is [`mcp-server-and-connector-guide.md`](
 
 ### 5.3c Local Postgres (#241)
 
-The database that will replace Firestore. **The app doesn't use it yet.** `wilo/data.py` can already run workouts and
-the coaching profile on it: set `WILO_DATABASE_URL` (the MCP tools and the chat then use it; days, events, todos and
-the chat's own docs stay on Firestore). Don't set it on Render before the tracker reads through the API, or the
-tracker (still on Firestore) and the coach would see different workouts. For now it lives on the laptop in a docker
+The database that will replace Firestore. **The app doesn't use it yet.** The code is ready: with
+`WILO_DATABASE_URL` set on the server, workouts, the coaching profile, the chat's own records (threads, turns, spend,
+daily cap, ratings) and exercise demos live in Postgres, and the tracker reads and writes its workouts through the
+server's `/tracker` API (`wilo/tracker_api.py`, `fe/store.js`) instead of Firestore. It asks `GET /tracker/config`
+which store is on, so main deploys safely before the switch. Live updates: a trigger sends `NOTIFY wilo_workouts`
+(payload: the uid) on every workout change; the server LISTENs and streams `data: changed` to that user's trackers
+(`GET /tracker/events`), which refetch. Firestore keeps sign-in (`users/{uid}`, OAuth docs) and days, events, todos.
+For now it lives on the laptop in a docker
 container `wilo-pg` (Postgres 17, only on 127.0.0.1:5432, data in the volume `wilo-pgdata`; the password is only in
 the container's settings). Production is planned on Render Postgres (#241).
 
@@ -210,6 +214,29 @@ the container's settings). Production is planned on Render Postgres (#241).
 - A database made by the old stacked PRs (#245, #258, #259) has other migration names: drop and recreate it
   (`docker rm -f wilo-pg && docker volume rm wilo-pgdata`, then `start`).
 - Backups once it's on Render: `scripts/pg_backup.sh` (`pg_dump` to `~/Documents/wilo-backups/`).
+- Try the tracker on Postgres before the switch (laptop, local data only): run the server against the local
+  container, `WILO_DATABASE_URL=$(scripts/pg_local.sh url) .venv/bin/python -m wilo.mcp_server --http --port 8000`,
+  serve `fe/` (`python -m http.server 5000 -d fe`) and open `http://localhost:5000`: on localhost the pages talk
+  to `localhost:8000`. A phone can't reach the laptop's localhost, so test on the laptop browser (phone-sized window).
+- Known gaps on Postgres: the tracker's swap to an easier version (`fallback`) isn't kept (the loader drops it too);
+  the Finish card's PRs ignore variations (same rule as today's tracker); spend is the sum of every loaded call, so
+  a user may start closer to the cap than `chat_spend` said.
+
+**Cutover checklist** (Thom runs it; nothing here is automated):
+1. Create Render Postgres (paid tier, same region as `wilo-connector`, Virginia). Copy its *internal* URL.
+2. Load: from the laptop, `DATABASE_URL=<external URL> .venv/bin/python -m wilo.pg_load` (dry run, counts), then
+   with `--write`. It applies the migrations, and prints counts only.
+3. Verify: the loader's count check passed (it rolls back otherwise); spot-check a few workouts with
+   `WILO_DATABASE_URL=<external URL> .venv/bin/python -m wilo.data recent` against what the tracker shows.
+4. Stop writes for a few minutes (tell users; don't train), run step 2 again for the last changes (idempotent).
+5. Set `WILO_DATABASE_URL` (the internal URL) on `wilo-connector` in Render; it redeploys. Open the tracker: it
+   now says Postgres (`GET /tracker/config`), log a set, ask Wilo to change the workout, see it update live.
+6. Firestore read-only for the moved data: in `firestore.rules`, deny writes to `users/{uid}/workouts` and
+   `users/{uid}/coach/**` (keep days, events, todos, `users/{uid}`), deploy rules. A phone that missed the switch
+   then can't write to the old store; its draft keeps the sets.
+7. Rollback: unset `WILO_DATABASE_URL` and revert the rules (anything logged on Postgres meanwhile is only there).
+8. After: delete the one-time loaders (#241 comment), turn on Render's daily backups, move the data check and admin
+   viewer to Postgres.
 
 ### 5.4 Python package `wilo/`
 - `pyproject.toml`: Python ≥ 3.12; dependencies `firebase-admin`, `jsonschema`, `mcp` are **unpinned**. **The code needs MCP SDK v2** (`MCPServer`). Working versions on 2026-10-09: Python 3.14.7, `mcp` 2.3.0, `firebase-admin` 7.7.0, `google-cloud-firestore` 2.31.0, `jsonschema` 4.26.0, `starlette` 1.7.0, `uvicorn` 0.54.0, `pydantic` 2.13.5.
