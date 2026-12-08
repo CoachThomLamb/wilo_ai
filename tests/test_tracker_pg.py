@@ -105,6 +105,18 @@ class TrackerApiTest(ServerTestCase):
         self.assertEqual(self.workouts()[doc_id]['finishedAt'], '2026-10-08T15:00:00.000Z')
         self.assertEqual(self.save({'docId': doc_id, 'status': 'finished'}).status_code, 400)
 
+    def test_a_note_on_an_old_done_workout_keeps_its_times(self):
+        doc_id = self.plan()
+        log = [{**x, 'note': ''} for x in self.workouts()[doc_id]['exercises']]
+        self.save({'docId': doc_id, 'status': 'done', 'finishedAt': '2026-10-08T15:00:00.000Z', 'log': tick(log)})
+        self.conn.execute("UPDATE training.workouts SET started_at = NULL WHERE doc_id = %s", [doc_id])  # as imported
+        log[0]['note'] = 'me no like'
+        self.save({'docId': doc_id, 'status': 'done', 'log': log})
+        w = self.workouts()[doc_id]
+        self.assertEqual(w['log'][0]['note'], 'me no like')
+        self.assertNotIn('startedAt', w)
+        self.assertEqual(w['finishedAt'], '2026-10-08T15:00:00.000Z')
+
     def test_add_remove_and_clear_sets(self):
         doc_id = self.plan()
         log = self.workouts()[doc_id]['exercises']

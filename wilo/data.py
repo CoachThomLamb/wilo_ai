@@ -514,7 +514,7 @@ def save_log(conn, uid, doc_id, body, now):
     if log is not None and not (isinstance(log, list) and all(isinstance(x, dict) for x in log)):
         return {'ok': False, 'error': 'log: a list of exercises'}
     with conn.transaction():
-        found = _rows(conn, 'SELECT id, source, started_at, finished_at FROM training.workouts '
+        found = _rows(conn, 'SELECT id, source, status, started_at, finished_at FROM training.workouts '
                             'WHERE uid = %s AND doc_id = %s', [uid, doc_id])
         if not found and log is None:
             return {'ok': False, 'error': 'not found'}
@@ -522,11 +522,12 @@ def save_log(conn, uid, doc_id, body, now):
             'id': training.write(conn, TRACKER, 'workout', uid=uid, doc_id=doc_id, name=str(body.get('name') or 'Workout'),
                                  date=_day(body.get('assignedFor') or _iso(now)), status='in progress', source='wilo',
                                  created_at=now),
-            'source': 'wilo', 'started_at': None, 'finished_at': None}
+            'source': 'wilo', 'status': 'planned', 'started_at': None, 'finished_at': None}
         fields = {'updated_at': now}
         if status:
             fields['status'] = status
-        if status in ('in progress', 'done') and not w['started_at']:
+        # Started now only when a planned workout starts: editing an old done one (a note) keeps its times.
+        if status in ('in progress', 'done') and w['status'] == 'planned' and not w['started_at']:
             fields['started_at'] = now
         if status == 'done' and not w['finished_at']:  # once finished, it keeps the time it was finished
             fields['finished_at'] = _instant(body.get('finishedAt')) or now
