@@ -9,7 +9,8 @@ Over HTTP (local test of the remote transport; localhost only):
     .venv/bin/python -m wilo.mcp_server --http [--port 8000]          → http://127.0.0.1:8000/mcp, no sign-in
     .venv/bin/python -m wilo.mcp_server --http --auth [--port 8000]   → with sign-in (OAuth + Firebase login, wilo/auth.py)
 
-Same config and key as the script (config/wilo.json; GOOGLE_APPLICATION_CREDENTIALS overrides).
+Same config and key as the script (config/wilo.json; GOOGLE_APPLICATION_CREDENTIALS overrides). With
+WILO_DATABASE_URL set, workouts and the profile are read and written in that Postgres instead (#241, store()).
 Workout and profile writes (assign_workout, change_workout, reopen_workout, update_profile) are dry runs unless write=True.
 Todo, day and event writes save immediately.
 """
@@ -41,7 +42,7 @@ HERE = Path(__file__).resolve().parent
 INSTRUCTIONS = "The user's WILO workout data. Call coaching_method first: it returns the coaching method (coach.md)."
 AUTH = False  # set when serving with sign-in; then current_uid() comes only from the token
 CHAT_UID = ContextVar('chat_uid', default=None)  # set by /chat (wilo/chat.py) after it verifies the Firebase ID token
-_db = None
+_db = _pg = None
 TZ = ZoneInfo(os.environ.get('WILO_TZ', 'America/Toronto'))  # the user's day, same as the chat's (wilo/chat.py)
 
 
@@ -50,9 +51,22 @@ def _today():
 
 
 def db():
+    """Firestore: days, events, todos, the chat's own docs, sign-in. Workouts and the profile too, unless store()
+    says Postgres."""
     global _db
     _db = _db or wilo_data.connect()
     return _db
+
+
+def store():
+    """Where workouts and the coaching profile live: Postgres when WILO_DATABASE_URL is set (#241), else Firestore.
+    One connection, made again if it drops."""
+    global _pg
+    if not os.environ.get('WILO_DATABASE_URL'):
+        return db()
+    if _pg is None or _pg.closed or _pg.broken:
+        _pg = wilo_data.connect_pg()
+    return _pg
 
 
 def current_uid():
@@ -77,7 +91,7 @@ def coaching_method() -> dict[str, Any]:
 def get_profile() -> dict[str, Any]:
     """The user's coaching profile: preferences (what they like and don't), limitations (injuries, pain, what to
     avoid), plan (their current split, schedule, goals) and coach notes. A new user has none yet (exists=false)."""
-    return wilo_data.profile(db(), current_uid())
+    return wilo_data.profile(store(), current_uid())
 
 
 def update_profile(preferences: str | None = None, limitations: str | None = None, plan: str | None = None,
@@ -87,7 +101,7 @@ def update_profile(preferences: str | None = None, limitations: str | None = Non
     are. Returns the changes. Dry run unless write=True."""
     sections = {'preferences': preferences, 'limitations': limitations, 'plan': plan, 'notes': notes}
     edits = {k: v for k, v in sections.items() if v is not None}
-    return wilo_data.update_profile(db(), current_uid(), edits, write, datetime.now(timezone.utc))
+    return wilo_data.update_profile(store(), current_uid(), edits, write, datetime.now(timezone.utc))
 
 
 def workout_schema() -> dict[str, Any]:
@@ -102,46 +116,46 @@ def recent_workouts(status: Literal['planned', 'in progress', 'done'] | None = N
     now (exercises, each with an exId; not for done ones) and the log (what the user did: sets with done are logged;
     status 'in progress' while they train, 'done' after Finish). Trimmed: null, empty or false fields are left out
     (a set without done wasn't done). get_workout returns the whole doc."""
-    return {'workouts': wilo_data.recent(db(), current_uid(), status, limit)}
+    return {'workouts': wilo_data.recent(store(), current_uid(), status, limit)}
 
 
 def current_workout() -> dict[str, Any]:
     """The workout the user is on: the one in progress, else today's plan (else it says what's planned next). Text, one
     line per exercise: exId, name, the plan as it is now and the sets done so far (reps@lbs; s = seconds; 3×10 = three
     sets of 10; a blank weight is left out). The exIds are the ones change_workout takes."""
-    return {'workout': wilo_data.current(db(), current_uid(), _today())}
+    return {'workout': wilo_data.current(store(), current_uid(), _today())}
 
 
 def training_summary(days: int = 14) -> dict[str, Any]:
     """Recent training as text, at most 28 days: one line per workout, newest first, with the sets done (reps@lbs;
     s = seconds; 3×10 = three sets of 10; a blank weight is left out), the user's notes and what wasn't done; then the
     workouts planned from today on. recent_workouts and get_workout have the full detail."""
-    return {'summary': wilo_data.summary(db(), current_uid(), _today(), days)}
+    return {'summary': wilo_data.summary(store(), current_uid(), _today(), days)}
 
 
 def get_workout(doc_id: str) -> dict[str, Any]:
     """One whole workout by its doc ID: the plan as first written, the coach's diffs, the plan as it is now
     (exercises, each with an exId), the log and the status."""
-    return wilo_data.get(db(), current_uid(), doc_id)
+    return wilo_data.get(store(), current_uid(), doc_id)
 
 
 def exercise_history(name: str, limit: int = 5) -> dict[str, Any]:
     """Past sets for an exercise, newest first. Loose match on the name (case, spacing, punctuation,
     plurals, word order), so 'push up' finds 'Pushups'. For synonyms, check exercise_names first."""
-    return {'history': wilo_data.history(db(), current_uid(), name, limit)}
+    return {'history': wilo_data.history(store(), current_uid(), name, limit)}
 
 
 def exercise_names() -> dict[str, Any]:
     """Every distinct exercise name the user has logged, with how often and when last done.
     Names are free text, so the same exercise can appear under several names."""
-    return {'names': wilo_data.names(db(), current_uid())}
+    return {'names': wilo_data.names(store(), current_uid())}
 
 
 def assign_workout(workout: dict[str, Any], write: bool = False) -> dict[str, Any]:
     """Plan a new workout: {name, assignedFor (the date it's for, e.g. '2026-10-08'), exercises}. Validated
     against workout_schema (plannedWorkout). Each exercise gets an exId. Returns the docId and the exercises'
     exIds and order, not the whole workout. Dry run unless write=True."""
-    return wilo_data.assign(db(), current_uid(), workout, write, datetime.now(timezone.utc))
+    return wilo_data.assign(store(), current_uid(), workout, write, datetime.now(timezone.utc))
 
 
 def change_workout(doc_id: str, ops: list[dict[str, Any]], write: bool = False) -> dict[str, Any]:
@@ -150,19 +164,19 @@ def change_workout(doc_id: str, ops: list[dict[str, Any]], write: bool = False) 
     set (exId, fields: name/cue/timed/custom_name/sets), workout (name and/or assignedFor).
     The user's logged sets are never touched; the tracker shows the change right away. Returns the plan's
     exercises (exId, name, number of sets) after the diff. Dry run unless write=True."""
-    return wilo_data.change(db(), current_uid(), doc_id, ops, write, datetime.now(timezone.utc))
+    return wilo_data.change(store(), current_uid(), doc_id, ops, write, datetime.now(timezone.utc))
 
 
 def reopen_workout(doc_id: str, write: bool = False) -> dict[str, Any]:
     """Reopen a finished workout: back to in progress, the same as tapping Done ✓ in the tracker. Its logged
     sets stay, and change_workout works on it again; the tracker shows it right away. Dry run unless write=True."""
-    return wilo_data.reopen(db(), current_uid(), doc_id, write, datetime.now(timezone.utc))
+    return wilo_data.reopen(store(), current_uid(), doc_id, write, datetime.now(timezone.utc))
 
 
 def delete_workout(doc_id: str, write: bool = False) -> dict[str, Any]:
     """Delete a workout that holds no training: not done and no set logged. Workouts with logged sets are
     refused. Returns the deleted workout. Dry run unless write=True."""
-    return wilo_data.delete_workout(db(), current_uid(), doc_id, write)
+    return wilo_data.delete_workout(store(), current_uid(), doc_id, write)
 
 
 def list_todos(include_done: bool = False) -> dict[str, Any]:

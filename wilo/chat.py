@@ -26,6 +26,10 @@ Storage (server only; browsers are denied everything outside users/{uid} by fire
     chat_usage/{uid}_{date}             count: requests today
     chat_spend/{uid}                    usd: what this user's chat has cost in total (for the spend cap)
     chat_feedback/{chatId}              uid, chatId, rating (bad|good|great), note?, at: "How's Wilo doing?"
+These stay on Firestore even with WILO_DATABASE_URL set (only the profile in the context comes from store()).
+Moving them to the traces schema (migrations/003_traces.sql) is its own step: it needs a thread row for the frozen
+context and createdAt (traces.turns has neither), spent() becomes sum(llm_calls.cost_usd), use_quota() a count of
+today's turns, and the turn/usage writes become turns + llm_calls + tool_calls rows.
 
 Env: ANTHROPIC_API_KEY (Render dashboard), WILO_CHAT_MODEL (default claude-sonnet-5-5), WILO_CHAT_EFFORT
 (default medium), WILO_CHAT_UIDS, WILO_CHAT_DAILY_LIMIT (default 100), WILO_CHAT_SPEND_LIMIT (dollars per user,
@@ -175,11 +179,11 @@ async def run_tool(name, args):
     return text, bool(res.is_error)
 
 
-def context(db, uid, now):
+def context(uid, now):
     """What the coach knows when a chat starts. Frozen with the chat: changing it later would edit the prompt
     under earlier turns. The coach reads anything fresher through the tools."""
     local = now.astimezone(TZ)
-    profile = wilo_data.profile(db, uid)
+    profile = wilo_data.profile(srv.store(), uid)
     return (f"Today is {local:%A %Y-%m-%d}, {local:%H:%M} in {TZ.key}.\n\n"
             f"The user's coaching profile (get_profile):\n{json.dumps(profile, default=str)}")
 
@@ -210,7 +214,7 @@ def load_thread(db, uid, chat_id, now):
     if chat_id is None:
         chat_id = secrets.token_urlsafe(12)
         ref = db.collection('chat_threads').document(chat_id)
-        ctx = context(db, uid, now)
+        ctx = context(uid, now)
         ref.set({'uid': uid, 'createdAt': now.isoformat(), 'context': ctx})
         return chat_id, ref, ctx, []
     ref = db.collection('chat_threads').document(chat_id)

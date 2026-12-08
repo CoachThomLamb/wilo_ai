@@ -3,7 +3,8 @@ Postgres for WILO (#241). The schema is modeled tables only, no JSON copy of Fir
 training (workouts, exercises, sets, edits, lifts, records view), traces (the coach chat) and app (users, coach
 profiles, exercise media). wilo/pg_load.py fills them straight from Firestore, read-only.
 
-The app doesn't use Postgres yet: it runs on Firestore. Switching it over is a later PR.
+The app runs on Firestore unless WILO_DATABASE_URL is set: then wilo/data.py reads and writes workouts and the
+profile here (store() in wilo/mcp_server.py). Days, events, todos and the chat's own docs stay on Firestore.
 
     connect(url)   a psycopg connection with the migrations applied
     migrate(conn)  apply each migrations/NNN_*.sql not applied yet, once, in order

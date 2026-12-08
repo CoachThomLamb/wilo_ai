@@ -9,11 +9,11 @@ dependencies = [
     "firebase-admin",
     "jsonschema",
     "mcp",
+    "psycopg[binary]",  # Postgres (#241): used only when WILO_DATABASE_URL is set
 ]
 
 [project.optional-dependencies]
-# Postgres (#241): the schema and the loader. Not installed on Render: the app doesn't use Postgres yet.
-pg = ["psycopg[binary]"]
+pg = []  # kept so `pip install -e ".[pg]"` (CI, docs) still works; psycopg is a main dependency now
 
 [build-system]
 requires = ["setuptools>=68"]

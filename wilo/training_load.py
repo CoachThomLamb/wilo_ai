@@ -148,7 +148,7 @@ def _status(k, plan, seen, replaced, logged):
 def _sets(planned, logged, timed, key, hevy, issues):
     out = []
     for i in range(max(len(planned), len(logged))):
-        row = {'position': i, 'planned_lbs': None, 'planned_reps': None, 'planned_seconds': None, 'planned_tags': {},
+        row = {'position': i, 'planned': i < len(planned), 'planned_lbs': None, 'planned_reps': None, 'planned_seconds': None, 'planned_tags': {},
                'lbs': None, 'reps': None, 'seconds': None, 'tags': {}, 'done': False}
         if i < len(planned):
             ps = planned[i]
@@ -260,7 +260,7 @@ def _insert_many(conn, table, cols, rows):
 
 EX_COLS = ['workout_id', 'ex_key', 'position', 'typed_name', 'cue', 'note', 'timed', 'tags', 'tag_keys', 'media',
            'origin', 'status']
-SET_COLS = ['workout_exercise_id', 'position', 'planned_lbs', 'planned_reps', 'planned_seconds', 'planned_tags',
+SET_COLS = ['workout_exercise_id', 'position', 'planned', 'planned_lbs', 'planned_reps', 'planned_seconds', 'planned_tags',
             'lbs', 'reps', 'seconds', 'tags', 'done']
 
 

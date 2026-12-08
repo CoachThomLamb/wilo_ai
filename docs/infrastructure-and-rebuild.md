@@ -193,7 +193,10 @@ The code-level guide for the connector is [`mcp-server-and-connector-guide.md`](
 
 ### 5.3c Local Postgres (#241)
 
-The database that will replace Firestore. **The app doesn't use it yet.** For now it lives on the laptop in a docker
+The database that will replace Firestore. **The app doesn't use it yet.** `wilo/data.py` can already run workouts and
+the coaching profile on it: set `WILO_DATABASE_URL` (the MCP tools and the chat then use it; days, events, todos and
+the chat's own docs stay on Firestore). Don't set it on Render before the tracker reads through the API, or the
+tracker (still on Firestore) and the coach would see different workouts. For now it lives on the laptop in a docker
 container `wilo-pg` (Postgres 17, only on 127.0.0.1:5432, data in the volume `wilo-pgdata`; the password is only in
 the container's settings). Production is planned on Render Postgres (#241).
 
@@ -203,7 +206,7 @@ the container's settings). Production is planned on Render Postgres (#241).
   exercise media). No JSON copy of Firestore. Not moved: days, events, todos, OAuth docs, the old backups.
 - Load: `scripts/pg_local.sh start`, then `scripts/pg_local.sh load` (dry run: counts the docs, ~1 read per 1,000),
   then `scripts/pg_local.sh load --write` (one Firestore read per doc; Thom OKs it first). Needs
-  `.venv/bin/pip install -e '.[pg]'` once. Safe to run again: each loader brings the tables up to date.
+  `.venv/bin/pip install -e .` once (psycopg). Safe to run again: each loader brings the tables up to date.
 - A database made by the old stacked PRs (#245, #258, #259) has other migration names: drop and recreate it
   (`docker rm -f wilo-pg && docker volume rm wilo-pgdata`, then `start`).
 - Backups once it's on Render: `scripts/pg_backup.sh` (`pg_dump` to `~/Documents/wilo-backups/`).
