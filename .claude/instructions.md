@@ -43,7 +43,9 @@ still matters: it's how Wilo gets better.
   - `wilo/mcp_server.py`: the same functions as MCP tools. Runs locally as `wilo` (stdio) and on Render as the
     hosted connector with OAuth sign-in (`wilo/auth.py`).
   - `wilo/chat.py`: the coach chat behind the tracker's chat sheet. `POST /chat` runs Claude over the same tools;
-    spend cap, invite list and "How's Wilo doing?" ratings live here.
+    invite list and "How's Wilo doing?" ratings live here.
+  - `wilo/billing.py`: plans and Stripe (#248): free week, Wilo Solo $10/mo, the weekly coaching allowance.
+    Off until the Stripe keys are set on Render.
   - `wilo/coach.md`: **the only place for coaching instructions.** Thom writes it.
 - **Pages (`fe/`, Firebase Hosting, served at hiwilo.com and wilo2-1ee44.web.app):** `landing.html` (signed-out
   visitors land here), `index.html` (the tracker: opens on today,

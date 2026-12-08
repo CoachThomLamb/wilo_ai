@@ -295,32 +295,42 @@ class ChatTest(unittest.TestCase):
         finally:
             chat.DAILY_LIMIT = saved
 
-    def test_spend_cap(self):
-        # A user's chat stops answering once it has cost SPEND_LIMIT dollars; the owner has no cap.
-        saved = chat.SPEND_LIMIT, chat.uncapped_uids
-        chat.SPEND_LIMIT, chat.uncapped_uids = 1e-6, lambda: set()   # below one message at any model's price
+    def test_weekly_allowance(self):
+        # #248: the chat pauses once this week's coaching has cost the allowance; the owner has no cap. On Firestore
+        # billing is off: everyone gets the trial allowance, there's no pay screen, and it's back Monday.
+        saved = dict(chat.billing.ALLOWANCE), chat.uncapped_uids
+        chat.billing.ALLOWANCE['trial'], chat.uncapped_uids = 1e-6, lambda: set()   # below one message at any price
         try:
             self.claude(message('end_turn', text('hi')))
-            self.assertEqual(self.post({'message': 'one'}).status_code, 200)
-            self.assertGreater(self.db.store[f'chat_spend/{ME}']['usd'], 0)
+            r = self.post({'message': 'one'})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json()['coaching'], {'state': 'open', 'left': 0.0, 'open': False})
+            week = [v for k, v in self.db.store.items() if k.startswith(f'chat_spend/{ME}_')]
+            self.assertEqual(len(week), 1)
+            self.assertGreater(week[0]['usd'], 0)
             r = self.post({'message': 'two'})
             self.assertEqual(r.status_code, 402)
-            self.assertEqual(r.json()['error'], chat.SPEND_LIMIT_REPLY)
+            self.assertEqual(r.json()['error'], chat.billing.WEEK_USED)
+            self.assertIsNone(r.json()['pay'])
             self.assertEqual(len(chat._client.requests), 1)  # the capped message never reached Claude
             chat.uncapped_uids = lambda: {ME}
             self.claude(message('end_turn', text('hi')))
-            self.assertEqual(self.post({'message': 'three'}).status_code, 200)
+            r = self.post({'message': 'three'})
+            self.assertEqual(r.status_code, 200)
+            self.assertNotIn('coaching', r.json())
         finally:
-            chat.SPEND_LIMIT, chat.uncapped_uids = saved
+            chat.billing.ALLOWANCE.update(saved[0])
+            chat.uncapped_uids = saved[1]
 
-    def test_spend_adds_up_across_messages(self):
+    def test_spend_adds_up_across_messages_per_week(self):
         saved, chat.uncapped_uids = chat.uncapped_uids, lambda: set()
         try:
             self.claude(message('end_turn', text('a')), message('end_turn', text('b')))
             self.post({'message': 'one'})
-            once = self.db.store[f'chat_spend/{ME}']['usd']
+            key = f'chat_spend/{chat.billing.spend_key(ME, chat.datetime.now(chat.timezone.utc))}'
+            once = self.db.store[key]['usd']
             self.post({'message': 'two'})
-            self.assertAlmostEqual(self.db.store[f'chat_spend/{ME}']['usd'], 2 * once)
+            self.assertAlmostEqual(self.db.store[key]['usd'], 2 * once)
         finally:
             chat.uncapped_uids = saved
 

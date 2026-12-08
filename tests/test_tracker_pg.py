@@ -332,21 +332,25 @@ class ChatOnPostgresTest(ServerTestCase):
         self.assertNotEqual(self.post({'message': 'back', 'chatId': chat_id}).json()['chatId'], chat_id)
         self.assertEqual(nxt.requests[0]['messages'], [{'role': 'user', 'content': 'back'}])
 
-    def test_spend_and_daily_caps(self):
-        saved = chat.SPEND_LIMIT, chat.DAILY_LIMIT, chat.uncapped_uids
+    def test_allowance_and_daily_caps(self):
+        saved = dict(chat.billing.ALLOWANCE), chat.DAILY_LIMIT, chat.uncapped_uids
         chat.uncapped_uids = lambda: set()
         try:
-            chat.SPEND_LIMIT = 1e-6
+            chat.billing.ALLOWANCE['trial'] = 1e-6
             chat._client = FakeClaude(message('end_turn', text('hi')))
             self.assertEqual(self.post({'message': 'one'}).status_code, 200)
-            self.assertEqual(self.post({'message': 'two'}).status_code, 402)  # spend = sum(llm_calls.cost_usd)
-            chat.SPEND_LIMIT, chat.DAILY_LIMIT = 100, 2
+            self.assertEqual(self.post({'message': 'two'}).status_code, 402)  # this week's sum(llm_calls.cost_usd)
+            # Last week's spend doesn't count.
+            self.conn.execute("UPDATE traces.llm_calls SET at = at - interval '8 days'")
+            chat.DAILY_LIMIT = 2
             chat._client = FakeClaude(message('end_turn', text('a')), message('end_turn', text('b')))
             self.assertEqual(self.post({'message': 'two'}).status_code, 200)
+            chat.billing.ALLOWANCE['trial'] = 100
             self.assertEqual(self.post({'message': 'three'}).status_code, 429)  # two turns today
             self.assertEqual(len(chat._client.requests), 1)
         finally:
-            chat.SPEND_LIMIT, chat.DAILY_LIMIT, chat.uncapped_uids = saved
+            chat.billing.ALLOWANCE.update(saved[0])
+            chat.DAILY_LIMIT, chat.uncapped_uids = saved[1:]
 
 
 if __name__ == '__main__':

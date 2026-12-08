@@ -13,7 +13,10 @@ handed to the tools through mcp_server.CHAT_UID.
                   "choices": ["Yes", "No"] (only when the coach called offer_choices: the tracker shows buttons, #246)}
 
 Who may use it: WILO_CHAT_UIDS (comma-separated), default the uid in config/wilo.json. It spends our API key,
-so it is not open to every Google account that can sign in. Each user also has a daily cap (WILO_CHAT_DAILY_LIMIT).
+so it is not open to every Google account that can sign in. Each user also has a daily cap (WILO_CHAT_DAILY_LIMIT)
+and a weekly coaching allowance by plan, cost-weighted (wilo/billing.py, #248): when it's used up, or the free week
+is over and they haven't paid, /chat answers 402 with the words to show and, when a card would open it, the pay
+screen ("pay"). Tracking is never blocked.
 
 Storage (server only; browsers are denied everything outside users/{uid} by firestore.rules):
     chat_threads/{chatId}               uid, createdAt, context (frozen when the chat starts)
@@ -24,7 +27,7 @@ Storage (server only; browsers are denied everything outside users/{uid} by fire
                                         it, tools called). Every request, refusals included (#143: the real
                                         token counts; scripts/token-cost/usage_report.py adds them up).
     chat_usage/{uid}_{date}             count: requests today
-    chat_spend/{uid}                    usd: what this user's chat has cost in total (for the spend cap)
+    chat_spend/{uid}_{monday}           usd: what this user's chat has cost this week (for the allowance)
     chat_feedback/{chatId}              uid, chatId, rating (bad|good|great), note?, at: "How's Wilo doing?"
 With WILO_DATABASE_URL set (#241) they are Postgres rows instead (migrations/003_traces.sql, 006), and nothing here
 touches Firestore but the sign-in check:
@@ -33,13 +36,13 @@ touches Firestore but the sign-in check:
                                         turn's API messages, replayed as they are), latency, error. A refusal or an
                                         API error stores no messages.
     traces.llm_calls, traces.tool_calls one per model call (tokens, cost_usd) and per tool call (wilo/traces.py)
-    spend = sum(llm_calls.cost_usd) per uid; today's requests = the user's turns since local midnight
+    this week's spend = sum(llm_calls.cost_usd) per uid since Monday; today's requests = turns since local midnight
     traces.feedback                     one rating per chat
 Wilo's workout edits in a chat carry its thread and turn id (training.CHAT_TURN -> training.edits).
 
 Env: ANTHROPIC_API_KEY (Render dashboard), WILO_CHAT_MODEL (default claude-sonnet-5-5), WILO_CHAT_EFFORT
-(default medium), WILO_CHAT_UIDS, WILO_CHAT_DAILY_LIMIT (default 100), WILO_CHAT_SPEND_LIMIT (dollars per user,
-default 5), WILO_CHAT_UNCAPPED (no spend cap; default the config uid), WILO_TZ (default America/Toronto).
+(default medium), WILO_CHAT_UIDS, WILO_CHAT_DAILY_LIMIT (default 100), WILO_CHAT_UNCAPPED (no allowance or plan check; default
+the config uid), WILO_TZ (default America/Toronto). The allowance and plans: wilo/billing.py.
 """
 
 import json
@@ -54,7 +57,7 @@ from zoneinfo import ZoneInfo
 import anthropic
 
 from wilo import data as wilo_data
-from wilo import token_cost, traces, training
+from wilo import billing, token_cost, traces, training
 
 _pg = wilo_data._pg  # True for a Postgres connection (srv.store() with WILO_DATABASE_URL set)
 
@@ -64,14 +67,9 @@ CHAT_CACHE = {'type': 'ephemeral', 'ttl': '1h'}
 MODEL = os.environ.get('WILO_CHAT_MODEL', 'claude-sonnet-5-5')
 EFFORT = os.environ.get('WILO_CHAT_EFFORT', 'medium')
 DAILY_LIMIT = int(os.environ.get('WILO_CHAT_DAILY_LIMIT', 100))
-# Total a user's chat may cost us, in dollars, before the coach stops answering. A setting, not code: change it on
-# Render. The owner (WILO_CHAT_UNCAPPED, default the uid in config/wilo.json) has no cap.
-SPEND_LIMIT = float(os.environ.get('WILO_CHAT_SPEND_LIMIT', 5))
 # What a signed-in account that isn't on WILO_CHAT_UIDS sees, right after sign-in and if it tries to chat.
 WAITLIST_REPLY = ("Thanks for signing up! If you're on the invite list, your account will be activated shortly. "
                   "If you aren't, stay tuned: we'll email you once Wilo goes into public beta.")
-SPEND_LIMIT_REPLY = ("You've used up the free coaching for now. Your workouts are all saved. "
-                     "Thom will get in touch about keeping Wilo going.")
 TZ = ZoneInfo(os.environ.get('WILO_TZ', 'America/Toronto'))
 MAX_STEPS = 12  # model calls per message: enough for a read-heavy plan, a stop for a runaway loop
 MAX_MESSAGE = 4000
@@ -130,35 +128,35 @@ def uncapped_uids():
     return {u.strip() for u in os.environ.get('WILO_CHAT_UNCAPPED', wilo_data.CONFIG['uid']).split(',') if u.strip()}
 
 
-def verified_uid(request):
-    """The uid in the request's Firebase ID token (Authorization: Bearer ...), or None. Also used by the tracker's
-    API (wilo/tracker_api.py)."""
+def verified_token(request):
+    """The claims of the request's Firebase ID token (Authorization: Bearer ...): uid, email, ... or None."""
     from firebase_admin import auth as firebase_auth
     srv.db()  # initialises the Firebase app the token check needs (no reads)
     try:
         token = request.headers.get('authorization', '').removeprefix('Bearer ').strip()
-        return firebase_auth.verify_id_token(token)['uid']
+        claims = firebase_auth.verify_id_token(token)
+        return claims if claims.get('uid') else None
     except Exception:
         return None
 
 
-def spent(db, uid):
-    """Dollars this user's chat has cost so far. Firestore: counted since the cap shipped. Postgres: every call."""
-    if _pg(db):
-        return float(db.execute('SELECT coalesce(sum(cost_usd), 0) FROM traces.llm_calls WHERE uid = %s',
-                                [uid]).fetchone()[0])
-    snap = db.collection('chat_spend').document(uid).get()
-    return ((snap.to_dict() or {}).get('usd', 0) if snap.exists else 0)
+def verified_uid(request):
+    """The uid in the request's Firebase ID token, or None. Also used by the tracker's API (wilo/tracker_api.py)
+    and billing (wilo/billing.py)."""
+    claims = verified_token(request)
+    return claims['uid'] if claims else None
 
 
 def add_spend(db, uid, calls, now):
-    """Add this request's cost atomically (Increment on the server), so two messages finishing together can't
-    overwrite each other's spend. The check before a message is a plain read: concurrent messages can overshoot the
-    cap by at most one message each, since the cost is only known after Claude answers."""
+    """Firestore: add this request's cost to the week's total atomically (Increment on the server), so two messages
+    finishing together can't overwrite each other's spend. The check before a message is a plain read: concurrent
+    messages can overshoot the allowance by at most one message each, since the cost is only known after Claude
+    answers. (Postgres needs nothing: the week's spend is a sum over traces.llm_calls.)"""
     from google.cloud.firestore import Increment
     cost = sum(token_cost.call_cost(c) for c in calls)
-    db.collection('chat_spend').document(uid).set({'uid': uid, 'usd': Increment(cost), 'updated': now.isoformat()},
-                                                  merge=True)
+    db.collection('chat_spend').document(billing.spend_key(uid, now)).set(
+        {'uid': uid, 'usd': Increment(cost), 'week': f'{billing.week_start(now):%Y-%m-%d}', 'updated': now.isoformat()},
+        merge=True)
 
 
 async def tools():
@@ -394,6 +392,11 @@ def cors(request):
             'Access-Control-Allow-Headers': 'Authorization, Content-Type', 'Access-Control-Max-Age': '600'}
 
 
+def coaching(standing):
+    """The part of billing.standing() the chat shows: how much coaching is left this week (0-1), and the plan."""
+    return {k: standing[k] for k in ('state', 'left', 'open')}
+
+
 def add_chat_routes(s):
     from starlette.responses import JSONResponse, Response
 
@@ -469,8 +472,11 @@ def add_chat_routes(s):
             return fail(400, f'send {{"message": "...", "chatId": optional}}, message up to {MAX_MESSAGE} characters')
         db, now = srv.store(), datetime.now(timezone.utc)
         capped = uid not in uncapped_uids()
-        if capped and spent(db, uid) >= SPEND_LIMIT:
-            return fail(402, SPEND_LIMIT_REPLY)
+        if capped:  # the plan and this week's allowance (wilo/billing.py): tracking still works, the coach pauses
+            standing = billing.standing(db, uid, now)
+            if not standing['open']:
+                return JSONResponse({'error': standing['message'], 'pay': standing['pay'],
+                                     'coaching': coaching(standing)}, status_code=402, headers=headers)
         if not use_quota(db, uid, now):
             return fail(429, f"that's {DAILY_LIMIT} messages today; the coach is back tomorrow")
         thread = load_thread(db, uid, chat_id, now)
@@ -495,6 +501,8 @@ def add_chat_routes(s):
         out = {'chatId': chat_id, 'reply': reply, 'tools': used}
         if choices:
             out['choices'] = choices
+        if capped:  # "coaching left this week", after this message
+            out['coaching'] = coaching(billing.standing(db, uid, datetime.now(timezone.utc)))
         return JSONResponse(out, headers=headers)
 
 

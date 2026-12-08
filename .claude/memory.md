@@ -7,8 +7,9 @@ Earlier: does an AI *plan* make Thom's training better (#25, from 2026-10-05).
 ## Status (2026-11-20)
 - hiwilo.com serves the landing page and the app. Signed-out visitors land on `landing.html`.
 - The coach lives in the tracker's chat (`fe/chat.js` → `wilo/chat.py` on Render). Usage is recorded per request
-  (#143); each user has a spend cap (`WILO_CHAT_SPEND_LIMIT`, default $5) and new accounts wait on an invite list
-  (`WILO_CHAT_UIDS`).
+  (#143); each user has a weekly cost-weighted coaching allowance (`wilo/billing.py`, #248, replaced the $5 lifetime
+  spend cap) and new accounts wait on an invite list (`WILO_CHAT_UIDS`). Paid plan (free week, no card, then $10/mo
+  via Stripe) is built but off until the Stripe keys are on Render.
 - Workouts flow through Firestore as one doc per workout (#126): the coach plans → `users/{uid}/workouts` → the
   tracker logs into the same doc → the coach reads it back.
 - The Claude connector (`https://wilo-connector.onrender.com/mcp`) still works; locally, Claude Code uses the
