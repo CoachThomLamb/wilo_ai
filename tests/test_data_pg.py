@@ -187,6 +187,18 @@ class ReadTest(PgTestCase):
         self.assertEqual(row['log'][0], {'exId': 'u-a1', 'name': 'Calf raises ', 'sets': [
             {'lbs': 60, 'reps': 10, 'done': True}, {'lbs': 60, 'reps': 10, 'done': True}, {'lbs': 50, 'reps': 10}]})
 
+    def test_log_keeps_a_custom_value_and_leaves_out_an_exercise_removed_before_logging(self):
+        first = [{'exId': 'x1', 'name': 'Seated calf raises', 'sets': [{'lbs': 50, 'reps': 10}]},
+                 {'exId': 'x2', 'name': 'Nordic curl', 'sets': [{'reps': 5}, {'reps': 5}]}]
+        self.seed({(UID, 'calves'): {
+            'name': 'calves', 'status': 'done', 'assignedFor': '2026-12-01', 'finishedAt': '2026-12-01T23:00:00Z',
+            'plan': first, 'diffs': [], 'exercises': first[:1],
+            'log': [{'exId': 'x1', 'name': 'Seated calf raises', 'sets': [{'lbs': 50, 'reps': 10, 'custom': '30',
+                                                                          'done': True}]}]}})
+        log = wilo_data.get(self.conn, UID, 'calves')['log']
+        self.assertEqual([x['exId'] for x in log], ['x1'])  # x2 was taken out with nothing logged
+        self.assertEqual(log[0]['sets'][0]['custom'], '30')  # typed with no custom column, still kept
+
     def test_history_names_and_isolation(self):
         h = wilo_data.history(self.conn, UID, 'push up', 5)
         self.assertEqual([(x['docId'], x['sets']) for x in h], [('pushups', [{'lbs': '', 'reps': 10, 'done': True}])])
