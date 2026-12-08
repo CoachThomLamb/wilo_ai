@@ -58,7 +58,17 @@ const day = v => {
 const firestore = {
   listen: (on, onErr) => onSnapshot(a().userCol("workouts"),
     snap => on(snap.docs.map(d => ({ docId: d.id, doc: d.data() }))), onErr),
-  save: (docId, fields) => updateDoc(a().userDoc("workouts", docId), fields),
+  // The rules answer permission-denied (not not-found) for a doc that isn't there, so check before giving up:
+  // the tracker makes the doc on not-found.
+  async save(docId, fields) {
+    const ref = a().userDoc("workouts", docId);
+    try { await updateDoc(ref, fields); }
+    catch (err) {
+      if (err.code === "permission-denied" && !(await getDoc(ref)).exists())
+        throw Object.assign(new Error("not found"), { code: "not-found" });
+      throw err;
+    }
+  },
   create: (docId, doc) => setDoc(a().userDoc("workouts", docId), doc),
   async records() {
     const snap = await getDoc(a().userDoc("coach", "records"));
