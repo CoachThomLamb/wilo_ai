@@ -15,8 +15,8 @@ Earlier: does an AI *plan* make Thom's training better (#25, from 2026-10-05).
   `wilo` stdio server.
 - Firestore free tier: 50k reads a day for the whole app (hit on 2026-11-19 by a polling admin viewer). Reads that
   load a user's whole history are #225.
-- Postgres migration on hold (since 2026-10-06): stay on Firestore, but don't over-invest in Firestore-only
-  infrastructure.
+- Postgres migration (#241, restarted 2026-11-25): schema + Firestore loader in; the app still runs on Firestore.
+  Don't over-invest in Firestore-only infrastructure.
 
 ## Decisions
 - No Qdrant, no admin agent. Firestore holds the data.

@@ -1,5 +1,6 @@
 # Run the tests on every PR and every push to main (#46). No secrets: the Python tests use an in-memory
-# Firestore (tests/test_wilo_data.py's FakeDB) and fake Claude replies; the tracker tests run with plain node.
+# Firestore (tests/test_wilo_data.py's FakeDB), fake Claude replies and a throwaway Postgres (the service below,
+# for the #241 schema and loader tests); the tracker tests run with plain node.
 name: Tests
 on:
   pull_request:
@@ -10,13 +11,23 @@ permissions:
 jobs:
   python:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 15
+    env:
+      WILO_TEST_DATABASE_URL: postgresql://postgres:test@localhost:5432/postgres  # emptied by the tests
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'   # same as the Dockerfile
           cache: pip
-      - run: pip install -e .
+      - run: pip install -e ".[pg]"
       - run: python -m unittest discover -s tests -v
   tracker:
     runs-on: ubuntu-latest

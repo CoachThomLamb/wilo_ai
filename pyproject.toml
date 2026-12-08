@@ -11,6 +11,10 @@ dependencies = [
     "mcp",
 ]
 
+[project.optional-dependencies]
+# Postgres (#241): the schema and the loader. Not installed on Render: the app doesn't use Postgres yet.
+pg = ["psycopg[binary]"]
+
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
