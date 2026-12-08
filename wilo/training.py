@@ -21,12 +21,12 @@ FIELDS = {  # what write() may change, per kind
     'workout': {'name', 'date', 'status', 'planned_by', 'started_at', 'updated_at', 'finished_at', 'rating', 'note'},
     'workout_exercise': {'position', 'typed_name', 'lift_id', 'cue', 'note', 'timed', 'tags', 'tag_keys', 'media',
                          'status', 'replaced_by'},
-    'set': {'position', 'planned_lbs', 'planned_reps', 'planned_seconds', 'planned_tags', 'lbs', 'reps', 'seconds',
+    'set': {'position', 'planned', 'planned_lbs', 'planned_reps', 'planned_seconds', 'planned_tags', 'lbs', 'reps', 'seconds',
             'tags', 'done', 'done_at'},
 }
 PARENT = {'workout': ('uid', 'doc_id'), 'workout_exercise': ('workout_id',), 'set': ('workout_exercise_id',)}
 JSON_COLUMNS = {'tags', 'tag_keys', 'media', 'planned_tags'}
-CREATE_ONLY = {'workout': {'source', 'created_at'}}  # set when a workout is made, never changed
+CREATE_ONLY = {'workout': {'source', 'created_at'}, 'workout_exercise': {'ex_key', 'origin'}}  # set once, at creation
 
 
 @dataclass

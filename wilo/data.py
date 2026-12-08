@@ -11,6 +11,12 @@ touches the plan.
 What the coach reads is a view, not the whole doc (#143: every tool result is resent on each later
 call of a chat): no original plan or diffs, no bookkeeping, no empty fields, at most MAX_LIST.
 
+Postgres (#241): with WILO_DATABASE_URL set, the server hands these functions a Postgres connection
+(connect_pg) instead of Firestore for workouts and the profile; days, events and todos stay on Firestore. The
+functions take either and return the same shapes. On Postgres a workout is rows (migrations/001_training.sql):
+reads build the same doc from them (the plan as it is now and the log; no original plan or diffs, the changes
+are in training.edits), and writes go through wilo/training.py write(), so every change is logged.
+
 Settings come from config/wilo.json, and the workout shape from
 schema/workout.schema.json. Output is JSON on stdout.
 
@@ -23,7 +29,7 @@ schema/workout.schema.json. Output is JSON on stdout.
     .venv/bin/python -m wilo.data records [--all] [--write]
 
 assign and change are dry runs unless --write is passed. GOOGLE_APPLICATION_CREDENTIALS,
-if set, overrides the key path in the config.
+if set, overrides the key path in the config. WILO_DATABASE_URL, if set, points them at Postgres (not records).
 """
 
 import argparse
@@ -32,10 +38,12 @@ import json
 import os
 import re
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
+
+from wilo import training
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = json.loads((ROOT / 'config' / 'wilo.json').read_text())
@@ -82,6 +90,30 @@ def connect():
 
 def collection(db, uid, name):
     return db.collection('users').document(uid).collection(name)
+
+
+def connect_pg(url=None):
+    """Postgres (#241) at url or $WILO_DATABASE_URL, migrations applied."""
+    from wilo import pg
+    return pg.connect(url or os.environ['WILO_DATABASE_URL'])
+
+
+def _pg(db):
+    """True for a Postgres connection, False for Firestore."""
+    return hasattr(db, 'execute')
+
+
+def _rows(conn, query, args):
+    from psycopg.rows import dict_row
+    return conn.cursor(row_factory=dict_row).execute(query, args).fetchall()
+
+
+def _day(value):
+    """A workout's date (assignedFor) as a date, or None if it isn't one."""
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except ValueError:
+        return None
 
 
 # ---- the plan: diffs -------------------------------------------------------
@@ -147,11 +179,17 @@ def assign(db, uid, workout, write, now):
     key = doc_id(doc, now)
     path = f'users/{uid}/{WORKOUTS}/{key}'
     errors = validate(doc)
+    if _pg(db) and not _day(doc['assignedFor']):
+        errors.append(f"assignedFor: {doc['assignedFor']!r} is not a YYYY-MM-DD date")
     if errors:
         return {'ok': False, 'errors': errors}
     out = {'docId': key, 'name': doc['name'], 'assignedFor': doc['assignedFor'], 'exercises': _outline(plan)}
     if not write:
         return {'ok': True, 'dryRun': True, 'path': path, **out}
+    if _pg(db):
+        if not _pg_assign(db, uid, key, doc, now):
+            return {'ok': False, 'errors': [f'{path} already exists']}
+        return {'ok': True, 'path': path, **out}
     ref = collection(db, uid, WORKOUTS).document(key)
     if ref.get().exists:
         return {'ok': False, 'errors': [f'{path} already exists']}
@@ -159,15 +197,21 @@ def assign(db, uid, workout, write, now):
     return {'ok': ref.get().to_dict() == doc, 'path': path, **out}
 
 
+def _read(db, uid, doc_id):
+    """One workout doc, or None."""
+    if _pg(db):
+        return _pg_workouts(db, uid, doc_id).get(doc_id)
+    snap = collection(db, uid, WORKOUTS).document(doc_id).get()
+    return snap.to_dict() if snap.exists else None
+
+
 def change(db, uid, doc_id, ops, write, now):
     """Add one diff (a list of ops) to a workout's plan. Returns the plan's outline as it would be / now is.
     Refuses a done workout: its plan is history. Never touches the log. Dry run unless write."""
     path = f'users/{uid}/{WORKOUTS}/{doc_id}'
-    ref = collection(db, uid, WORKOUTS).document(doc_id)
-    snap = ref.get()
-    if not snap.exists:
+    doc = _read(db, uid, doc_id)
+    if doc is None:
         return {'ok': False, 'errors': [f'{path} not found']}
-    doc = snap.to_dict()
     if doc.get('status') == 'done':
         return {'ok': False, 'errors': [f'{path} is done; its plan is history until reopened (reopen_workout)']}
     if not ops:
@@ -183,19 +227,27 @@ def change(db, uid, doc_id, ops, write, now):
         if op['op'] == 'set' and 'sets' in op['fields']:
             op['fields']['sets'] = _planned_sets([{'sets': op['fields']['sets']}])[0]['sets']
         stored.append(op)
-    diffs = doc.get('diffs', []) + [{'at': _iso(now), 'ops': stored}]
+    diff = {'at': _iso(now), 'ops': stored}
+    # Postgres keeps the plan as it is now (its changes are in training.edits); Firestore replays every diff
+    plan, diffs = (doc['exercises'], [diff]) if _pg(db) else (doc.get('plan', []), doc.get('diffs', []) + [diff])
     try:
-        exercises, fields = apply_diffs(doc.get('plan', []), diffs)
+        exercises, fields = apply_diffs(plan, diffs)
     except ValueError as e:
         return {'ok': False, 'errors': [str(e)]}
     update = {'diffs': diffs, 'exercises': exercises, 'nextExId': next_id, **fields}
-    errors = validate({**doc, **update})
+    errors = validate({**doc, 'plan': plan, **update})
+    if _pg(db) and 'assignedFor' in fields and not _day(fields['assignedFor']):
+        errors.append(f"assignedFor: {fields['assignedFor']!r} is not a YYYY-MM-DD date")
     if errors:
         return {'ok': False, 'errors': errors}
     out = {'exercises': _outline(exercises), **fields}
     if not write:
         return {'ok': True, 'dryRun': True, 'path': path, **out}
-    ref.update(update)  # only the plan's fields: the tracker's log is left as it is
+    if _pg(db):
+        _pg_change(db, uid, doc_id, exercises, fields,
+                   {o['exId']: o['exercise']['exId'] for o in stored if o['op'] == 'replace'})
+    else:
+        collection(db, uid, WORKOUTS).document(doc_id).update(update)  # only the plan's fields: the log stays
     return {'ok': True, 'path': path, **out}
 
 
@@ -203,16 +255,19 @@ def reopen(db, uid, doc_id, write, now):
     """A done workout back to in progress, the same as tapping Done ✓ in the tracker (#237, #250): its log,
     finishedAt and rating stay, and change works on it again. Dry run unless write."""
     path = f'users/{uid}/{WORKOUTS}/{doc_id}'
-    ref = collection(db, uid, WORKOUTS).document(doc_id)
-    snap = ref.get()
-    if not snap.exists:
+    doc = _read(db, uid, doc_id)
+    if doc is None:
         return {'ok': False, 'errors': [f'{path} not found']}
-    status = snap.to_dict().get('status')
+    status = doc.get('status')
     if status != 'done':
         return {'ok': False, 'errors': [f'{path} is {status}, not done; nothing to reopen']}
     if not write:
         return {'ok': True, 'dryRun': True, 'path': path, 'status': 'in progress'}
-    ref.update({'status': 'in progress', 'updatedAt': _iso(now)})
+    if _pg(db):
+        training.write(db, _coach('reopen_workout'), 'workout', _pg_id(db, uid, doc_id), status='in progress',
+                       updated_at=now)
+    else:
+        collection(db, uid, WORKOUTS).document(doc_id).update({'status': 'in progress', 'updatedAt': _iso(now)})
     return {'ok': True, 'path': path, 'status': 'in progress'}
 
 
@@ -221,11 +276,9 @@ def delete_workout(db, uid, doc_id, write):
     mistake can be made again; logged sets can't, so those workouts are refused. Returns the deleted doc
     (so the chat keeps a copy). Dry run unless write."""
     path = f'users/{uid}/{WORKOUTS}/{doc_id}'
-    ref = collection(db, uid, WORKOUTS).document(doc_id)
-    snap = ref.get()
-    if not snap.exists:
+    doc = _read(db, uid, doc_id)
+    if doc is None:
         return {'ok': False, 'errors': [f'{path} not found']}
-    doc = snap.to_dict()
     if doc.get('status') == 'done':
         return {'ok': False, 'errors': [f'{path} is done; its training is history and is not deleted']}
     if any(s.get('done') for e in doc.get('log', []) if not e.get('removed') for s in e.get('sets', [])):
@@ -233,8 +286,170 @@ def delete_workout(db, uid, doc_id, write):
     out = {'docId': doc_id, 'name': doc.get('name'), 'assignedFor': doc.get('assignedFor'), 'status': doc.get('status')}
     if not write:
         return {'ok': True, 'dryRun': True, 'path': path, **out}
-    ref.delete()
+    if _pg(db):  # its rows and edit lines go with it
+        db.execute('DELETE FROM training.workouts WHERE uid = %s AND doc_id = %s', [uid, doc_id])
+    else:
+        collection(db, uid, WORKOUTS).document(doc_id).delete()
     return {'ok': True, 'path': path, 'deleted': {**out, **doc}}
+
+
+# ---- workouts on Postgres (#241) ---------------------------------------------
+# The same docs as Firestore's, built from training.workouts / workout_exercises / sets. The plan as it is now
+# (exercises) is the plan's rows still active, with their planned sets; the log is every row the user could see
+# (none for a planned workout), with what was logged. No plan as first written and no diffs: each change is in
+# training.edits, and `changes` counts them. Writes are Wilo's (by 'wilo', source 'chat') through training.write().
+# Every query is filtered by uid.
+
+def _coach(reason):
+    return training.Who('wilo', 'chat', reason=reason)
+
+
+def _pg_id(conn, uid, doc_id):
+    row = conn.execute('SELECT id FROM training.workouts WHERE uid = %s AND doc_id = %s', [uid, doc_id]).fetchone()
+    return row and row[0]
+
+
+def _tag_key(x):
+    return (x.get('custom_name') or '').strip() or None
+
+
+def _planned(s, timed, key):
+    """A plan's set as a row's planned columns."""
+    n = None if s.get('reps') in (None, '') else s['reps']
+    return {'planned': True, 'planned_lbs': None if s.get('lbs') in (None, '') else s['lbs'],
+            'planned_reps': None if timed else n, 'planned_seconds': n if timed else None,
+            'planned_tags': {key: s['custom']} if key and s.get('custom') not in (None, '') else {}}
+
+
+def _pg_add_exercise(conn, who, workout_id, x, position):
+    key = _tag_key(x)
+    ex_id = training.write(conn, who, 'workout_exercise', workout_id=workout_id, ex_key=x['exId'], position=position,
+                           typed_name=x['name'], cue=x.get('cue') or None, timed=bool(x.get('timed')),
+                           tag_keys=[key] if key else [], origin='plan')
+    for i, s in enumerate(x.get('sets', [])):
+        training.write(conn, who, 'set', workout_exercise_id=ex_id, position=i, **_planned(s, x.get('timed'), key))
+    return ex_id
+
+
+def _pg_update_exercise(conn, who, ex_id, x, position):
+    """Bring an exercise's row and its planned sets to x. Logged values are left as they are."""
+    key = _tag_key(x)
+    training.write(conn, who, 'workout_exercise', ex_id, position=position, typed_name=x['name'],
+                   cue=x.get('cue') or None, timed=bool(x.get('timed')), tag_keys=[key] if key else [])
+    rows = [r[0] for r in conn.execute(
+        'SELECT id FROM training.sets WHERE workout_exercise_id = %s ORDER BY position, id', [ex_id])]
+    sets = x.get('sets', [])
+    for i, s in enumerate(sets):
+        f = _planned(s, x.get('timed'), key)
+        if i < len(rows):
+            training.write(conn, who, 'set', rows[i], **f)
+        else:
+            training.write(conn, who, 'set', workout_exercise_id=ex_id, position=i, **f)
+    for set_id in rows[len(sets):]:  # no longer planned; a logged value stays
+        training.write(conn, who, 'set', set_id, planned=False, planned_lbs=None, planned_reps=None,
+                       planned_seconds=None, planned_tags={})
+
+
+def _pg_assign(conn, uid, key, doc, now):
+    """Write a new workout's rows. False if the doc id is taken."""
+    who = _coach('assign_workout')
+    with conn.transaction():
+        if _pg_id(conn, uid, key):
+            return False
+        wid = training.write(conn, who, 'workout', uid=uid, doc_id=key, name=doc['name'],
+                             date=_day(doc['assignedFor']), status='planned', source='wilo', planned_by='wilo',
+                             created_at=now)
+        for i, x in enumerate(doc['plan']):
+            _pg_add_exercise(conn, who, wid, x, i)
+    return True
+
+
+def _pg_change(conn, uid, doc_id, exercises, fields, replaced):
+    """Bring a workout's plan rows to `exercises` (the plan after the change): new exIds get rows, ones gone from
+    the plan become removed (or replaced, pointing at what replaced them). One transaction."""
+    who = _coach('change_workout')
+    with conn.transaction():
+        wid = _pg_id(conn, uid, doc_id)
+        w = {'name': fields['name']} if 'name' in fields else {}
+        if 'assignedFor' in fields:
+            w['date'] = _day(fields['assignedFor'])
+        if w:
+            training.write(conn, who, 'workout', wid, **w)
+        rows = dict(conn.execute("SELECT ex_key, id FROM training.workout_exercises WHERE workout_id = %s "
+                                 "AND origin <> 'user' AND status = 'active'", [wid]).fetchall())
+        ids = {}
+        for i, x in enumerate(exercises):
+            if x['exId'] in rows:
+                ids[x['exId']] = rows.pop(x['exId'])
+                _pg_update_exercise(conn, who, ids[x['exId']], x, i)
+            else:
+                ids[x['exId']] = _pg_add_exercise(conn, who, wid, x, i)
+        for k, ex_id in rows.items():
+            new = ids.get(replaced.get(k))
+            training.write(conn, who, 'workout_exercise', ex_id,
+                           **({'status': 'replaced', 'replaced_by': new} if new else {'status': 'removed'}))
+
+
+def _hevy_custom(tags):
+    """A Hevy set's tags back as its custom text ('failure, RPE 9.5'), the way hevy_import.py wrote it."""
+    return ', '.join(f'RPE {tags[k]}' if k == 'rpe' else str(tags[k])
+                     for k in ('type', 'distance', 'rpe', 'hevy') if k in tags)
+
+
+def _pg_set(lbs, reps, seconds, tags, key, done):
+    n = reps if reps is not None else seconds
+    out = {'lbs': '' if lbs is None else training._json(lbs), 'reps': '' if n is None else training._json(n),
+           'done': bool(done)}
+    custom = tags.get(key) if key else _hevy_custom(tags)
+    if custom not in (None, ''):
+        out['custom'] = custom
+    return out
+
+
+def _pg_exercise(x, sets, plan):
+    """An exercise row as the doc has it: in the plan (planned sets, never done) or in the log (what was logged)."""
+    key = x['tag_keys'][0] if x['tag_keys'] else None
+    out = {'exId': x['ex_key'], 'name': x['typed_name']}
+    out.update({k: v for k, v in (('timed', x['timed']), ('cue', x['cue']), ('custom_name', key)) if v})
+    if plan:
+        out['sets'] = [_pg_set(s['planned_lbs'], s['planned_reps'], s['planned_seconds'], s['planned_tags'], key, False)
+                       for s in sets if s['planned']]
+        return out
+    out.update({k: v for k, v in (('note', x['note']), ('media', x['media']), ('removed', x['status'] == 'removed'))
+                if v})
+    out['sets'] = [_pg_set(s['lbs'], s['reps'], s['seconds'], s['tags'], key, s['done']) for s in sets]
+    return out
+
+
+def _pg_workouts(conn, uid, doc_id=None):
+    """{doc_id: doc} for the user's workouts (only doc_id's if given), in three queries whatever the count."""
+    where, args = ('w.uid = %s', [uid]) if doc_id is None else ('w.uid = %s AND w.doc_id = %s', [uid, doc_id])
+    ws = _rows(conn, 'SELECT w.*, (SELECT count(DISTINCT e.at) FROM training.edits e WHERE e.workout_id = w.id AND '
+                     "(e.reason = 'change_workout' OR (e.source = 'import' AND e.by = 'wilo'))) AS changes "
+                     f'FROM training.workouts w WHERE {where}', args)
+    exs, sets = {}, {}
+    for x in _rows(conn, 'SELECT we.* FROM training.workout_exercises we JOIN training.workouts w '
+                         f'ON w.id = we.workout_id WHERE {where} ORDER BY we.position, we.id', args):
+        exs.setdefault(x['workout_id'], []).append(x)
+    for s in _rows(conn, 'SELECT s.* FROM training.sets s JOIN training.workout_exercises we ON we.id = '
+                         's.workout_exercise_id JOIN training.workouts w ON w.id = we.workout_id '
+                         f'WHERE {where} ORDER BY s.position, s.id', args):
+        sets.setdefault(s['workout_exercise_id'], []).append(s)
+    out = {}
+    for w in ws:
+        rows = exs.get(w['id'], [])
+        xs = [int(x['ex_key'][1:]) for x in rows if re.fullmatch(r'x\d+', x['ex_key'] or '')]
+        doc = {'id': w['doc_id'], 'name': w['name'], 'status': w['status'], 'source': w['source'],
+               'assignedFor': w['date'] and w['date'].isoformat(), 'rating': w['rating'], 'note': w['note'],
+               **{k: w[c] and _iso(w[c]) for k, c in (('createdAt', 'created_at'), ('startedAt', 'started_at'),
+                                                       ('updatedAt', 'updated_at'), ('finishedAt', 'finished_at'))},
+               'exercises': [_pg_exercise(x, sets.get(x['id'], []), True) for x in rows
+                             if x['origin'] != 'user' and x['status'] == 'active'],
+               'log': [] if w['status'] == 'planned' else [_pg_exercise(x, sets.get(x['id'], []), False)
+                                                           for x in rows if x['status'] != 'replaced'],
+               'nextExId': max(xs, default=0) + 1, 'changes': w['changes']}
+        out[w['doc_id']] = {k: v for k, v in doc.items() if v not in (None, '', 0) or k in ('exercises', 'log')}
+    return out
 
 
 # ---- reading ---------------------------------------------------------------
@@ -246,7 +461,10 @@ def when(w):
 
 def workouts(db, uid, status=None):
     """The user's whole workout docs, newest first; only one status if given."""
-    docs = [{'docId': d.id, **d.to_dict()} for d in collection(db, uid, WORKOUTS).stream()]
+    if _pg(db):
+        docs = [{'docId': k, **d} for k, d in _pg_workouts(db, uid).items()]
+    else:
+        docs = [{'docId': d.id, **d.to_dict()} for d in collection(db, uid, WORKOUTS).stream()]
     return sorted([w for w in docs if not status or w.get('status') == status], key=when, reverse=True)
 
 
@@ -269,8 +487,8 @@ def view(w):
         out['exercises'] = slim(w.get('exercises', []))
     if w.get('log'):
         out['log'] = slim(w['log'], ('instanceId', 'fallback', 'cue'))
-    if w.get('diffs'):
-        out['changes'] = len(w['diffs'])
+    if changes := len(w.get('diffs') or []) or w.get('changes'):  # on Postgres, counted from training.edits
+        out['changes'] = changes
     return out
 
 
@@ -284,8 +502,8 @@ def recent(db, uid, status, limit):
 
 
 def get(db, uid, doc_id):
-    snap = collection(db, uid, WORKOUTS).document(doc_id).get()
-    return {'docId': snap.id, **snap.to_dict()} if snap.exists else {'ok': False, 'errors': ['not found']}
+    doc = _read(db, uid, doc_id)
+    return {'docId': doc_id, **doc} if doc is not None else {'ok': False, 'errors': ['not found']}
 
 
 # ---- short answers for the coach (#143) -------------------------------------
@@ -657,9 +875,14 @@ def _profile_ref(db, uid):
 
 def profile(db, uid):
     """The user's coaching profile. A new user has none yet: empty sections, exists=False."""
-    snap = _profile_ref(db, uid).get()
-    doc = snap.to_dict() if snap.exists else {}
-    return {'exists': snap.exists, 'profile': {k: doc.get(k, '') for k in PROFILE_SECTIONS},
+    if _pg(db):  # app.coach_profiles: a section the user doesn't have is NULL
+        rows = _rows(db, 'SELECT * FROM app.coach_profiles WHERE uid = %s', [uid])
+        doc = {k: v for k, v in (rows[0] if rows else {}).items() if v is not None}
+        exists, doc['updatedAt'] = bool(rows), doc.get('updated_at') and _iso(doc['updated_at'])
+    else:
+        snap = _profile_ref(db, uid).get()
+        exists, doc = snap.exists, snap.to_dict() if snap.exists else {}
+    return {'exists': exists, 'profile': {k: doc.get(k, '') for k in PROFILE_SECTIONS},
             'updatedAt': doc.get('updatedAt')}
 
 
@@ -678,6 +901,15 @@ def update_profile(db, uid, new, write, now):
     changes = diff(old, doc)
     if not write or not changes:
         return {'ok': True, 'dryRun': not write, 'path': path, 'changes': changes}
+    if _pg(db):
+        with db.transaction():  # the profile hangs off app.users, which has no row yet for a user who never synced
+            db.execute('INSERT INTO app.users (uid) VALUES (%s) ON CONFLICT DO NOTHING', [uid])
+            db.execute('INSERT INTO app.coach_profiles (uid, preferences, limitations, plan, notes, updated_at) '
+                       'VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (uid) DO UPDATE SET preferences = '
+                       'EXCLUDED.preferences, limitations = EXCLUDED.limitations, plan = EXCLUDED.plan, '
+                       'notes = EXCLUDED.notes, updated_at = EXCLUDED.updated_at',
+                       [uid, *(doc[k] or None for k in PROFILE_SECTIONS), now])
+        return {'ok': True, 'path': path, 'changes': changes}
     ref = _profile_ref(db, uid)
     ref.set({**{k: v for k, v in doc.items() if v}, 'updatedAt': _iso(now)})
     return {'ok': True, 'path': path, 'changes': changes}
@@ -790,7 +1022,9 @@ def main(argv=None):
     b.add_argument('--write', action='store_true', help='save it (default is a dry run)')
     args = p.parse_args(argv)
 
-    db, uid, now = connect(), CONFIG['uid'], datetime.now(timezone.utc)  # the command line acts as the user in config
+    pg_url = os.environ.get('WILO_DATABASE_URL') if args.cmd != 'records' else None  # records: Firestore's doc
+    db = connect_pg(pg_url) if pg_url else connect()
+    uid, now = CONFIG['uid'], datetime.now(timezone.utc)  # the command line acts as the user in config
     read = lambda f: json.loads(sys.stdin.read() if f == '-' else Path(f).read_text())
     if args.cmd == 'recent':
         out = recent(db, uid, args.status, args.limit)

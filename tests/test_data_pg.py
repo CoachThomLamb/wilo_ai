@@ -1,0 +1,264 @@
+"""wilo/data.py on Postgres (#241): the same functions as tests/test_wilo_data.py, given a Postgres connection
+instead of Firestore, return the same shapes. Workouts are seeded through the loader (wilo/training_load.py) from
+the same made-up docs the Firestore tests use. On a throwaway Postgres (see tests/pg_testdb.py)."""
+
+import asyncio
+import json
+
+from pg_testdb import DatabaseTestCase
+from test_wilo_data import LEGS, MINIMAL, NOW, OTHER, UID, done, real_shape
+from wilo import data as wilo_data
+from wilo import mcp_server as srv
+from wilo import training, training_load
+
+
+class PgTestCase(DatabaseTestCase):
+    def seed(self, docs):
+        """docs: {(uid, doc_id): Firestore-shaped workout doc}, loaded the way pg_load loads Firestore."""
+        training_load.load(self.conn, [(u, k, d) for (u, k), d in docs.items()], lambda _: None)
+
+    def count(self, table):
+        return self.conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
+
+
+class AssignTest(PgTestCase):
+    def test_dry_run_writes_nothing_then_write_makes_the_plan(self):
+        out = wilo_data.assign(self.conn, UID, MINIMAL, write=False, now=NOW)
+        self.assertTrue(out['ok'] and out['dryRun'])
+        self.assertEqual(out['exercises'], [{'exId': 'x1', 'name': 'squats', 'sets': 1}])
+        self.assertEqual(self.count('training.workouts'), 0)
+        out = wilo_data.assign(self.conn, UID, {**MINIMAL, 'exercises': [
+            {'name': 'squats', 'cue': 'deep', 'sets': [{'reps': 8, 'lbs': 135, 'done': True}, {'reps': '', 'done': False}]},
+            {'name': 'plank', 'timed': True, 'custom_name': 'Side', 'sets': [{'reps': 30, 'custom': 'L', 'done': False}]}]},
+            write=True, now=NOW)
+        doc = wilo_data.get(self.conn, UID, out['docId'])
+        self.assertEqual((doc['status'], doc['assignedFor'], doc['log'], doc['nextExId']), ('planned', '2026-10-06', [], 3))
+        self.assertEqual(doc['exercises'], [
+            {'exId': 'x1', 'name': 'squats', 'cue': 'deep',
+             'sets': [{'lbs': 135, 'reps': 8, 'done': False}, {'lbs': '', 'reps': '', 'done': False}]},  # never done
+            {'exId': 'x2', 'name': 'plank', 'timed': True, 'custom_name': 'Side',
+             'sets': [{'lbs': '', 'reps': 30, 'done': False, 'custom': 'L'}]}])
+        who = self.conn.execute('SELECT DISTINCT by, source, reason FROM training.edits').fetchall()
+        self.assertEqual(who, [('wilo', 'chat', 'assign_workout')])
+
+    def test_invalid_workout_bad_date_and_taken_id_are_refused(self):
+        self.assertFalse(wilo_data.assign(self.conn, UID, {'name': 'x', 'exercises': [{'sets': []}]}, True, NOW)['ok'])
+        out = wilo_data.assign(self.conn, UID, {**MINIMAL, 'assignedFor': 'tomorrow'}, True, NOW)
+        self.assertIn('not a YYYY-MM-DD date', out['errors'][0])
+        self.assertEqual(self.count('training.workouts'), 0)
+        self.assertTrue(wilo_data.assign(self.conn, UID, MINIMAL, True, NOW)['ok'])
+        self.assertIn('already exists', wilo_data.assign(self.conn, UID, MINIMAL, True, NOW)['errors'][0])
+
+
+class ChangeTest(PgTestCase):
+    def setUp(self):
+        super().setUp()
+        self.doc_id = wilo_data.assign(self.conn, UID, LEGS, write=True, now=NOW)['docId']
+
+    def change(self, ops, write=True, uid=UID):
+        return wilo_data.change(self.conn, uid, self.doc_id, ops, write, NOW)
+
+    def doc(self):
+        return wilo_data.get(self.conn, UID, self.doc_id)
+
+    def log_a_set(self):
+        """The tracker ticks squat's first set (as the user) and the workout is in progress."""
+        user = training.Who('user', 'tracker')
+        wid, sid = self.conn.execute(
+            "SELECT w.id, s.id FROM training.sets s JOIN training.workout_exercises we ON we.id = s.workout_exercise_id "
+            "JOIN training.workouts w ON w.id = we.workout_id WHERE we.ex_key = 'x1' AND s.position = 0").fetchone()
+        training.write(self.conn, user, 'set', sid, reps=5, lbs=135, done=True)
+        training.write(self.conn, user, 'workout', wid, status='in progress')
+
+    def test_each_op(self):
+        self.change([{'op': 'replace', 'exId': 'x1', 'exercise': {'name': 'leg press', 'sets': [{'lbs': 200, 'reps': 10, 'done': False}]}}])
+        self.change([{'op': 'move', 'exId': 'x3', 'to': 0}, {'op': 'remove', 'exId': 'x2'}])
+        self.assertEqual([x['name'] for x in self.doc()['exercises']], ['calf raise', 'leg press'])
+        self.change([{'op': 'add', 'exercise': {'name': 'lunges', 'sets': [{'reps': 10, 'done': False}]}, 'at': 1},
+                     {'op': 'set', 'exId': 'x3', 'fields': {'cue': 'slow', 'sets': [{'reps': 20, 'done': True}]}},
+                     {'op': 'workout', 'name': 'legs (knee)', 'assignedFor': '2026-10-09'}])
+        doc = self.doc()
+        self.assertEqual([(x['exId'], x['name']) for x in doc['exercises']],
+                         [('x3', 'calf raise'), ('x5', 'lunges'), ('x4', 'leg press')])  # new ones get new ids
+        self.assertEqual(doc['exercises'][0]['cue'], 'slow')
+        self.assertEqual(doc['exercises'][0]['sets'], [{'lbs': '', 'reps': 20, 'done': False}])  # one set now, not done
+        self.assertEqual((doc['name'], doc['assignedFor'], doc['nextExId']), ('legs (knee)', '2026-10-09', 6))
+        self.assertEqual(wilo_data.view({'docId': self.doc_id, **doc})['changes'], 3)
+        status = dict(self.conn.execute('SELECT ex_key, status FROM training.workout_exercises').fetchall())
+        self.assertEqual(status, {'x1': 'replaced', 'x2': 'removed', 'x3': 'active', 'x4': 'active', 'x5': 'active'})
+        self.assertEqual(self.conn.execute("SELECT r.ex_key FROM training.workout_exercises x JOIN "
+                                           "training.workout_exercises r ON r.id = x.replaced_by").fetchall(), [('x4',)])
+
+    def test_dry_run_and_refusals_write_nothing(self):
+        before = (self.doc(), self.count('training.edits'))
+        out = self.change([{'op': 'remove', 'exId': 'x1'}], write=False)
+        self.assertEqual((out['dryRun'], [x['name'] for x in out['exercises']]), (True, ['leg curl', 'calf raise']))
+        for ops in ([{'op': 'remove', 'exId': 'x9'}], [{'op': 'explode'}], [],
+                    [{'op': 'set', 'exId': 'x1', 'fields': {'sets': [{'reps': -1, 'done': False}]}}],
+                    [{'op': 'workout', 'assignedFor': 'someday'}]):
+            with self.subTest(ops=ops):
+                self.assertFalse(self.change(ops)['ok'])
+        self.assertFalse(self.change([{'op': 'remove', 'exId': 'x1'}], uid=OTHER)['ok'])  # not theirs
+        self.assertEqual((self.doc(), self.count('training.edits')), before)
+
+    def test_never_touches_the_log_and_refuses_a_done_workout(self):
+        self.log_a_set()
+        self.change([{'op': 'set', 'exId': 'x1', 'fields': {'sets': [{'lbs': 155, 'reps': 3, 'done': False}]}}])
+        doc = self.doc()
+        self.assertEqual(doc['status'], 'in progress')
+        self.assertEqual(doc['exercises'][0]['sets'], [{'lbs': 155, 'reps': 3, 'done': False}])
+        self.assertEqual(doc['log'][0]['sets'][0], {'lbs': 135, 'reps': 5, 'done': True})  # what was done stays
+        self.assertEqual(len(doc['log'][0]['sets']), 3)  # sets no longer planned keep their row
+        self.conn.execute("UPDATE training.workouts SET status = 'done'")
+        self.assertIn('is done', self.change([{'op': 'remove', 'exId': 'x1'}])['errors'][0])
+
+    def test_reopen_then_change(self):
+        self.log_a_set()
+        self.assertIn('not done', wilo_data.reopen(self.conn, UID, self.doc_id, True, NOW)['errors'][0])
+        self.conn.execute("UPDATE training.workouts SET status = 'done', finished_at = now(), rating = 'good'")
+        self.assertTrue(wilo_data.reopen(self.conn, UID, self.doc_id, False, NOW)['dryRun'])
+        self.assertEqual(self.doc()['status'], 'done')
+        self.assertFalse(wilo_data.reopen(self.conn, OTHER, self.doc_id, True, NOW)['ok'])
+        self.assertTrue(wilo_data.reopen(self.conn, UID, self.doc_id, True, NOW)['ok'])
+        doc = self.doc()
+        self.assertEqual((doc['status'], doc['rating'], doc['log'][0]['sets'][0]['done']), ('in progress', 'good', True))
+        self.assertTrue(self.change([{'op': 'remove', 'exId': 'x1'}])['ok'])
+
+    def test_delete_a_plan_but_not_logged_training(self):
+        self.assertTrue(wilo_data.delete_workout(self.conn, UID, self.doc_id, False)['dryRun'])
+        self.assertFalse(wilo_data.delete_workout(self.conn, OTHER, self.doc_id, True)['ok'])
+        self.assertEqual(self.count('training.workouts'), 1)
+        out = wilo_data.delete_workout(self.conn, UID, self.doc_id, True)
+        self.assertEqual(len(out['deleted']['exercises']), 3)
+        self.assertEqual([self.count(f'training.{t}') for t in ('workouts', 'workout_exercises', 'sets', 'edits')], [0] * 4)
+        self.doc_id = wilo_data.assign(self.conn, UID, LEGS, write=True, now=NOW)['docId']
+        self.log_a_set()
+        self.assertIn('logged sets', wilo_data.delete_workout(self.conn, UID, self.doc_id, True)['errors'][0])
+
+
+class ReadTest(PgTestCase):
+    """The coach's reads, on the same docs as test_wilo_data.py's ShortAnswersTest and HistoryNamesTest."""
+
+    def setUp(self):
+        super().setUp()
+        plan, log = real_shape()
+        base = {'plan': plan, 'diffs': [], 'exercises': plan}
+        removed = [dict(x) for x in log]
+        removed[3] = {**removed[3], 'removed': True}
+        self.seed({
+            (UID, 'legs'): {**base, 'name': 'legs', 'status': 'done', 'assignedFor': '2026-11-04',
+                            'finishedAt': '2026-11-04T23:00:00Z', 'log': log},
+            (UID, 'old'): {**base, 'name': 'old', 'status': 'done', 'assignedFor': '2026-10-01',
+                           'finishedAt': '2026-10-01T23:00:00Z', 'log': log},
+            (UID, 'next'): {**base, 'name': 'chest', 'status': 'planned', 'assignedFor': '2026-11-06', 'log': []},
+            (UID, 'pushups'): done('Pushups ', [{'reps': 10, 'done': True}], '2026-10-02T22:36:00Z'),
+            (OTHER, 'legs'): {**base, 'name': 'their legs', 'status': 'in progress', 'assignedFor': '2026-11-06',
+                              'log': removed},
+            (OTHER, 'pushups'): done('Push-ups', [{'reps': 99, 'done': True}], '2026-10-09T00:00:00Z'),
+        })
+
+    def test_summary_and_current_match_firestore(self):
+        out = wilo_data.summary(self.conn, UID, '2026-11-05', 14).splitlines()
+        self.assertEqual(out, ['2026-11-04 legs: Calf raises 2×10@60 | Leg press 10@90 10@180 10@270 (note: knee ok)'
+                               ' | crane-plane 6 R | not done: Treadmill', 'planned: 2026-11-06 chest (3 exercises)'])
+        self.assertEqual(wilo_data.current(self.conn, UID, '2026-11-06').splitlines(), [
+            'chest (docId next, 2026-11-06, planned)', 'x1 Treadmill: plan 300s', 'x2 Leg press: plan 10@90 3×10@200',
+            'x3 crane-plane: plan 6 R 6 L'])
+        self.assertEqual(wilo_data.current(self.conn, UID, '2026-11-05'),
+                         'nothing in progress or planned for 2026-11-05; next planned: 2026-11-06 chest (docId next)')
+
+    def test_current_in_progress_matches_the_log_by_exid(self):
+        # One difference from Firestore: an exercise the user removed is out of the plan (status removed), so it
+        # isn't listed as "removed by the user".
+        self.assertEqual(wilo_data.current(self.conn, OTHER, '2026-11-06').splitlines(), [
+            'their legs (docId legs, 2026-11-06, in progress)',
+            'x1 Treadmill: plan 300s | done none',
+            'x2 Leg press: plan 10@90 3×10@200 | done 10@90 10@180 10@270 (note: knee ok)',
+            'u-a1 Calf raises (added by the user): done 2×10@60'])
+
+    def test_recent_views(self):
+        self.assertEqual([w['docId'] for w in wilo_data.recent(self.conn, UID, None, 5)], ['next', 'legs', 'pushups', 'old'])
+        (planned,) = wilo_data.recent(self.conn, UID, 'planned', 5)
+        self.assertEqual(planned['exercises'][2], {'exId': 'x3', 'name': 'crane-plane', 'custom_name': 'Side',
+                                                   'sets': [{'lbs': 0, 'reps': 6, 'custom': 'R'}, {'lbs': 0, 'reps': 6, 'custom': 'L'}]})
+        (row,) = wilo_data.recent(self.conn, UID, 'done', 1)
+        self.assertNotIn('exercises', row)
+        self.assertEqual(row['log'][0], {'exId': 'u-a1', 'name': 'Calf raises ', 'sets': [
+            {'lbs': 60, 'reps': 10, 'done': True}, {'lbs': 60, 'reps': 10, 'done': True}, {'lbs': 50, 'reps': 10}]})
+
+    def test_history_names_and_isolation(self):
+        h = wilo_data.history(self.conn, UID, 'push up', 5)
+        self.assertEqual([(x['docId'], x['sets']) for x in h], [('pushups', [{'lbs': '', 'reps': 10, 'done': True}])])
+        self.assertEqual(wilo_data.history(self.conn, OTHER, 'push up', 5)[0]['sets'][0]['reps'], 99)
+        n = {x['name']: x for x in wilo_data.names(self.conn, UID)}
+        self.assertEqual(n['Leg press']['count'], 2)
+        self.assertEqual(n['Leg press']['lastDone'], '2026-11-04T23:00:00.000Z')
+        self.assertEqual(wilo_data.get(self.conn, UID, 'legs')['name'], 'legs')  # same doc id, each their own
+        self.assertEqual(wilo_data.get(self.conn, OTHER, 'legs')['name'], 'their legs')
+        self.assertIs(wilo_data.get(self.conn, OTHER, 'next')['ok'], False)
+
+    def test_records_from_history_agrees_with_the_view(self):
+        mine = wilo_data.records_from_history(self.conn, UID)
+        view = {}
+        for key, lbs, reps in self.conn.execute('SELECT record_key, lbs, reps FROM training.records WHERE uid = %s', [UID]):
+            view.setdefault(key, set()).add((float(lbs), float(reps)))
+        self.assertEqual({k: {(float(p['lbs']), float(p['reps'])) for p in v} for k, v in mine.items()}, view)
+
+
+class ProfileTest(PgTestCase):
+    def edit(self, uid=UID, write=True, **sections):
+        return wilo_data.update_profile(self.conn, uid, sections, write, NOW)
+
+    def test_round_trip_per_user(self):
+        empty = {'exists': False, 'profile': dict.fromkeys(wilo_data.PROFILE_SECTIONS, ''), 'updatedAt': None}
+        self.assertEqual(wilo_data.profile(self.conn, UID), empty)
+        self.assertEqual(self.edit(write=False, preferences='- no cues')['changes'], ['preferences: "" -> "- no cues"'])
+        self.assertEqual(self.count('app.coach_profiles'), 0)
+        self.edit(preferences='- no cues', plan='PPL')
+        self.assertEqual(self.edit(plan='', notes='loved it')['changes'], ['notes: "" -> "loved it"', 'plan: "PPL" -> ""'])
+        self.assertEqual(wilo_data.profile(self.conn, UID), {'exists': True, 'updatedAt': '2026-10-06T11:11:56.820Z', 'profile': {
+            'preferences': '- no cues', 'limitations': '', 'plan': '', 'notes': 'loved it'}})
+        self.assertIsNone(self.conn.execute('SELECT plan FROM app.coach_profiles').fetchone()[0])
+        self.assertEqual(wilo_data.profile(self.conn, OTHER), empty)
+        self.assertFalse(wilo_data.update_profile(self.conn, UID, {'mood': 'x'}, True, NOW)['ok'])
+
+
+class McpTest(PgTestCase):
+    """The tools through the MCP layer, with WILO_DATABASE_URL set (store() is Postgres)."""
+
+    def setUp(self):
+        super().setUp()
+        self.seed({(UID, 'a'): done('Bench press', [{'lbs': 135, 'reps': 10, 'done': True}], '2026-10-01T00:00:00Z'),
+                   (OTHER, 'b'): done('Bench press', [{'lbs': 225, 'reps': 5, 'done': True}], '2026-10-02T00:00:00Z')})
+        self.uid = UID
+        self.saved = srv.store, srv.db, srv.current_uid
+        srv.store, srv.current_uid = (lambda: self.conn), (lambda: self.uid)
+        srv.db = lambda: self.fail('workout and profile tools must not touch Firestore')
+
+    def tearDown(self):
+        srv.store, srv.db, srv.current_uid = self.saved
+
+    def call(self, tool, **args):
+        res = asyncio.run(srv.server.call_tool(tool, args))
+        self.assertFalse(res.is_error, res.content)
+        return getattr(res, 'structured_content', None) or json.loads(res.content[0].text)
+
+    def test_tools_on_postgres(self):
+        self.assertEqual([h['sets'][0]['lbs'] for h in self.call('exercise_history', name='bench')['history']], [135])
+        self.assertEqual([w['docId'] for w in self.call('recent_workouts', status='done')['workouts']], ['a'])
+        self.assertFalse(self.call('get_workout', doc_id='b')['ok'])
+        doc_id = self.call('assign_workout', workout={**MINIMAL, 'assignedFor': '2026-10-05'}, write=True)['docId']
+        ops = [{'op': 'set', 'exId': 'x1', 'fields': {'name': 'front squat'}}]
+        self.assertTrue(self.call('change_workout', doc_id=doc_id, ops=ops, write=True)['ok'])
+        saved, srv._today = srv._today, (lambda: '2026-10-05')
+        try:
+            self.assertEqual(self.call('current_workout')['workout'].splitlines()[1], 'x1 front squat: plan 8')
+            self.assertIn('Bench press 10@135', self.call('training_summary')['summary'])
+        finally:
+            srv._today = saved
+        self.assertTrue(self.call('delete_workout', doc_id=doc_id, write=True)['ok'])
+        self.call('update_profile', preferences='- no cues', write=True)
+        self.assertEqual(self.call('get_profile')['profile']['preferences'], '- no cues')
+        self.uid = OTHER
+        self.assertFalse(self.call('get_profile')['exists'])
+        self.assertEqual([n['name'] for n in self.call('exercise_names')['names']], ['Bench press'])
