@@ -4,6 +4,10 @@
 
   - Sign-in required (Google, via auth.js). Signed out, a gate covers the
     app. All data is users/{uid}/...; no top-level collections (#15).
+  - Storage (#241): every workout read and write goes through store.js
+    (window.__store): Firestore, or Postgres through the connector's
+    /tracker API once the server says so. Same docs either way; "Firestore"
+    below means whichever is on.
   - Boot: restores the draft; once signed in, a listener on
     users/{uid}/workouts (#126) loads the next workout: the earliest by
     assignedFor that isn't done, unless a draft is in progress.
@@ -49,11 +53,7 @@
 <head>
 <script type="module">
   import "./firebase.js";   // the app, the wilo database and sign-in (fe/firebase.js)
-  import { getDoc, setDoc, updateDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-firestore.js";
-  window.__getDoc = getDoc;
-  window.__setDoc = setDoc;
-  window.__updateDoc = updateDoc;
-  window.__onSnapshot = onSnapshot;
+  import "./store.js";      // window.__store: workouts in Firestore, or Postgres via the server's API (#241)
 </script>
 <link rel="manifest" href="/manifest.json">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -411,6 +411,9 @@
     };
   }
 
+  // How many times the coach has changed the plan: Firestore keeps the diffs, Postgres counts them (#241).
+  const planVersion = w => w.diffs ? w.diffs.length : (w.changes || 0);
+
   // w: a doc from users/{uid}/workouts, plus its docId (#126).
   function loadWorkout(w) {
     if (!w || !w.docId) throw new Error('invalid workout');
@@ -423,12 +426,12 @@
     state.workoutName = w.name;
     // Picking up a workout started on another phone: carry on from its log.
     const log = (w.log || []).length ? w.log : null;
-    state.logBase = log ? w.logBase || 0 : (w.diffs || []).length;
+    state.logBase = log ? w.logBase || 0 : planVersion(w);
     state.exercises = (log || w.exercises || []).map(makeExercise);
     // The coach changed the plan since this log last saw it: merge it in now.
-    if (log && !state.finished && (w.diffs || []).length > state.logBase) {
+    if (log && !state.finished && planVersion(w) > state.logBase) {
       state.exercises = mergePlan(state.exercises, w.exercises || []);
-      state.logBase = w.diffs.length;
+      state.logBase = planVersion(w);
     }
     document.getElementById('sessName').value = w.name || 'WILO';
   }
@@ -467,7 +470,7 @@
   function mergeWorkout(w, prev) {
     loadedWorkout = w;
     state.workoutName = w.name || state.workoutName;
-    state.logBase = (w.diffs || []).length;
+    state.logBase = planVersion(w);
     state.exercises = mergePlan(state.exercises, w.exercises || [], (prev && prev.exercises) || []);
     document.getElementById('sessName').value = state.workoutName || 'WILO';
   }
@@ -869,14 +872,13 @@
   }
   // After a confirmed Finish: fold this workout into the records and return its PRs. Quiet on failure.
   // The records doc ({} if none yet) and saving it back. Both quiet on failure: records never block a save.
+  // On Postgres (#241) the records are worked out from the sets, leaving out the workout on screen, and saving is a no-op.
   async function loadRecords() {
-    try {
-      const snap = await window.__getDoc(window.__auth.userDoc('coach', 'records'));
-      return (snap.exists() && snap.data().exercises) || {};
-    } catch (err) { console.warn('records', err); return null; }
+    try { return await window.__store.records(state.docId); }
+    catch (err) { console.warn('records', err); return null; }
   }
   async function saveRecords(records) {
-    try { await window.__setDoc(window.__auth.userDoc('coach', 'records'), { exercises: records, updatedAt: new Date().toISOString() }); }
+    try { await window.__store.saveRecords(records); }
     catch (err) { console.warn('records', err); }
   }
   const prLine = p => `🏆 ${p.name}${p.custom ? ' (' + p.custom + ')' : ''}: ` +
@@ -922,7 +924,7 @@
     let create = false;   // this save has to create the doc
     if (state.docId) {
       try {
-        await window.__updateDoc(a.userDoc('workouts', state.docId), fields);
+        await window.__store.save(state.docId, fields);
       } catch (err) {
         if (err.code !== 'not-found') throw err;   // our own unplanned doc whose first save never landed
         create = true;
@@ -935,7 +937,7 @@
     if (create) {
       const base = { id: state.workoutId || 'log_' + stamp.getTime(), name: state.workoutName || 'Workout',
         assignedFor: iso, createdAt: iso, plan: [], diffs: [], exercises: [] };
-      await window.__setDoc(a.userDoc('workouts', state.docId), { ...base, ...fields });
+      await window.__store.create(state.docId, { ...base, ...fields });
     }
     return state.docId;
   }
@@ -1035,7 +1037,7 @@
     }
     const records = card.records || await loadRecords();
     if (records) await saveRecords(mergeRecords(records, buildLog()).records);
-    if (card.rating) window.__updateDoc(window.__auth.userDoc('workouts', state.docId), { rating: card.rating })
+    if (card.rating) window.__store.save(state.docId, { rating: card.rating })
       .catch(err => console.warn('rating', err));
   });
 
@@ -1058,7 +1060,7 @@
     let records = await loadRecords();
     for (const w of stale) {
       const at = w.doc.updatedAt || new Date().toISOString();
-      try { await window.__updateDoc(window.__auth.userDoc('workouts', w.docId), { status: 'done', finishedAt: at }); }
+      try { await window.__store.save(w.docId, { status: 'done', finishedAt: at }); }
       catch (err) { console.warn('auto-close', err); continue; }
       if (records) records = mergeRecords(records, w.doc.log).records;
       if (w.docId === state.docId) { state.finished = true; state.finishedAt = at; persist(); }
@@ -1121,8 +1123,8 @@
   // the coach planning one, the coach changing the one you're on, or this
   // page's own saves. Only redraws the list when something on screen changed,
   // so a save doesn't wipe what you're typing.
-  async function onWorkouts(snap) {
-    fetched = { workouts: snap.docs.map(d => ({ docId: d.id, doc: d.data() })) };
+  async function onWorkouts(workouts) {   // [{ docId, doc }] from store.js
+    fetched = { workouts };
     let redraw = false;
     const cur = state.docId && fetched.workouts.find(w => w.docId === state.docId);
     if (cur) {
@@ -1143,7 +1145,7 @@
         redraw = true;
         note('Reopened', 'ok');
       }
-      if (!state.finished && (cur.doc.diffs || []).length > state.logBase) {
+      if (!state.finished && planVersion(cur.doc) > state.logBase) {
         const logged = state.exercises.flatMap(x => x.sets).filter(s => s.done).length;
         mergeWorkout(loadedWorkout, prev);
         redraw = true;
@@ -1189,8 +1191,8 @@
     if (unlisten) unlisten();
     firstSnap = false;
     seenDocs = null;
-    unlisten = window.__onSnapshot(window.__auth.userCol('workouts'),
-      snap => onWorkouts(snap).catch(err => note('Error: ' + (err.code || err.message || err), 'err')),
+    unlisten = window.__store.listen(
+      workouts => onWorkouts(workouts).catch(err => note('Error: ' + (err.code || err.message || err), 'err')),
       err => note("Couldn't load workouts: " + (err.code || err.message || err), 'err'));
   }
 

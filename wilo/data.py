@@ -301,7 +301,9 @@ def delete_workout(db, uid, doc_id, write):
 # Every query is filtered by uid.
 
 def _coach(reason):
-    return training.Who('wilo', 'chat', reason=reason)
+    """Wilo's edits, linked to the chat turn behind them when the tracker's chat made them (training.CHAT_TURN)."""
+    thread, turn = training.CHAT_TURN.get()
+    return training.Who('wilo', 'chat', chat_thread_id=thread, chat_turn=turn, reason=reason)
 
 
 def _pg_id(conn, uid, doc_id):
@@ -417,8 +419,15 @@ def _pg_exercise(x, sets, plan):
         return out
     out.update({k: v for k, v in (('note', x['note']), ('media', x['media']), ('removed', x['status'] == 'removed'))
                 if v})
+    sets = list(sets)
+    while sets and not sets[-1]['planned'] and _empty(sets[-1]):  # cleared by the tracker (save_log)
+        sets.pop()
     out['sets'] = [_pg_set(s['lbs'], s['reps'], s['seconds'], s['tags'], key, s['done']) for s in sets]
     return out
+
+
+def _empty(s):
+    return not s['done'] and s['lbs'] is None and s['reps'] is None and s['seconds'] is None and not s['tags']
 
 
 def _has_log(sets):
@@ -429,9 +438,13 @@ def _has_log(sets):
 def _pg_workouts(conn, uid, doc_id=None):
     """{doc_id: doc} for the user's workouts (only doc_id's if given), in three queries whatever the count."""
     where, args = ('w.uid = %s', [uid]) if doc_id is None else ('w.uid = %s AND w.doc_id = %s', [uid, doc_id])
-    ws = _rows(conn, 'SELECT w.*, (SELECT count(DISTINCT e.at) FROM training.edits e WHERE e.workout_id = w.id AND '
-                     "(e.reason = 'change_workout' OR (e.source = 'import' AND e.by = 'wilo'))) AS changes "
-                     f'FROM training.workouts w WHERE {where}', args)
+    # changes: the coach's changes to the plan. log_base: how many of them came before the tracker's last save, i.e.
+    # what its log has merged in (Firestore's logBase), so the tracker merges only newer ones.
+    coach = "(e.reason = 'change_workout' OR (e.source = 'import' AND e.by = 'wilo'))"
+    ws = _rows(conn, f'SELECT w.*, (SELECT count(DISTINCT e.at) FROM training.edits e WHERE e.workout_id = w.id AND {coach}) '
+                     f'AS changes, (SELECT count(DISTINCT e.at) FROM training.edits e WHERE e.workout_id = w.id AND {coach} '
+                     "AND e.at <= (SELECT max(t.at) FROM training.edits t WHERE t.workout_id = w.id AND t.source = 'tracker')) "
+                     f'AS log_base FROM training.workouts w WHERE {where}', args)
     exs, sets = {}, {}
     for x in _rows(conn, 'SELECT we.* FROM training.workout_exercises we JOIN training.workouts w '
                          f'ON w.id = we.workout_id WHERE {where} ORDER BY we.position, we.id', args):
@@ -453,9 +466,126 @@ def _pg_workouts(conn, uid, doc_id=None):
                'log': [] if w['status'] == 'planned' else [_pg_exercise(x, sets.get(x['id'], []), False)
                                                            for x in rows if x['status'] == 'active' or
                                                            (x['status'] == 'removed' and _has_log(sets.get(x['id'])))],
-               'nextExId': max(xs, default=0) + 1, 'changes': w['changes']}
+               'nextExId': max(xs, default=0) + 1, 'changes': w['changes'], 'logBase': w['log_base']}
         out[w['doc_id']] = {k: v for k, v in doc.items() if v not in (None, '', 0) or k in ('exercises', 'log')}
     return out
+
+
+# ---- the tracker on Postgres (#241, wilo/tracker_api.py) --------------------------
+# The tracker reads the same workout docs the coach's tools read (tracker_workouts) and writes back what it owns:
+# the log, the status, the rating (save_log). Its log becomes rows: exercises match by exId, sets by position. Every
+# change is the user's (by 'user', source 'tracker') through training.write(), so it lands in training.edits.
+# Every query is filtered by uid.
+
+TRACKER = training.Who('user', 'tracker')
+
+
+def tracker_workouts(conn, uid):
+    """Every workout of the user as [{docId, ...doc}], in three queries."""
+    return [{'docId': k, **d} for k, d in _pg_workouts(conn, uid).items()]
+
+
+def _value(v):
+    """A set's weight or reps from the tracker: a number, or None for blank."""
+    if isinstance(v, bool) or v is None or (isinstance(v, str) and not v.strip()):
+        return None
+    try:
+        return v if isinstance(v, (int, float)) else float(v)
+    except ValueError:
+        return None
+
+
+def _instant(v):
+    try:
+        return datetime.fromisoformat(str(v).replace('Z', '+00:00'))
+    except ValueError:
+        return None
+
+
+def save_log(conn, uid, doc_id, body, now):
+    """The tracker's save. body: {status?, log?, rating?, finishedAt?, name?, assignedFor?}. A doc id the user doesn't
+    have yet is a workout logged with no plan: it is made (it needs a log; name, and assignedFor as YYYY-MM-DD). The
+    log is the tracker's whole list: exercises by exId (an exId the workout doesn't have is one the user added), sets
+    by position; sets past the log's are cleared, and an exercise the user added and then took out is marked removed.
+    The plan's columns are never touched. One transaction. Returns {'ok': True} or {'ok': False, 'error': ...}."""
+    status, log = body.get('status'), body.get('log')
+    if status is not None and status not in STATUSES:
+        return {'ok': False, 'error': f'status: one of {", ".join(STATUSES)}'}
+    if log is not None and not (isinstance(log, list) and all(isinstance(x, dict) for x in log)):
+        return {'ok': False, 'error': 'log: a list of exercises'}
+    with conn.transaction():
+        found = _rows(conn, 'SELECT id, source, status, started_at, finished_at FROM training.workouts '
+                            'WHERE uid = %s AND doc_id = %s', [uid, doc_id])
+        if not found and log is None:
+            return {'ok': False, 'error': 'not found'}
+        w = found[0] if found else {
+            'id': training.write(conn, TRACKER, 'workout', uid=uid, doc_id=doc_id, name=str(body.get('name') or 'Workout'),
+                                 date=_day(body.get('assignedFor') or _iso(now)), status='in progress', source='wilo',
+                                 created_at=now),
+            'source': 'wilo', 'status': 'planned', 'started_at': None, 'finished_at': None}
+        fields = {'updated_at': now}
+        if status:
+            fields['status'] = status
+        # Started now only when a planned workout starts: editing an old done one (a note) keeps its times.
+        if status in ('in progress', 'done') and w['status'] == 'planned' and not w['started_at']:
+            fields['started_at'] = now
+        if status == 'done' and not w['finished_at']:  # once finished, it keeps the time it was finished
+            fields['finished_at'] = _instant(body.get('finishedAt')) or now
+        if 'rating' in body:
+            fields['rating'] = str(body['rating'])[:20] if body['rating'] else None
+        training.write(conn, TRACKER, 'workout', w['id'], **fields)
+        if log is not None:
+            _pg_save_log(conn, w['id'], log, w['source'] == 'hevy')
+    return {'ok': True}
+
+
+def _pg_save_log(conn, wid, log, hevy):
+    rows = {x['ex_key']: x for x in _rows(
+        conn, 'SELECT id, ex_key, origin, status, timed FROM training.workout_exercises WHERE workout_id = %s', [wid])}
+    seen = set()
+    for i, x in enumerate(log):
+        k = x.get('exId')
+        if not isinstance(k, str) or k in seen:
+            continue
+        seen.add(k)
+        key = _tag_key(x)
+        f = {'position': i, 'typed_name': str(x.get('name') or ''), 'note': x.get('note') or None,
+             'media': x.get('media') or None, 'tag_keys': [key] if key else []}
+        r = rows.get(k)
+        if r is None:
+            timed = bool(x.get('timed'))
+            ex_id = training.write(conn, TRACKER, 'workout_exercise', workout_id=wid, ex_key=k, origin='user',
+                                   timed=timed, status='removed' if x.get('removed') else 'active', **f)
+        else:
+            timed = r['timed'] if r['origin'] != 'user' else bool(x.get('timed'))  # the plan's timed wins (#85)
+            if x.get('removed') and r['status'] == 'active':
+                f['status'] = 'removed'
+            ex_id = training.write(conn, TRACKER, 'workout_exercise', r['id'], **f)
+        _pg_save_sets(conn, ex_id, [s for s in x.get('sets') or [] if isinstance(s, dict)], timed, key, hevy)
+    for k, r in rows.items():  # one the user added, then took out (the tracker drops it from its list)
+        if k not in seen and r['origin'] == 'user' and r['status'] == 'active':
+            training.write(conn, TRACKER, 'workout_exercise', r['id'], status='removed')
+
+
+def _pg_save_sets(conn, ex_id, sets, timed, key, hevy):
+    rows = _rows(conn, 'SELECT id, lbs, reps, seconds, tags FROM training.sets WHERE workout_exercise_id = %s '
+                       'ORDER BY position, id', [ex_id])
+    for i, s in enumerate(sets):
+        n = _value(s.get('reps'))
+        f = {'lbs': _value(s.get('lbs')), 'reps': None if timed else n, 'seconds': n if timed else None,
+             'done': bool(s.get('done'))}
+        custom = '' if s.get('custom') is None else str(s['custom'])
+        tags = {key or 'custom': custom} if custom.strip() and not hevy else {}
+        if i < len(rows):
+            r = rows[i]
+            shown = _pg_set(r['lbs'], r['reps'], r['seconds'], r['tags'], key, False).get('custom', '')
+            if not hevy and custom != str(shown):  # unchanged text keeps its tags (a Hevy set's are split up)
+                f['tags'] = tags
+            training.write(conn, TRACKER, 'set', r['id'], **f)
+        else:
+            training.write(conn, TRACKER, 'set', workout_exercise_id=ex_id, position=i, tags=tags, **f)
+    for r in rows[len(sets):]:
+        training.write(conn, TRACKER, 'set', r['id'], lbs=None, reps=None, seconds=None, tags={}, done=False)
 
 
 # ---- reading ---------------------------------------------------------------
@@ -984,10 +1114,12 @@ def merge_records(records, log):
     return out, prs
 
 
-def records_from_history(db, uid):
-    """The records doc built from every logged workout, oldest first (one read per workout doc)."""
+def records_from_history(db, uid, exclude=None):
+    """The records doc built from every logged workout but `exclude` (a doc id), oldest first (one read per workout
+    doc). On Postgres it is what the tracker's Finish card compares against (wilo/tracker_api.py), leaving out the
+    workout on screen: its sets are already saved as you go. Same rule as training.records, without the variations."""
     records = {}
-    for w in sorted(_logged(db, uid), key=when):
+    for w in sorted((w for w in _logged(db, uid) if w['docId'] != exclude), key=when):
         records, _ = merge_records(records, w['log'])
     return records
 

@@ -1,0 +1,154 @@
+"""
+The tracker's API (#241): with WILO_DATABASE_URL set, fe/index.html (through fe/store.js) reads and writes its
+workouts here instead of in Firestore. Same server as /chat, same sign-in check (the Firebase ID token) and CORS.
+Whose data: the uid in the token, never the request. Open to every signed-in account, like the tracker itself.
+
+    GET  /tracker/config               {"postgres": bool}: where the tracker keeps workouts (no sign-in)
+    GET  /tracker/workouts             {"workouts": [{docId, ...doc}]}: every workout, as wilo/data.py builds it
+    POST /tracker/save                 {docId, status?, log?, rating?, finishedAt?, name?, assignedFor?}
+                                    →  {"ok": true}; 404 for a doc id the user doesn't have, unless it has a log
+                                       (a workout logged with no plan: made then). wilo/data.py save_log
+    GET  /tracker/records?exclude=id   {"exercises": {record_key: [{lbs, reps}]}}: what the Finish card's PRs
+                                       compare against, without the workout on screen
+    GET  /tracker/events               server-sent events: "data: changed" whenever the user's workouts change,
+                                       ": ping" every PING seconds so proxies keep it open
+
+Live updates: every write to a user's workouts (the tracker, the coach, anyone) sends NOTIFY wilo_workouts with
+their uid (a trigger, migrations/006). One LISTEN connection per server process (Hub, started by the first stream)
+passes it to that user's open /tracker/events streams; the tracker refetches the list. Each time that connection
+(re)starts, every stream gets one "changed", since notices sent before are lost. Off Postgres, everything but config
+is 409.
+
+Database work runs in a worker thread (srv.store() gives each thread its own connection), so a slow query never
+stalls the event streams.
+"""
+
+import asyncio
+import os
+from datetime import datetime, timezone
+
+import anyio
+
+from wilo import data as wilo_data
+
+PING = 25  # seconds between keep-alive comments on an event stream
+RETRY = 5  # seconds before the LISTEN connection tries again
+
+
+class Hub:
+    """uid -> the queues of that user's open event streams, fed by one LISTEN wilo_workouts connection."""
+
+    def __init__(self):
+        self.subs, self.task = {}, None
+
+    def subscribe(self, uid):
+        q = asyncio.Queue(maxsize=1)  # one pending "changed" is enough: the tracker refetches everything
+        self.subs.setdefault(uid, set()).add(q)
+        if self.task is None or self.task.done() or self.task.get_loop() is not asyncio.get_running_loop():
+            self.task = asyncio.get_running_loop().create_task(self.listen())
+        return q
+
+    def unsubscribe(self, uid, q):
+        self.subs.get(uid, set()).discard(q)
+        if not self.subs.get(uid):
+            self.subs.pop(uid, None)
+
+    def publish(self, uid=None):
+        """Tell uid's streams (every stream if None) that the workouts changed."""
+        for q in [q for u, qs in self.subs.items() if uid in (None, u) for q in qs]:
+            if q.empty():
+                q.put_nowait('changed')
+
+    async def listen(self):
+        import psycopg
+        while True:
+            try:
+                async with await psycopg.AsyncConnection.connect(os.environ['WILO_DATABASE_URL'], autocommit=True) as conn:
+                    await conn.execute('LISTEN wilo_workouts')
+                    self.publish()  # anything sent before we listened (or while we were away) is lost: reload all
+                    async for n in conn.notifies():
+                        self.publish(n.payload)
+            except Exception as err:
+                print(f'tracker: LISTEN dropped ({err!r}); again in {RETRY}s', flush=True)
+            await asyncio.sleep(RETRY)
+
+
+HUB = Hub()
+
+
+def postgres():
+    return bool(os.environ.get('WILO_DATABASE_URL'))
+
+
+def add_tracker_routes(s):
+    from starlette.responses import JSONResponse, Response, StreamingResponse
+    from wilo import chat, mcp_server as srv
+
+    def route(path, method):
+        """A signed-in tracker route on Postgres: handler(request, uid, headers) -> a response."""
+        def wrap(handler):
+            @s.custom_route(path, methods=[method, 'OPTIONS'])
+            async def endpoint(request):
+                headers = chat.cors(request)
+                if request.method == 'OPTIONS':
+                    return Response(status_code=204, headers=headers)
+                uid = chat.verified_uid(request)
+                if uid is None:
+                    return JSONResponse({'error': 'sign in again'}, status_code=401, headers=headers)
+                if not postgres():
+                    return JSONResponse({'error': 'the tracker uses Firestore'}, status_code=409, headers=headers)
+                return await handler(request, uid, headers)
+            return endpoint
+        return wrap
+
+    def in_thread(fn, *args):
+        return anyio.to_thread.run_sync(lambda: fn(srv.store(), *args))
+
+    @s.custom_route('/tracker/config', methods=['GET', 'OPTIONS'])
+    async def config(request):
+        headers = chat.cors(request)
+        if request.method == 'OPTIONS':
+            return Response(status_code=204, headers=headers)
+        return JSONResponse({'postgres': postgres()}, headers=headers)
+
+    @route('/tracker/workouts', 'GET')
+    async def workouts(request, uid, headers):
+        return JSONResponse({'workouts': await in_thread(wilo_data.tracker_workouts, uid)}, headers=headers)
+
+    @route('/tracker/save', 'POST')
+    async def save(request, uid, headers):
+        try:
+            body = await request.json()
+            assert isinstance(body, dict) and isinstance(body.get('docId'), str) and 0 < len(body['docId']) <= 128
+        except Exception:
+            return JSONResponse({'error': 'send {"docId", "status"?, "log"?, "rating"?, "finishedAt"?}'},
+                                status_code=400, headers=headers)
+        out = await in_thread(wilo_data.save_log, uid, body['docId'], body, datetime.now(timezone.utc))
+        if out['ok']:
+            return JSONResponse(out, headers=headers)
+        return JSONResponse(out, status_code=404 if out['error'] == 'not found' else 400, headers=headers)
+
+    @route('/tracker/records', 'GET')
+    async def records(request, uid, headers):
+        exclude = request.query_params.get('exclude')
+        return JSONResponse({'exercises': await in_thread(wilo_data.records_from_history, uid, exclude)},
+                            headers=headers)
+
+    @route('/tracker/events', 'GET')
+    async def events(request, uid, headers):
+        q = HUB.subscribe(uid)
+
+        async def stream():
+            try:
+                yield ': open\n\n'
+                while True:
+                    try:
+                        await asyncio.wait_for(q.get(), PING)
+                        yield 'data: changed\n\n'
+                    except asyncio.TimeoutError:
+                        yield ': ping\n\n'
+            finally:
+                HUB.unsubscribe(uid, q)
+
+        return StreamingResponse(stream(), media_type='text/event-stream',
+                                 headers={**headers, 'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})

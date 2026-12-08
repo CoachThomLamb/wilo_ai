@@ -10,7 +10,8 @@ Over HTTP (local test of the remote transport; localhost only):
     .venv/bin/python -m wilo.mcp_server --http --auth [--port 8000]   → with sign-in (OAuth + Firebase login, wilo/auth.py)
 
 Same config and key as the script (config/wilo.json; GOOGLE_APPLICATION_CREDENTIALS overrides). With
-WILO_DATABASE_URL set, workouts and the profile are read and written in that Postgres instead (#241, store()).
+WILO_DATABASE_URL set, workouts and the profile are read and written in that Postgres instead (#241, store()), and so
+are the chat's records (wilo/chat.py) and the tracker's workouts (/tracker, wilo/tracker_api.py).
 Workout and profile writes (assign_workout, change_workout, reopen_workout, update_profile) are dry runs unless write=True.
 Todo, day and event writes save immediately.
 """
@@ -19,6 +20,7 @@ import html
 import os
 import re
 import sys
+import threading
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,7 +44,8 @@ HERE = Path(__file__).resolve().parent
 INSTRUCTIONS = "The user's WILO workout data. Call coaching_method first: it returns the coaching method (coach.md)."
 AUTH = False  # set when serving with sign-in; then current_uid() comes only from the token
 CHAT_UID = ContextVar('chat_uid', default=None)  # set by /chat (wilo/chat.py) after it verifies the Firebase ID token
-_db = _pg = None
+_db = None
+_local = threading.local()  # one Postgres connection per thread: sync tools run in worker threads
 TZ = ZoneInfo(os.environ.get('WILO_TZ', 'America/Toronto'))  # the user's day, same as the chat's (wilo/chat.py)
 
 
@@ -51,22 +54,23 @@ def _today():
 
 
 def db():
-    """Firestore: days, events, todos, the chat's own docs, sign-in. Workouts and the profile too, unless store()
-    says Postgres."""
+    """Firestore: days, events, todos, sign-in (OAuth docs; it also sets up the Firebase app the ID token checks
+    need). Workouts, the profile, the chat's own docs and exercise demos too, unless store() says Postgres."""
     global _db
     _db = _db or wilo_data.connect()
     return _db
 
 
 def store():
-    """Where workouts and the coaching profile live: Postgres when WILO_DATABASE_URL is set (#241), else Firestore.
-    One connection, made again if it drops."""
-    global _pg
+    """Where workouts, the coaching profile and the chat's own records live: Postgres when WILO_DATABASE_URL is set
+    (#241), else Firestore. A connection per thread (a transaction on a shared one would take in another thread's
+    statements), made again if it drops."""
     if not os.environ.get('WILO_DATABASE_URL'):
         return db()
-    if _pg is None or _pg.closed or _pg.broken:
-        _pg = wilo_data.connect_pg()
-    return _pg
+    conn = getattr(_local, 'pg', None)
+    if conn is None or conn.closed or conn.broken:
+        conn = _local.pg = wilo_data.connect_pg()
+    return conn
 
 
 def current_uid():
@@ -258,7 +262,7 @@ TOOLS = [coaching_method, get_profile, update_profile, workout_schema, current_w
 
 
 def make_server(provider=None, issuer=None):
-    """The WILO MCP server, plus the tracker's /chat. With a provider: OAuth sign-in (SDK endpoints) plus our Firebase login page."""
+    """The WILO MCP server, plus the tracker's /chat, /media and /tracker (its workouts on Postgres). With a provider: OAuth sign-in (SDK endpoints) plus our Firebase login page."""
     kwargs = {}
     if provider:
         from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
@@ -276,6 +280,8 @@ def make_server(provider=None, issuer=None):
     add_chat_routes(s)
     from wilo.media import add_media_routes
     add_media_routes(s)
+    from wilo.tracker_api import add_tracker_routes
+    add_tracker_routes(s)
     return s
 
 

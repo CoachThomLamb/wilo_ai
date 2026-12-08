@@ -12,9 +12,13 @@ The rows are always the current state: a set holds the plan (planned_*) and what
 skipped set stays with done = false, a removed exercise stays with status 'removed'. Nothing is deleted.
 """
 
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from decimal import Decimal
+
+# (chat thread id, traces.turns id) while the tracker's chat runs a message (wilo/chat.py), so Wilo's edits name it
+CHAT_TURN = ContextVar('chat_turn', default=(None, None))
 
 KINDS = {'workout': 'workouts', 'workout_exercise': 'workout_exercises', 'set': 'sets'}
 FIELDS = {  # what write() may change, per kind

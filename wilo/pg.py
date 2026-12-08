@@ -4,7 +4,8 @@ training (workouts, exercises, sets, edits, lifts, records view), traces (the co
 profiles, exercise media). wilo/pg_load.py fills them straight from Firestore, read-only.
 
 The app runs on Firestore unless WILO_DATABASE_URL is set: then wilo/data.py reads and writes workouts and the
-profile here (store() in wilo/mcp_server.py). Days, events, todos and the chat's own docs stay on Firestore.
+profile here (store() in wilo/mcp_server.py), the chat keeps its threads and turns in traces (wilo/chat.py) and the
+tracker goes through the server's API (wilo/tracker_api.py). Days, events, todos and sign-in stay on Firestore.
 
     connect(url)   a psycopg connection with the migrations applied
     migrate(conn)  apply each migrations/NNN_*.sql not applied yet, once, in order
