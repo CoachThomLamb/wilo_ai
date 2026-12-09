@@ -12,7 +12,7 @@ handed to the tools through mcp_server.CHAT_UID.
               →  {"chatId": "...", "reply": "...", "tools": ["recent_workouts", ...],
                   "choices": ["Yes", "No"] (only when the coach called offer_choices: the tracker shows buttons, #246)}
 
-Who may use it: WILO_CHAT_UIDS (comma-separated), default the uid in config/wilo.json. It spends our API key,
+Who may use it: WILO_CHAT_UIDS (comma-separated, or * for anyone signed in), default the uid in config/wilo.json. It spends our API key,
 so it is not open to every Google account that can sign in. Each user also has a daily cap (WILO_CHAT_DAILY_LIMIT)
 and a weekly coaching allowance by plan, cost-weighted (wilo/billing.py, #248): when it's used up, or the free week
 is over and they haven't paid, /chat answers 402 with the words to show and, when a card would open it, the pay
@@ -122,6 +122,13 @@ def client():
 
 def allowed_uids():
     return {u.strip() for u in os.environ.get('WILO_CHAT_UIDS', wilo_data.CONFIG['uid']).split(',') if u.strip()}
+
+
+def may_chat(uid):
+    """WILO_CHAT_UIDS=* opens the chat to anyone who signs in (no invites; the weekly allowance and the free week are
+    the cost cap). Otherwise only the listed uids."""
+    allowed = allowed_uids()
+    return '*' in allowed or uid in allowed
 
 
 def uncapped_uids():
@@ -445,7 +452,7 @@ def add_chat_routes(s):
         uid = verified_uid(request)
         if uid is None:
             return JSONResponse({'error': 'sign in again'}, status_code=401, headers=headers)
-        if uid in allowed_uids():
+        if may_chat(uid):
             return JSONResponse({'open': True}, headers=headers)
         return JSONResponse({'open': False, 'message': WAITLIST_REPLY}, headers=headers)
 
@@ -461,7 +468,7 @@ def add_chat_routes(s):
         uid = verified_uid(request)
         if uid is None:
             return fail(401, 'sign in again')
-        if uid not in allowed_uids():
+        if not may_chat(uid):
             return fail(403, WAITLIST_REPLY)
         try:
             body = await request.json()

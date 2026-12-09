@@ -271,6 +271,14 @@ class ChatTest(unittest.TestCase):
         refused = self.post({'message': 'hi'}, token='other-token')  # trying to chat anyway: same words
         self.assertEqual((refused.status_code, refused.json()['error']), (403, chat.WAITLIST_REPLY))
 
+    def test_star_opens_the_chat_to_anyone_signed_in(self):
+        chat.allowed_uids = lambda: {'*'}
+        get = lambda token: self.http.get('/chat/access', headers={'Authorization': f'Bearer {token}', 'Origin': TRACKER})
+        self.assertEqual(get('other-token').json(), {'open': True})
+        self.assertEqual(get('forged').status_code, 401)
+        self.claude(message('end_turn', text('hi')))
+        self.assertEqual(self.post({'message': 'hello'}, token='other-token').status_code, 200)
+
     def test_feedback_is_saved_per_chat_for_its_owner_only(self):
         self.claude(message('end_turn', text('hi')))
         chat_id = self.post({'message': 'hello'}).json()['chatId']

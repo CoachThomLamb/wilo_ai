@@ -295,7 +295,7 @@ def add_billing_routes(s):
                 uid, db = claims['uid'], srv.store()
                 if not enabled(db):
                     return JSONResponse({'error': 'billing is off'}, status_code=404, headers=headers)
-                if uid not in chat.allowed_uids():
+                if not chat.may_chat(uid):
                     return JSONResponse({'error': chat.WAITLIST_REPLY}, status_code=403, headers=headers)
                 return await handler(request, uid, claims, db, headers)
             return endpoint
@@ -310,7 +310,7 @@ def add_billing_routes(s):
         if uid is None:
             return JSONResponse({'error': 'sign in again'}, status_code=401, headers=headers)
         db, now = srv.store(), datetime.now(timezone.utc)
-        if uid not in chat.allowed_uids():  # no free week ticking for someone who can't chat yet
+        if not chat.may_chat(uid):  # no free week ticking for someone who can't chat yet
             return JSONResponse({'billing': enabled(db), 'state': 'waitlist', 'open': False,
                                  'message': chat.WAITLIST_REPLY}, headers=headers)
         return JSONResponse(standing(db, uid, now, uncapped=uid in chat.uncapped_uids()), headers=headers)

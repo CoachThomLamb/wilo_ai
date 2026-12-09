@@ -178,7 +178,7 @@ The code-level guide for the connector is [`mcp-server-and-connector-guide.md`](
 ### 5.3 Connector on Render
 - Service `wilo-connector`: repo `wilo_ai`, branch `main`, Docker (`Dockerfile` at the root), Free instance, region Virginia, auto-deploy on every commit to `main`.
 - Env: `PUBLIC_URL=https://wilo-connector.onrender.com`, `GOOGLE_APPLICATION_CREDENTIALS=/etc/secrets/wilo-connector-key.json`. Render sets `$PORT`.
-- Env for the coach chat (`/chat`, `wilo/chat.py`): `ANTHROPIC_API_KEY` (secret: our Claude API key; without it `/chat` answers 502 and the rest of the server is unaffected). Optional: `WILO_CHAT_MODEL` (default `claude-sonnet-5-5`, what production runs), `WILO_CHAT_EFFORT` (default `medium`), `WILO_CHAT_UIDS` (who may chat; default the uid in `config/wilo.json`), `WILO_CHAT_DAILY_LIMIT` (default 100 messages per user per day), `WILO_CHAT_UNCAPPED` (uids with no allowance and no plan check; default the uid in `config/wilo.json`). `WILO_TZ` (default `America/Toronto`). The flat `WILO_CHAT_SPEND_LIMIT` is gone (#248): delete it on Render; the weekly allowance and plans are §5.3d. Every model call logs one `chat:` line to the Render log: model, stop reason, and tokens as `in` (uncached), `read` (cache hits, 0.1× input price on Sonnet 5.5), `write` (cache writes: 2×; both the fixed prefix and the chat are cached for 1 hour since #144) and `out`. Total input = in + read + write.
+- Env for the coach chat (`/chat`, `wilo/chat.py`): `ANTHROPIC_API_KEY` (secret: our Claude API key; without it `/chat` answers 502 and the rest of the server is unaffected). Optional: `WILO_CHAT_MODEL` (default `claude-sonnet-5-5`, what production runs), `WILO_CHAT_EFFORT` (default `medium`), `WILO_CHAT_UIDS` (who may chat; default the uid in `config/wilo.json`; `*` = anyone who signs in, no invites), `WILO_CHAT_DAILY_LIMIT` (default 100 messages per user per day), `WILO_CHAT_UNCAPPED` (uids with no allowance and no plan check; default the uid in `config/wilo.json`). `WILO_TZ` (default `America/Toronto`). The flat `WILO_CHAT_SPEND_LIMIT` is gone (#248): delete it on Render; the weekly allowance and plans are §5.3d. Every model call logs one `chat:` line to the Render log: model, stop reason, and tokens as `in` (uncached), `read` (cache hits, 0.1× input price on Sonnet 5.5), `write` (cache writes: 2×; both the fixed prefix and the chat are cached for 1 hour since #144) and `out`. Total input = in + read + write.
 - Secret file: `wilo-connector-key.json` (the `wilo-connector` key).
 - **All of this lives only in the Render dashboard.** There's no `render.yaml`.
 - Sleeps after 15 min idle. The first request takes ~1 min.
@@ -255,6 +255,10 @@ never stops; only the coach chat pauses. Code: `wilo/billing.py`, `fe/chat.js`.
 `traces.llm_calls.cost_usd` (#143), against their plan's dollars a week. After paying, the week counts from the
 payment, so paying opens the chat at once. A paying user who uses it up sees "Wilo is back Monday". A failed card
 (`past_due`) keeps coaching on while Stripe retries, with an "Update your card" link.
+
+**Open sign-up.** With `WILO_CHAT_UIDS=*` anyone who signs in gets the free week at once: no invite list, the
+free week and the weekly allowance are the cost cap. Set it together with the Stripe keys: with billing off, `*`
+would give every new account $1.50 of coaching a week, forever free.
 
 **Off unless set.** Billing is on only with `STRIPE_SECRET_KEY` and `STRIPE_PRICE_SOLO` set and the app on Postgres.
 Off: no free week starts or ends, nobody is asked to pay, every invited user gets the trial allowance each week, and
