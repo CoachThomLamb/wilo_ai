@@ -32,7 +32,7 @@ needs_card (WILO_TRIAL_REQUIRES_CARD: no free week without a card), lapsed (canc
 Env: STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, STRIPE_PRICE_SOLO (Stripe ids, Render dashboard; sk_test_ keys work
 the same), WILO_TRIAL_DAYS (default 7), WILO_TRIAL_REQUIRES_CARD (default off: card up front for a split test; the
 free week is then Stripe's subscription trial, subscription_data.trial_period_days), WILO_ALLOWANCE_TRIAL and
-WILO_ALLOWANCE_SOLO (dollars of coaching a week, default 1.50 each; a daily user like Thom costs about $1/week),
+WILO_ALLOWANCE_SOLO (dollars of coaching a week, default 1.00 each; a daily user like Thom costs about $1/week, a keen client up to $0.81),
 WILO_APP_URL (where Stripe sends people back when the request has no tracker Origin; default https://hiwilo.com).
 """
 
@@ -47,8 +47,8 @@ from wilo import data as wilo_data
 _pg = wilo_data._pg
 TZ = ZoneInfo(os.environ.get('WILO_TZ', 'America/Toronto'))
 TRIAL_DAYS = int(os.environ.get('WILO_TRIAL_DAYS', 7))
-ALLOWANCE = {'trial': float(os.environ.get('WILO_ALLOWANCE_TRIAL', 1.5)),
-             'solo': float(os.environ.get('WILO_ALLOWANCE_SOLO', 1.5))}
+ALLOWANCE = {'trial': float(os.environ.get('WILO_ALLOWANCE_TRIAL', 1.0)),
+             'solo': float(os.environ.get('WILO_ALLOWANCE_SOLO', 1.0))}
 PAID = ('active', 'trialing', 'past_due')  # Stripe subscription statuses that keep the coach on
 PRICE_TEXT = '$10/mo'  # copy only: the real price is STRIPE_PRICE_SOLO in Stripe
 APP_URL = os.environ.get('WILO_APP_URL', 'https://hiwilo.com')

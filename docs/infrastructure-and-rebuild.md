@@ -258,7 +258,7 @@ payment, so paying opens the chat at once. A paying user who uses it up sees "Wi
 
 **Open sign-up.** With `WILO_CHAT_UIDS=*` anyone who signs in gets the free week at once: no invite list, the
 free week and the weekly allowance are the cost cap. Set it together with the Stripe keys: with billing off, `*`
-would give every new account $1.50 of coaching a week, forever free.
+would give every new account $1 of coaching a week, forever free.
 
 **Off unless set.** Billing is on only with `STRIPE_SECRET_KEY` and `STRIPE_PRICE_SOLO` set and the app on Postgres.
 Off: no free week starts or ends, nobody is asked to pay, every invited user gets the trial allowance each week, and
@@ -272,7 +272,7 @@ Off: no free week starts or ends, nobody is asked to pay, every invited user get
 - `STRIPE_WEBHOOK_SECRET` (secret): the `whsec_...` signing secret of the webhook endpoint below.
 - Optional: `WILO_TRIAL_DAYS` (default 7), `WILO_TRIAL_REQUIRES_CARD` (default off; `1` asks for a card before the
   free week, which then is Stripe's subscription trial: for a split test later), `WILO_ALLOWANCE_TRIAL` and
-  `WILO_ALLOWANCE_SOLO` (dollars of coaching a week; default 1.50 each, about 12 workouts' worth at ~$0.12 a
+  `WILO_ALLOWANCE_SOLO` (dollars of coaching a week; default 1.00 each, about 8 workouts' worth at ~$0.12 a
   workout, #248; a daily user like Thom costs about $1 a week), `WILO_APP_URL` (where Stripe sends people back when
   the request didn't come from a tracker page; default `https://hiwilo.com`).
 
