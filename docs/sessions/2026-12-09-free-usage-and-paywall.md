@@ -23,6 +23,13 @@ now.
 
 Why: the invite list blocks the cold-traffic test (#162). A stranger from an ad can't wait for Thom to add them.
 
+## Tracking usage once sign-up is open
+Thom: once anyone can use it, we need to be organized about whether people are using it. Plan: a daily funnel per
+sign-up week, the #162 readings: signed up → talked to Wilo → logged a first workout → came back the next week →
+paid. Counts only, no reading anyone's workouts. Start as a section of `datacheck` (the 08:00 laptop run); everything
+but "paid" is already in Postgres, #269 adds that. A Render job only if the laptop becomes the problem.
+What counts as "using it" (a chat, or a logged workout) is undecided: count both and decide from the data.
+
 ## Where it stopped
 - #269 (Wilo Solo, Stripe) is open, not reviewed. Before merging: drop the invite gate (point 3), decide point 2,
   and test on the laptop with Stripe test keys. Thom has a test secret key in `.env`; still needs the $10/mo price
