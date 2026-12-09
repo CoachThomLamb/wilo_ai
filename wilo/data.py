@@ -1011,6 +1011,17 @@ def _profile_ref(db, uid):
     return collection(db, uid, 'coach').document('profile')
 
 
+def signed_in(conn, claims, now):
+    """Keep app.users current from a verified Firebase ID token: name, email, photo, and the sign-in time. The
+    first time creates the row (created_at = now). Postgres only; Firestore's users/{uid} is written by fe/auth.js."""
+    conn.execute(
+        'INSERT INTO app.users (uid, name, email, photo, created_at, last_sign_in) VALUES (%s, %s, %s, %s, %s, %s) '
+        'ON CONFLICT (uid) DO UPDATE SET name = coalesce(EXCLUDED.name, app.users.name), '
+        'email = coalesce(EXCLUDED.email, app.users.email), photo = coalesce(EXCLUDED.photo, app.users.photo), '
+        'created_at = coalesce(app.users.created_at, EXCLUDED.created_at), last_sign_in = EXCLUDED.last_sign_in',
+        [claims['uid'], claims.get('name'), claims.get('email'), claims.get('picture'), now, now])
+
+
 def profile(db, uid):
     """The user's coaching profile. A new user has none yet: empty sections, exists=False."""
     if _pg(db):  # app.coach_profiles: a section the user doesn't have is NULL

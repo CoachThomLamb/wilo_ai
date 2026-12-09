@@ -171,6 +171,18 @@ class TrialTest(BillingTestCase):
         self.assertAlmostEqual((ends - datetime.now(timezone.utc)).total_seconds(), 7 * 86400, delta=60)
         self.assertEqual(self.status()['trialEndsAt'], s['trialEndsAt'])  # asking again doesn't restart it
 
+    def test_sign_in_is_recorded_in_app_users(self):
+        get = lambda: self.http.get('/chat/access', headers=self.h('other-token'))
+        self.assertEqual(get().status_code, 200)
+        name, email, first, last = self.conn.execute(
+            'SELECT name, email, created_at, last_sign_in FROM app.users WHERE uid = %s', [OTHER]).fetchone()
+        self.assertEqual(email, 'someone@example.com')  # the fake token has no name
+        get()
+        name2, _, first2, last2 = self.conn.execute(
+            'SELECT name, email, created_at, last_sign_in FROM app.users WHERE uid = %s', [OTHER]).fetchone()
+        self.assertEqual((name2, first2), (name, first))  # created_at stays the first sign-in
+        self.assertGreaterEqual(last2, last)
+
     def test_waitlisted_account_starts_no_trial(self):
         chat.allowed_uids = lambda: {UID}
         s = self.status('other-token')

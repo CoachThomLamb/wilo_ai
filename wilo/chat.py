@@ -445,13 +445,20 @@ def add_chat_routes(s):
     @s.custom_route('/chat/access', methods=['GET', 'OPTIONS'])
     async def access(request):
         """Is the coach chat open for this account? The tracker asks right after sign-in, so a new account hears
-        it's on the waitlist before it types anything. {"open": bool, "message": the words to show when closed}."""
+        it's on the waitlist before it types anything. {"open": bool, "message": the words to show when closed}.
+        Also records the sign-in in app.users (name, email, when) on Postgres."""
         headers = cors(request)
         if request.method == 'OPTIONS':
             return Response(status_code=204, headers=headers)
-        uid = verified_uid(request)
-        if uid is None:
+        claims = verified_token(request)
+        if claims is None:
             return JSONResponse({'error': 'sign in again'}, status_code=401, headers=headers)
+        uid, db = claims['uid'], srv.store()
+        if wilo_data._pg(db):  # the tracker asks this right after every sign-in: keep app.users current
+            try:
+                wilo_data.signed_in(db, claims, datetime.now(timezone.utc))
+            except Exception as e:  # never block the chat on it
+                print(f'app.users: {e!r}', flush=True)
         if may_chat(uid):
             return JSONResponse({'open': True}, headers=headers)
         return JSONResponse({'open': False, 'message': WAITLIST_REPLY}, headers=headers)
