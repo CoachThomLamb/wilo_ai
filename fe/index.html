@@ -270,11 +270,18 @@
   .chat-sheet.open { transform: translateY(0); visibility: visible; transition: transform .28s cubic-bezier(.3,.8,.4,1); }
   /* half: the workout shows above it (chat.js, #222) */
   .chat-sheet.half {
-    top: calc(var(--vvh, 100dvh) * .45); height: calc(var(--vvh, 100dvh) * .55);
+    top: calc(var(--vvh, 100dvh) * var(--chat-split, .45)); height: calc(var(--vvh, 100dvh) * (1 - var(--chat-split, .45)));
     border-top: 1px solid var(--line); border-radius: 16px 16px 0 0; box-shadow: 0 -8px 24px rgba(0,0,0,.6);
   }
   .chat-sheet.half .sheet-head { padding-top: 12px; }
   .chat-sheet .sheet-head strong { cursor: pointer; }
+  /* drag the head to resize (chat.js, #271); the pill shows it can move */
+  .chat-sheet .sheet-head { position: relative; touch-action: none; }
+  .chat-sheet.half .sheet-head::before {
+    content: ""; position: absolute; top: 5px; left: 50%; width: 36px; height: 4px; margin-left: -18px;
+    border-radius: 2px; background: var(--line);
+  }
+  .chat-sheet.dragging { transition: none; }
   @media (prefers-reduced-motion: reduce) { .chat-sheet, .chat-sheet.open { transition: none; } }
   .chat-sheet .sheet-head { padding-top: max(12px, env(safe-area-inset-top)); }
   .chat-sheet .sheet-head strong { font-size: 17px; }

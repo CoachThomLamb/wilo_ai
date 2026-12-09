@@ -371,8 +371,48 @@ const close = () => sheet.classList.remove("open", "half");
 $("chatBtn").addEventListener("click", () => { const w = screen(); open(!!(w && w.exercises)); });
 $("chatClose").addEventListener("click", close);
 sheet.querySelector(".sheet-head strong").addEventListener("click", () => {
+  if (dragged) return;   // the end of a drag, not a tap
   if (sheet.classList.contains("open")) sheet.classList.toggle("half");
 });
+// Drag the head up or down (#271): let go near the top for full, near the bottom to close, anywhere between to stay
+// there (kept on this phone). A tap (no real move) still flips full / half.
+const SPLIT = "wilo-chat-split", head = sheet.querySelector(".sheet-head");
+const setSplit = f => document.documentElement.style.setProperty("--chat-split", f);
+try { const f = parseFloat(localStorage.getItem(SPLIT)); if (f > 0 && f < 1) setSplit(f); } catch {}
+let drag = null, dragged = false;
+head.addEventListener("pointerdown", ev => {
+  if (ev.target.closest("button") || !sheet.classList.contains("open")) return;
+  drag = { y: ev.clientY, top: sheet.getBoundingClientRect().top, h: window.visualViewport ? visualViewport.height : innerHeight };
+  dragged = false;
+  head.setPointerCapture(ev.pointerId);
+});
+head.addEventListener("pointermove", ev => {
+  if (!drag) return;
+  const dy = ev.clientY - drag.y;
+  if (!dragged && Math.abs(dy) < 8) return;
+  dragged = true;
+  const top = Math.min(Math.max(drag.top + dy, 0), drag.h - 60);
+  sheet.classList.add("dragging");
+  Object.assign(sheet.style, { top: top + "px", height: (drag.h - top) + "px" });
+});
+const endDrag = () => {
+  if (!drag) return;
+  const f = sheet.getBoundingClientRect().top / drag.h;
+  drag = null;
+  if (!dragged) return;
+  sheet.classList.remove("dragging");
+  sheet.style.top = sheet.style.height = "";
+  if (f > .8) close();
+  else if (f < .12) sheet.classList.remove("half");
+  else {
+    setSplit(f.toFixed(3));
+    try { localStorage.setItem(SPLIT, f.toFixed(3)); } catch {}
+    sheet.classList.add("half");
+  }
+};
+head.addEventListener("pointerup", endDrag);
+head.addEventListener("pointercancel", endDrag);
+
 window.addEventListener("wilo-empty-day", () => {
   if (waitlist || sheet.classList.contains("open")) return;
   greet = true;
