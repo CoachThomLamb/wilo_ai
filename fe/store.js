@@ -79,7 +79,9 @@ const firestore = {
 
 const postgres = {
   listen(on, onErr) {
-    let stopped = false, ctrl = null;
+    // fails: errors since the last good load. A connection that drops (LTE, the phone sleeping; Safari says
+    // "Load failed") reconnects quietly; only a reconnect that fails too is shown (#270).
+    let stopped = false, ctrl = null, fails = 0;
     const load = async () => on((await api("/tracker/workouts")).workouts.map(({ docId, ...doc }) => ({ docId, doc })));
     (async () => {
       while (!stopped) {
@@ -90,6 +92,7 @@ const postgres = {
             headers: { Authorization: "Bearer " + await user.getIdToken() } });
           if (!res.ok) throw new Error("live updates: HTTP " + res.status);
           await load();   // after subscribing, so nothing in between is missed
+          fails = 0;
           const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
           let buf = "";
           for (;;) {
@@ -105,7 +108,7 @@ const postgres = {
           }
         } catch (err) {
           if (stopped) return;
-          onErr(err);
+          if (++fails > 1) onErr(err);
         }
         if (!stopped) await new Promise(r => setTimeout(r, RETRY_MS));
       }
