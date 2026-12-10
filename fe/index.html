@@ -482,6 +482,19 @@
     return [...dropped, ...merged, ...added];
   }
 
+  // Sets checked somewhere else (the iPhone Shortcut, #276, or another phone): a set the saved log has just
+  // turned done is checked here too: done in `log`, not done in any of `before` (the saved log as last seen,
+  // and the log this phone last sent, whose own echo comes back live). Only those, so a set you unchecked here
+  // stays unchecked, and your typed numbers stay. Matches by exId and set number. Returns how many.
+  function mergeChecks(exercises, log, ...before) {
+    const done = (l, exId, i) => { const x = (l || []).find(y => y.exId === exId); return !!(x && x.sets && x.sets[i] && x.sets[i].done); };
+    let n = 0;
+    exercises.forEach(ex => ex.sets.forEach((s, i) => {
+      if (!s.done && done(log, ex.exId, i) && !before.some(b => done(b, ex.exId, i))) { s.done = true; n++; }
+    }));
+    return n;
+  }
+
   // Same workout, new plan from the coach: merge it into what you've logged.
   function mergeWorkout(w, prev) {
     loadedWorkout = w;
@@ -931,11 +944,13 @@
   // (and the draft), so a retry or a second Finish never duplicates it.
   // Once finished, it keeps the time it was finished, so a later edit doesn't
   // make an old workout look like the latest one.
+  let sentLog = null;   // the log this phone last sent (mergeChecks)
   async function saveWorkout(status, stamp) {
     const a = window.__auth;
     if (!a || !a.currentUser()) throw new Error('not signed in');
     const iso = stamp.toISOString();
     const fields = { log: buildLog(), logBase: state.logBase, status, updatedAt: iso };
+    sentLog = fields.log;
     if (status === 'done') fields.finishedAt = state.finishedAt || iso;
     let create = false;   // this save has to create the doc
     if (state.docId) {
@@ -1166,6 +1181,14 @@
         mergeWorkout(loadedWorkout, prev);
         redraw = true;
         note(`Coach updated the plan${logged ? `, kept ${logged} logged set${logged === 1 ? '' : 's'}` : ''}`, 'ok');
+      }
+      if (!state.finished && prev) {
+        const n = mergeChecks(state.exercises, cur.doc.log, prev.log, sentLog);
+        if (n) {
+          persist();
+          redraw = true;
+          note(`Checked ${n} set${n === 1 ? '' : 's'} from your Shortcut`, 'ok');
+        }
       }
     }
     rebuild();
