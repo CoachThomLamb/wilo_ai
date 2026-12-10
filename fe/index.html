@@ -231,6 +231,15 @@
   }
   .menu [hidden] { display: none; }
   .menu .ver { color: var(--dim); font-size: 11px; padding: 8px 12px 4px; }
+  /* rest timer (#274): a bar above the chat bar while resting between sets */
+  .rest {
+    position: fixed; left: 12px; right: 12px; bottom: calc(70px + env(safe-area-inset-bottom)); z-index: 4;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px;
+    font-size: 17px; font-variant-numeric: tabular-nums; text-align: center; box-shadow: 0 6px 18px rgba(0,0,0,.5);
+  }
+  .rest[hidden] { display: none; }
+  .rest.go { border-color: var(--done-line); color: var(--done-line); }
+  .rest.wait { border-color: #e0a030; }
   .sess-l { flex: 1; min-width: 0; }
 
   /* timeline: ‹ day › under the header */
@@ -351,6 +360,7 @@
   <button class="more" id="moreBtn" aria-label="More" aria-expanded="false">&middot;&middot;&middot;</button>
   <div class="menu" id="menu" hidden>
     <a href="day.html">Today</a>
+    <button id="restBtn">Rest timer: off</button>
     <button id="authBtn" hidden>Sign out</button>
     <div class="ver">v2026-11-19-nav</div>
   </div>
@@ -364,6 +374,7 @@
 
 <div class="list" id="list"><div class="finish-wrap" id="finishWrap"><button class="finish" id="finish">Finish workout</button></div></div>
 
+<div class="rest" id="rest" hidden aria-live="polite"></div>
 <button class="chat-btn" id="chatBtn"><span>Message Wilo</span></button>
 
 <div class="chat-sheet" id="chatSheet" role="dialog" aria-label="Coach chat">
@@ -671,6 +682,60 @@
     }
   });
 
+  // Rest timer (#274): off unless turned on in the ⋯ menu (this phone only). Checking a set starts the countdown;
+  // checking another while it runs asks first. Counts from the clock, so it's right after the phone sleeps.
+  const rest = (() => {
+    const KEY = 'wilo-rest', STEPS = [0, 60, 90, 120, 180];
+    const bar = document.getElementById('rest'), btn = document.getElementById('restBtn');
+    let secs = 0, until = 0, tick = null, asked = 0, audio = null;
+    try { secs = +localStorage.getItem(KEY) || 0; } catch {}
+    const fmt = t => Math.floor(t / 60) + ':' + String(t % 60).padStart(2, '0');
+    const label = () => { btn.textContent = 'Rest timer: ' + (secs ? fmt(secs) : 'off'); };
+    const left = () => Math.max(0, Math.ceil((until - Date.now()) / 1000));
+    function beep() {
+      try {
+        const o = audio.createOscillator(), g = audio.createGain();
+        o.frequency.value = 880; g.gain.value = 0.3;
+        o.connect(g); g.connect(audio.destination); o.start(); o.stop(audio.currentTime + 0.4);
+      } catch {}
+      if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+    }
+    function show() {
+      const t = left();
+      if (t > 0) {
+        bar.className = 'rest' + (Date.now() - asked < 3000 ? ' wait' : '');
+        bar.textContent = Date.now() - asked < 3000 ? 'Rest ' + fmt(t) + ' left · tap again to log anyway' : 'Rest ' + fmt(t);
+        bar.hidden = false;
+        return;
+      }
+      clearInterval(tick); tick = null;
+      if (until) { beep(); bar.className = 'rest go'; bar.textContent = 'Rest done: next set'; until = 0;
+                   setTimeout(() => { if (!until) bar.hidden = true; }, 6000); }
+    }
+    btn.addEventListener('click', () => {
+      secs = STEPS[(STEPS.indexOf(secs) + 1) % STEPS.length];
+      try { secs ? localStorage.setItem(KEY, secs) : localStorage.removeItem(KEY); } catch {}
+      label();
+      if (!secs) { until = 0; clearInterval(tick); tick = null; bar.hidden = true; }
+    });
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && until) show(); });
+    label();
+    return {
+      start() {
+        if (!secs) return;
+        // iOS only plays sound from a tap, so the beep's audio is made here, on the check's tap.
+        try { audio = audio || new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); } catch {}
+        until = Date.now() + secs * 1000; asked = 0;
+        clearInterval(tick); tick = setInterval(show, 250); show();
+      },
+      allowCheck() {
+        if (!secs || left() === 0 || Date.now() - asked < 3000) { asked = 0; return true; }
+        asked = Date.now(); show();
+        return false;
+      },
+    };
+  })();
+
   list.addEventListener('click', e => {
     const chk = e.target.closest('.check');
     if (chk) {
@@ -678,7 +743,9 @@
       const ex = state.exercises.find(x => x.instanceId === id);
       if (!ex) throw new Error('no exercise for id ' + id);
       const s = ex.sets[i];
+      if (!s.done && !rest.allowCheck()) return;   // resting: the first tap asks, the second logs (#274)
       s.done = !s.done;
+      if (s.done) rest.start();
       if (s.done && !state.startedAt) state.startedAt = Date.now();   // for "time taken" on the summary card
       chk.closest('tr').classList.toggle('done', s.done);
       return sync();
@@ -1291,7 +1358,7 @@
   const menu = document.getElementById('menu');
   function showMenu(open) { menu.hidden = !open; moreBtn.setAttribute('aria-expanded', open); }
   moreBtn.addEventListener('click', e => { e.stopPropagation(); showMenu(menu.hidden); });
-  menu.addEventListener('click', e => { if (e.target.closest('button, a')) showMenu(false); });
+  menu.addEventListener('click', e => { if (e.target.closest('button, a') && e.target.id !== 'restBtn') showMenu(false); });   // the rest timer cycles in place
   document.addEventListener('click', e => { if (!menu.hidden && !menu.contains(e.target)) showMenu(false); });
 
   const sessName = document.getElementById('sessName');
