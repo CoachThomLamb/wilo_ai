@@ -352,3 +352,18 @@ class ChatOnPostgresTest(ServerTestCase):
 if __name__ == '__main__':
     import unittest
     unittest.main()
+
+
+class SettingsTest(ServerTestCase):
+    def test_settings_are_per_user_and_checked(self):
+        get = lambda token='my-token': self.http.get('/tracker/settings', headers=self.h(token)).json()['settings']
+        self.assertEqual(get(), {})
+        r = self.http.post('/tracker/settings', json={'restSeconds': 90}, headers=self.h())
+        self.assertEqual(r.json(), {'ok': True, 'settings': {'restSeconds': 90}})
+        self.assertEqual(get(), {'restSeconds': 90})
+        self.assertEqual(get('other-token'), {})
+        for bad in ({'restSeconds': -1}, {'restSeconds': '90'}, {'restSeconds': True}, {'colour': 'red'}, {}):
+            self.assertEqual(self.http.post('/tracker/settings', json=bad, headers=self.h()).status_code, 400, bad)
+        self.assertEqual(get(), {'restSeconds': 90})
+        self.http.post('/tracker/settings', json={'restSeconds': 0}, headers=self.h())
+        self.assertEqual(get(), {'restSeconds': 0})

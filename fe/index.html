@@ -682,7 +682,8 @@
     }
   });
 
-  // Rest timer (#274): off unless turned on in the ⋯ menu (this phone only). Checking a set starts the countdown;
+  // Rest timer (#274): off unless turned on in the ⋯ menu, or by Thom for a client. Kept with the account (app.users
+  // settings, via store.js) and on this phone for when the server is asleep. Checking a set starts the countdown;
   // checking another while it runs asks first. Counts from the clock, so it's right after the phone sleeps.
   const rest = (() => {
     const KEY = 'wilo-rest', STEPS = [0, 60, 90, 120, 180];
@@ -713,10 +714,19 @@
                    setTimeout(() => { if (!until) bar.hidden = true; }, 6000); }
     }
     btn.addEventListener('click', () => {
-      secs = STEPS[(STEPS.indexOf(secs) + 1) % STEPS.length];
+      const i = STEPS.indexOf(secs);
+      set(STEPS[(i < 0 ? 0 : i + 1) % STEPS.length]);
+      window.__store.saveSettings({ restSeconds: secs }).catch(err => note('Rest timer not saved: ' + (err.message || err), 'err'));
+    });
+    function set(n) {
+      secs = n;
       try { secs ? localStorage.setItem(KEY, secs) : localStorage.removeItem(KEY); } catch {}
       label();
       if (!secs) { until = 0; clearInterval(tick); tick = null; bar.hidden = true; }
+    }
+    window.addEventListener('wilo-user', ev => {
+      if (ev.detail) window.__store.settings().then(o => { if (o && typeof o.restSeconds === 'number') set(o.restSeconds); })
+        .catch(() => {});   // asleep or offline: this phone's copy stands
     });
     document.addEventListener('visibilitychange', () => { if (!document.hidden && until) show(); });
     label();
