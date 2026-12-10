@@ -349,6 +349,68 @@ class ChatOnPostgresTest(ServerTestCase):
             chat.SPEND_LIMIT, chat.DAILY_LIMIT, chat.uncapped_uids = saved
 
 
+class ShortcutTest(ServerTestCase):
+    """The iPhone Shortcut (#276): a long-lived key, then POST /shortcut/next-set checks today's next set."""
+
+    def setUp(self):
+        super().setUp()
+        self.saved_today = srv._today
+        srv._today = lambda: LEGS['assignedFor']
+
+    def tearDown(self):
+        srv._today = self.saved_today
+        super().tearDown()
+
+    def key(self, token='my-token'):
+        r = self.http.post('/tracker/shortcut-key', headers=self.h(token))
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()['key']
+
+    def go(self, key, method='post'):
+        r = getattr(self.http, method)('/shortcut/next-set', headers={'Authorization': f'Bearer {key}'})
+        return r.status_code, r.json()['text']
+
+    def test_key_is_hashed_and_a_new_one_replaces_the_old(self):
+        old = self.key()
+        self.assertTrue(old.startswith('wilo_'))
+        stored = [r[0] for r in self.conn.execute('SELECT token_hash FROM app.shortcut_tokens')]
+        self.assertEqual(len(stored), 1)
+        self.assertNotIn(old, stored)
+        new = self.key()
+        self.assertEqual(self.go(old)[0], 401)
+        self.assertEqual(self.go(new), (200, 'No workout today'))
+        self.assertEqual(self.http.post('/tracker/shortcut-key', headers=self.h('forged')).status_code, 401)
+
+    def test_bad_or_missing_key(self):
+        for key in ('', 'wilo_nope', 'my-token'):
+            self.assertEqual(self.go(key), (401, tracker_api.SHORTCUT_SIGN_IN))
+
+    def test_next_set_checks_sets_in_order(self):
+        doc_id, key = self.plan(), self.key()
+        self.assertEqual(self.go(key, 'get'), (200, 'Next: squat 135×5 (set 1/3)'))
+        self.assertEqual(self.workouts()[doc_id]['status'], 'planned')  # GET doesn't write
+        self.assertEqual(self.go(key), (200, '✓ squat 135×5 (set 1/3). Next: squat 135×5 (set 2/3)'))
+        w = self.workouts()[doc_id]
+        self.assertEqual(w['status'], 'in progress')
+        self.assertIn('startedAt', w)
+        self.assertEqual([s['done'] for s in w['log'][0]['sets']], [True, False, False])
+        self.assertEqual(w['log'][0]['sets'][0], {'lbs': 135, 'reps': 5, 'done': True})
+        # The tracker changed set 2's weight: the Shortcut checks what's there.
+        self.save({'docId': doc_id, 'log': tick(w['log'], 0, 1, done=False, lbs=145)})
+        self.assertEqual(self.go(key)[1], '✓ squat 145×5 (set 2/3). Next: squat 135×5 (set 3/3)')
+        for _ in range(4):
+            self.go(key)
+        self.assertEqual(self.go(key)[1], '✓ calf raise 15 reps (set 2/2). That was the last set: finish the workout in Wilo')
+        self.assertEqual(self.go(key), (200, 'Workout done: every set is checked'))
+        self.assertEqual(self.workouts()[doc_id]['status'], 'in progress')  # finishing stays the tracker's
+
+    def test_a_key_only_reaches_its_own_workouts(self):
+        mine, theirs = self.plan(), self.plan(OTHER)
+        self.go(self.key('other-token'))
+        self.assertEqual(self.workouts()[mine]['status'], 'planned')
+        self.assertEqual(self.workouts('other-token')[theirs]['status'], 'in progress')
+
+
 if __name__ == '__main__':
     import unittest
     unittest.main()
