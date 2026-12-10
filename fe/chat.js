@@ -27,6 +27,16 @@
     offer_choices) shows them as buttons under Wilo's message; a tap sends
     the option as your message.
 
+  - Plans (#248, wilo/billing.py): after sign-in the page asks
+    /billing/status. Under the sheet's title a thin bar shows "coaching
+    left this week" (never dollars). When the free week is over or the
+    week's coaching is used up, the chat shows the server's words, and a
+    pay card when a card would open it; its button goes to Stripe
+    Checkout. Back from Checkout (?billing=success) Wilo says thanks once
+    the webhook has landed. A page with #billingBtn (the tracker's ⋯ menu)
+    shows "Manage billing" for anyone with a Stripe account: the Customer
+    Portal. With billing off on the server, none of this shows.
+
   Needs the page's #chatBtn, #chatSheet, #chatLog, #chatForm, #chatInput,
   #chatNew, #chatClose, and window.__auth from auth.js.
 */
@@ -92,10 +102,12 @@ function chips() {
 function draw() {
   log.replaceChildren();
   if (waitlist) bubble("coach", waitlist);
+  else if (plan && !plan.open && !chat.messages.length) closed(plan);
   else if (!chat.messages.length && greet) { bubble("coach", GREETING); chips(); }
   else if (!chat.messages.length)
     bubble("hint", "Ask your coach: plan this week, swap an exercise, how did bench go?\nHold a message to copy it.");
   chat.messages.forEach((m, i) => { bubble(m.role, m.text); choiceRow(chat.messages, i); });
+  if (plan && !plan.open && chat.messages.length) closed(plan);
   askRating();
 }
 
@@ -169,6 +181,20 @@ style.textContent = `
                     max-width: 100%; overflow-wrap: anywhere; text-align: left; touch-action: manipulation; }
   .choices button:disabled { opacity: .45; }
   .choices button.picked { opacity: 1; border-color: var(--text); font-weight: 600; }
+  .coach-left { flex: none; display: flex; align-items: center; gap: 10px; padding: 6px 16px 8px;
+                color: var(--dim); font-size: 12px; border-bottom: 1px solid var(--line); }
+  .coach-left[hidden] { display: none; }
+  .coach-left .track { flex: 1; height: 4px; border-radius: 2px; background: var(--field); overflow: hidden; }
+  .coach-left .fill { height: 100%; background: var(--accent); transition: width .3s; }
+  .coach-left a { color: var(--accent); }
+  .pay { align-self: stretch; display: flex; flex-direction: column; gap: 8px; padding: 14px 16px;
+         background: var(--field); border-radius: 16px; }
+  .pay strong { font-size: 17px; }
+  .pay p { margin: 0; color: var(--text); font-size: 15px; line-height: 1.35; }
+  .pay button { align-self: flex-start; background: var(--accent); color: #fff; border: 0; border-radius: 999px;
+                padding: 10px 20px; font: inherit; font-size: 16px; font-weight: 600; }
+  .pay button:disabled { opacity: .6; }
+  .pay small { color: var(--dim); font-size: 13px; }
   .rate input { flex: 1; min-width: 0; background: var(--field); color: var(--text); border: 0;
                 border-radius: 999px; padding: 8px 14px; font: inherit; font-size: 16px; }`;
 document.head.appendChild(style);
@@ -255,8 +281,14 @@ async function send(text) {
     });
     const body = await res.json().catch(() => ({}));
     if (res.status === 404) chat.chatId = null;   // chat gone: the next message starts a new one
-    // 402: the user's spend cap; 403: not on the invite list. Show the server's words as they are, not as a
-    // connection error.
+    // 402: the coach is paused (free week over, or this week's coaching used up, #248): the pay card or the
+    // server's words. 403: not on the invite list. Show them as they are, not as a connection error.
+    if (res.status === 402 && body.coaching) {
+      wait.remove();
+      setPlan({ ...(plan || {}), ...body.coaching, message: body.error, pay: body.pay || null });
+      closed(plan);
+      return;
+    }
     if ((res.status === 402 || res.status === 403) && body.error) throw Object.assign(new Error(body.error), { plain: true });
     if (!res.ok) throw new Error(body.error || "HTTP " + res.status);
     chat.chatId = body.chatId;
@@ -267,6 +299,7 @@ async function send(text) {
     wait.className = "msg coach";
     wait.textContent = reply;
     choiceRow(chat.messages, chat.messages.length - 1);
+    if (body.coaching) setPlan({ ...(plan || {}), ...body.coaching });
     askRating();
     // The page can refresh what the coach wrote (day.html reloads the day after update_day).
     window.dispatchEvent(new CustomEvent("wilo-chat-reply", { detail: { tools: body.tools || [] } }));
@@ -335,6 +368,106 @@ log.addEventListener("pointerup", async () => {
 // Android opens a context menu on long press; the hold already copies.
 log.addEventListener("contextmenu", ev => { if (ev.target.closest(".msg")) ev.preventDefault(); });
 
+// ---- plans: coaching left this week, the pay card, Manage billing (#248) ----------
+// The server decides everything (wilo/billing.py); this only shows it. plan is /billing/status's answer, or null
+// (billing off, waitlisted, or the server didn't answer): then nothing here shows.
+let plan = null;
+const meter = document.createElement("div");
+meter.className = "coach-left";
+meter.hidden = true;
+sheet.querySelector(".sheet-head").after(meter);
+const billingBtn = $("billingBtn");   // the tracker's ⋯ menu; other pages don't have it
+
+async function authed(path, method = "GET") {
+  const user = window.__auth && window.__auth.currentUser();
+  if (!user) throw new Error("Sign in first.");
+  const res = await fetch(SERVER + path, { method, headers: { Authorization: "Bearer " + await user.getIdToken() } });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(body.error || "HTTP " + res.status);
+  return body;
+}
+
+function setPlan(p) {
+  plan = p && p.state && p.state !== "waitlist" ? p : null;
+  const left = plan && typeof plan.left === "number" ? plan.left : null;
+  meter.replaceChildren();
+  meter.hidden = left === null && !(plan && plan.pastDue);
+  if (left !== null) {
+    const track = document.createElement("div"), fill = document.createElement("div");
+    track.className = "track";
+    fill.className = "fill";
+    fill.style.width = Math.round(left * 100) + "%";
+    track.append(fill);
+    const days = plan.state === "trial" && plan.trialDaysLeft
+      ? ` · free week: ${plan.trialDaysLeft} day${plan.trialDaysLeft === 1 ? "" : "s"} left` : "";
+    meter.append("Coaching left this week" + days, track);
+  }
+  if (plan && plan.pastDue) {
+    const fix = document.createElement("a");
+    fix.href = "#";
+    fix.textContent = "Update your card";
+    fix.addEventListener("click", ev => { ev.preventDefault(); manage(); });
+    meter.append(fix);
+  }
+  if (billingBtn) billingBtn.hidden = !(plan && plan.billing && plan.canManage);
+}
+
+// The chat is paused: the pay card when a card would open it, else the server's words ("back Monday").
+function closed(p) {
+  log.querySelectorAll(".pay, .msg.paused").forEach(el => el.remove());
+  if (!p.pay) { bubble("coach paused", p.message || "Wilo is paused for now. Your tracking works as always."); return; }
+  const card = document.createElement("div");
+  card.className = "pay";
+  const title = document.createElement("strong"), body = document.createElement("p"), go = document.createElement("button");
+  const fine = document.createElement("small");
+  title.textContent = p.pay.title;
+  body.textContent = p.pay.body;
+  go.type = "button";
+  go.textContent = p.pay.button || "Keep going";
+  fine.textContent = "Your workouts and tracking keep working either way.";
+  go.addEventListener("click", () => checkout(go));
+  card.append(title, body, go, fine);
+  log.append(card);
+  log.scrollTop = log.scrollHeight;
+}
+
+async function checkout(btn) {
+  btn.disabled = true;
+  btn.textContent = "Opening checkout…";
+  try { location.href = (await authed("/billing/checkout", "POST")).url; }
+  catch (err) { btn.disabled = false; btn.textContent = "Try again"; bubble("err", err.message); }
+}
+
+async function manage() {
+  try { location.href = (await authed("/billing/portal", "POST")).url; }
+  catch (err) { sheet.classList.add("open"); bubble("err", "Couldn't open billing: " + err.message); }
+}
+if (billingBtn) billingBtn.addEventListener("click", manage);
+
+// Back from Stripe: ?billing=success|cancel. The webhook may land a moment after the redirect, so ask a few times.
+const back = new URLSearchParams(location.search).get("billing");
+if (back) {
+  const url = new URL(location.href);
+  url.searchParams.delete("billing");
+  history.replaceState(null, "", url.pathname + url.search + url.hash);
+}
+
+async function checkPlan(user, tries = back === "success" ? 6 : 1) {
+  let p = null;
+  for (let i = 0; i < tries; i++) {
+    try { p = await authed("/billing/status"); } catch { return; }   // server asleep or offline: /chat says it too
+    if (back !== "success" || p.state === "paid") break;
+    await new Promise(r => setTimeout(r, 2000));
+  }
+  setPlan(p);
+  if (back === "success" && plan) {
+    draw();
+    bubble("coach", plan.state === "paid" ? "You're on Wilo Solo. Thanks! Let's keep going."
+                                          : "Thanks! Your payment is going through; Wilo will be back in a moment.");
+    sheet.classList.add("open");
+  } else if (plan && !plan.open && sheet.classList.contains("open")) draw();
+}
+
 // ---- invite list ----------------------------------------------------
 // Right after sign-in, ask the server whether the chat is open for this account. If not, open the sheet once
 // (per account, per phone) with Wilo's waitlist message, so a new person hears it before typing anything.
@@ -348,14 +481,14 @@ async function checkAccess(user) {
     if (!res.ok) return;
     waitlist = body.open ? null : body.message;
   } catch { return; }   // server asleep or offline: the 403 on the first message says the same
-  if (!waitlist) return;
+  if (!waitlist) { checkPlan(user); return; }
   const seen = "wilo-waitlist-seen-" + user.uid;
   let shown = false;
   try { shown = !!localStorage.getItem(seen); localStorage.setItem(seen, "1"); } catch {}
   draw();
   if (!shown) sheet.classList.add("open");
 }
-window.addEventListener("wilo-user", ev => ev.detail ? checkAccess(ev.detail) : (waitlist = null, checkedFor = null));
+window.addEventListener("wilo-user", ev => ev.detail ? checkAccess(ev.detail) : (waitlist = null, checkedFor = null, setPlan(null)));
 if (window.__auth && window.__auth.currentUser()) checkAccess(window.__auth.currentUser());
 
 // Open the sheet full or half; close folds it back to the page's button (the tracker's bar).

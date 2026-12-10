@@ -39,7 +39,7 @@ class DatabaseTest(DatabaseTestCase):
 
     def test_migration_applied(self):
         tables = {r[0] for r in self.conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'app'")}
-        self.assertEqual(tables, {'users', 'coach_profiles', 'exercise_media'})
+        self.assertEqual(tables, {'users', 'coach_profiles', 'exercise_media', 'plans', 'stripe_events'})
 
     def test_load_is_idempotent(self):
         out = []
