@@ -351,5 +351,28 @@ class CardUpFrontTest(BillingTestCase):
         self.assertEqual((s['state'], s['open']), ('paid', False))  # Stripe's trial gets the trial allowance
 
 
+
+class GetSubscriptionTest(unittest.TestCase):
+    def test_decimal_amounts_from_stripe_python_17(self):
+        # Found testing against real Stripe (test mode): checkout.session.completed answered 500.
+        import decimal
+        import stripe
+        from wilo import billing
+
+        class Sub:
+            def to_dict(self):
+                return {'status': 'active', 'items': {'data': [{'price': {'unit_amount_decimal': decimal.Decimal('1000')}}]}}
+        saved = stripe.Subscription.retrieve
+        stripe.Subscription.retrieve = lambda *a, **k: Sub()
+        from unittest import mock
+        try:
+            with mock.patch.dict(os.environ, {'STRIPE_SECRET_KEY': 'sk_test_x'}):
+                sub = billing.get_subscription('sub_1')
+        finally:
+            stripe.Subscription.retrieve = saved
+        self.assertEqual(sub['status'], 'active')
+        self.assertEqual(sub['items']['data'][0]['price']['unit_amount_decimal'], '1000')
+
+
 if __name__ == '__main__':
     unittest.main()

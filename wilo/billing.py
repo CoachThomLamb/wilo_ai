@@ -182,8 +182,11 @@ def create_portal(params):
 
 
 def get_subscription(sub_id):
+    """The subscription as plain JSON. stripe-python 17 gives decimal amounts as Decimal, which json can't write: as
+    strings (only status and dates are read)."""
     import stripe
-    return json.loads(json.dumps(stripe.Subscription.retrieve(sub_id, api_key=secret_key()).to_dict()))
+    sub = stripe.Subscription.retrieve(sub_id, api_key=secret_key()).to_dict()
+    return json.loads(json.dumps(sub, default=str))
 
 
 def verify(payload, signature):
