@@ -128,6 +128,20 @@ def add_tracker_routes(s):
             return JSONResponse(out, headers=headers)
         return JSONResponse(out, status_code=404 if out['error'] == 'not found' else 400, headers=headers)
 
+    @route('/tracker/settings', 'GET')
+    async def get_settings(request, uid, headers):
+        return JSONResponse({'settings': await in_thread(wilo_data.settings, uid)}, headers=headers)
+
+    @route('/tracker/settings', 'POST')
+    async def set_settings(request, uid, headers):
+        try:
+            body = await request.json()
+            assert isinstance(body, dict)
+        except Exception:
+            return JSONResponse({'error': 'send {"restSeconds": 0-600}'}, status_code=400, headers=headers)
+        out = await in_thread(wilo_data.update_settings, uid, body)
+        return JSONResponse(out, status_code=200 if out['ok'] else 400, headers=headers)
+
     @route('/tracker/records', 'GET')
     async def records(request, uid, headers):
         exclude = request.query_params.get('exclude')
