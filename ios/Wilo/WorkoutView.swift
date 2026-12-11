@@ -1,0 +1,196 @@
+import SwiftUI
+import WiloCore
+
+/// Today's workout (or the one in progress): check sets, edit lbs / reps / secs, + Add Set, Finish.
+struct WorkoutView: View {
+    @Environment(Session.self) private var session
+    @Environment(TrackerModel.self) private var tracker
+    @State private var finishing = false
+    @State private var confirmReopen = false
+    @FocusState private var typing: Bool
+
+    var body: some View {
+        NavigationStack {
+            content
+                .navigationTitle(tracker.current?.name ?? "Wilo")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { toolbar }
+                .safeAreaInset(edge: .bottom) { statusBar }
+                .refreshable { await tracker.refresh() }
+        }
+        .sheet(isPresented: $finishing) { FinishSheet().presentationDetents([.medium]) }
+        .confirmationDialog("Reopen this workout?", isPresented: $confirmReopen, titleVisibility: .visible) {
+            Button("Reopen") { Task { await tracker.reopen() } }
+        } message: {
+            Text("It goes back to in progress, so you can log more and finish again.")
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        if let c = tracker.current {
+            let next = nextSet(c.exercises)
+            List {
+                ForEach(Array(c.exercises.enumerated()), id: \.element.id) { e, x in
+                    if !x.removed {
+                        ExerciseSection(exercise: x, index: e, next: next?.exercise == e ? next?.set : nil, typing: $typing)
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+        } else if tracker.loaded {
+            ContentUnavailableView {
+                Label("No workout today", systemImage: "figure.walk")
+            } description: {
+                Text("Ask Wilo to plan one, then pull down to refresh.")
+            }
+        } else {
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("Loading today's workout…").foregroundStyle(.secondary)
+                Text("The server can take a minute to wake up.").font(.footnote).foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    @ToolbarContentBuilder private var toolbar: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            Menu {
+                if let email = session.email { Text(email) }
+                Button("Refresh", systemImage: "arrow.clockwise") { Task { await tracker.refresh() } }
+                #if DEBUG
+                Toggle("Local server (localhost:8000)", isOn: Binding(get: { session.useLocalServer },
+                                                                      set: { session.useLocalServer = $0 }))
+                #endif
+                Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
+                    tracker.signedOut()
+                    session.signOut()
+                }
+            } label: {
+                Image(systemName: "person.crop.circle")
+            }
+        }
+        if let c = tracker.current {
+            ToolbarItem(placement: .topBarTrailing) {
+                if c.finished {
+                    Button("Done ✓") { confirmReopen = true }
+                } else {
+                    Button("Finish") { typing = false; finishing = true }.bold()
+                }
+            }
+        }
+        ToolbarItemGroup(placement: .keyboard) {
+            Spacer()
+            Button("Done") { typing = false }
+        }
+    }
+
+    @ViewBuilder private var statusBar: some View {
+        if !tracker.status.isEmpty {
+            Text(tracker.status)
+                .font(.footnote)
+                .foregroundStyle(tracker.statusIsError ? .red : .secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(.bar)
+        }
+    }
+}
+
+private struct ExerciseSection: View {
+    @Environment(TrackerModel.self) private var tracker
+    let exercise: Exercise
+    let index: Int
+    /// The set to do next, when it's in this exercise.
+    let next: Int?
+    var typing: FocusState<Bool>.Binding
+
+    var body: some View {
+        Section {
+            header
+            ForEach(exercise.sets.indices, id: \.self) { s in
+                SetRow(exercise: exercise, e: index, s: s, isNext: next == s, typing: typing)
+            }
+            Button("+ Add Set") { tracker.addSet(index) }.font(.subheadline)
+        } header: {
+            Text(exercise.name).font(.headline).foregroundStyle(.primary).textCase(nil)
+        } footer: {
+            let lines = [exercise.cue, exercise.note].filter { !$0.isEmpty }
+            if !lines.isEmpty { Text(lines.joined(separator: "\n")) }
+        }
+    }
+
+    private var header: some View {
+        HStack {
+            Text("Set").frame(width: 32, alignment: .leading)
+            if !exercise.timed { Text("lbs").frame(maxWidth: .infinity) }
+            Text(exercise.timed ? "secs" : "reps").frame(maxWidth: .infinity)
+            if let f = exercise.custom_name, !f.isEmpty { Text(f).lineLimit(1).frame(maxWidth: .infinity) }
+            Text("✓").frame(width: 36)
+        }
+        .font(.caption).foregroundStyle(.secondary)
+    }
+}
+
+private struct SetRow: View {
+    @Environment(TrackerModel.self) private var tracker
+    let exercise: Exercise
+    let e: Int
+    let s: Int
+    let isNext: Bool
+    var typing: FocusState<Bool>.Binding
+
+    var body: some View {
+        let set = exercise.sets[s]
+        HStack {
+            Text("\(s + 1)").frame(width: 32, alignment: .leading).foregroundStyle(.secondary)
+            if !exercise.timed {
+                AmountField(value: set.lbs) { tracker.setLbs(e, s, $0) }.focused(typing)
+            }
+            AmountField(value: set.reps) { tracker.setReps(e, s, $0) }.focused(typing)
+            if let f = exercise.custom_name, !f.isEmpty {
+                TextField(f, text: Binding(get: { set.custom ?? "" }, set: { tracker.setCustom(e, s, $0) }))
+                    .multilineTextAlignment(.center)
+                    .textFieldStyle(.roundedBorder)
+                    .focused(typing)
+            }
+            Button {
+                tracker.toggle(e, s)
+            } label: {
+                Image(systemName: set.done ? "checkmark.circle.fill" : "circle")
+                    .font(.title2)
+                    .foregroundStyle(set.done ? Color.green : Color.secondary)
+            }
+            .buttonStyle(.borderless)
+            .frame(width: 36)
+            .accessibilityLabel(set.done ? "Done, set \(s + 1)" : "Check set \(s + 1)")
+        }
+        .listRowBackground(isNext ? Color.accentColor.opacity(0.12) : nil)
+    }
+}
+
+/// A weight, reps or seconds: a number, or blank. Keeps what you type ("22.") until it's a number.
+private struct AmountField: View {
+    let value: Amount
+    let onChange: (Amount) -> Void
+    @State private var text = ""
+
+    var body: some View {
+        TextField("", text: $text)
+            .keyboardType(.decimalPad)
+            .multilineTextAlignment(.center)
+            .textFieldStyle(.roundedBorder)
+            .frame(maxWidth: .infinity)
+            .onAppear { text = value.description }
+            .onChange(of: text) { _, t in
+                let parsed = Self.parse(t)
+                if parsed != value { onChange(parsed) }
+            }
+            .onChange(of: value) { _, v in
+                if Self.parse(text) != v { text = v.description }   // changed elsewhere (a coach change)
+            }
+    }
+
+    static func parse(_ t: String) -> Amount {
+        Double(t.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")).map(Amount.number) ?? .blank
+    }
+}

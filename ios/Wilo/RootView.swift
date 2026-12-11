@@ -1,0 +1,57 @@
+import SwiftUI
+
+/// Signed out: the sign-in screen. Signed in: the workout, with live updates while the app is open.
+struct RootView: View {
+    @Environment(Session.self) private var session
+    @Environment(TrackerModel.self) private var tracker
+    @Environment(\.scenePhase) private var phase
+
+    var body: some View {
+        if session.signedIn {
+            WorkoutView()
+                // Live updates run only while the app is in front; they reconnect when it comes back (#270).
+                .task(id: LiveKey(active: phase == .active, local: session.useLocalServer)) {
+                    guard phase == .active else { return }
+                    await tracker.live()
+                }
+        } else {
+            SignInView()
+        }
+    }
+
+    private struct LiveKey: Equatable { var active: Bool; var local: Bool }
+}
+
+struct SignInView: View {
+    @Environment(Session.self) private var session
+    @State private var busy = false
+
+    var body: some View {
+        VStack(spacing: 24) {
+            Spacer()
+            Text("Wilo").font(.system(size: 48, weight: .bold, design: .rounded))
+            Text("Your workout, checked off as you go.").foregroundStyle(.secondary)
+            Spacer()
+            Button {
+                busy = true
+                Task { await session.signIn(); busy = false }
+            } label: {
+                HStack {
+                    if busy { ProgressView() }
+                    Text("Sign in with Google").bold()
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(busy || !session.configured)
+            if !session.configured {
+                Text("Missing GoogleService-Info.plist: add it from the Firebase console.").font(.footnote).foregroundStyle(.red)
+            }
+            if let error = session.error {
+                Text(error).font(.footnote).foregroundStyle(.red).multilineTextAlignment(.center)
+            }
+        }
+        .padding(32)
+    }
+}

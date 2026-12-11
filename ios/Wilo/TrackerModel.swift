@@ -1,0 +1,284 @@
+import SwiftUI
+import WiloCore
+
+/// The workout screen's state, ported from fe/index.html: the workout you're on, saved to the server 2 s after a change
+/// (POST /tracker/save, the whole log) and to a draft on the phone on every change, with the coach's changes merged in
+/// live (GET /tracker/events, mergePlan).
+@MainActor @Observable
+final class TrackerModel {
+    /// What's on screen, and the draft on the phone (one JSON file, like the web's localStorage draft).
+    struct Current: Codable, Equatable {
+        var docId: String
+        var name: String
+        var assignedFor: String?
+        var exercises: [Exercise]
+        /// How many coach changes the log has merged in (the server's logBase).
+        var logBase: Int
+        /// The plan as last seen: a coach rename since then wins over yours (mergePlan's prevPlan).
+        var plan: [ExerciseDef]
+        var finished: Bool
+        var finishedAt: Date?
+        var startedAt: Date?
+    }
+
+    private(set) var current: Current?
+    /// Loaded once: false until the first fetch answers, so the screen can say "Loading…" instead of "No workout".
+    private(set) var loaded = false
+    private(set) var status = ""
+    private(set) var statusIsError = false
+
+    private let session: Session
+    private var saveTask: Task<Void, Never>?
+    /// The exercises as last saved to the server: unchanged means nothing to save.
+    private var synced: [Exercise]?
+
+    init(session: Session) {
+        self.session = session
+        current = Self.readDraft()
+    }
+
+    // MARK: Loading and live updates
+
+    /// The workouts, and today's (or the one you're on). Called on start and on every live change.
+    func refresh() async {
+        do {
+            apply(try await session.api.workouts())
+            loaded = true
+            if statusIsError { setStatus("") }
+        } catch let f as WiloAPI.Failure where f.signIn {
+            setStatus("Signed out by the server — sign in again", error: true)
+        } catch is CancellationError {
+        } catch let e as URLError where e.code == .cancelled {
+        } catch {
+            loaded = true
+            setStatus("Can't reach Wilo (\(error.localizedDescription)). Your sets are kept on this phone.", error: true)
+        }
+    }
+
+    /// Runs while the app is open: refetches on each change from the web, the coach or anyone (store.js does the same),
+    /// and reconnects quietly 3 s after the stream drops.
+    func live() async {
+        await refresh()
+        while !Task.isCancelled {
+            do {
+                var first = true
+                for try await _ in session.api.changes() {
+                    if first { first = false; continue }   // the connect event: just refreshed
+                    await refresh()
+                }
+            } catch {}
+            try? await Task.sleep(for: .seconds(3))
+            if !Task.isCancelled { await refresh() }   // anything missed while disconnected
+        }
+    }
+
+    func apply(_ workouts: [Workout]) {
+        let today = todaysWorkout(workouts, today: Self.today())
+        guard var c = current else { load(today); return }
+        guard let w = workouts.first(where: { $0.docId == c.docId }) else {
+            // Gone from the server (deleted): keep it only if something was logged and not yet sent.
+            if !c.exercises.contains(where: { $0.sets.contains(where: \.done) }) || today != nil { load(today) }
+            return
+        }
+        let anyDone = c.exercises.contains { $0.sets.contains(where: \.done) }
+        let earlier = (c.assignedFor ?? "").prefix(10) < Self.today()
+        // A new day, or this one is finished and today has another: open today's.
+        if let today, today.docId != c.docId, c.finished || (earlier && !anyDone) || w.status == "done" {
+            load(today)
+            return
+        }
+        if w.status == "done" && !c.finished {
+            c.finished = true   // finished somewhere else (the web)
+            c.finishedAt = c.finishedAt ?? Self.date(w.finishedAt) ?? Date()
+        }
+        if let name = w.name, !name.isEmpty { c.name = name }
+        // The coach changed the plan since this log last saw it: merge it into what you've logged (#68, #145).
+        if !c.finished && w.planVersion > c.logBase {
+            c.exercises = mergePlan(c.exercises, plan: w.exercises, prevPlan: c.plan)
+            c.logBase = w.planVersion
+            c.plan = w.exercises
+            current = c
+            changed()
+            setStatus("Your coach updated this workout")
+            return
+        }
+        c.plan = w.exercises
+        if c != current { current = c; writeDraft() }
+    }
+
+    private func load(_ w: Workout?) {
+        saveTask?.cancel()
+        guard let w else {
+            current = nil
+            synced = nil
+            writeDraft()
+            return
+        }
+        var ex = exercises(of: w)
+        var logBase = w.log.isEmpty ? w.planVersion : (w.logBase ?? 0)
+        if !w.log.isEmpty && w.status != "done" && w.planVersion > logBase {
+            ex = mergePlan(ex, plan: w.exercises)
+            logBase = w.planVersion
+        }
+        current = Current(docId: w.docId, name: w.name ?? "Workout", assignedFor: w.assignedFor, exercises: ex,
+                          logBase: logBase, plan: w.exercises, finished: w.status == "done",
+                          finishedAt: Self.date(w.finishedAt), startedAt: Self.date(w.startedAt))
+        synced = ex
+        writeDraft()
+    }
+
+    // MARK: Editing
+
+    func toggle(_ e: Int, _ s: Int) {
+        edit { c in
+            c.exercises[e].sets[s].done.toggle()
+            if c.exercises[e].sets[s].done && c.startedAt == nil { c.startedAt = Date() }
+        }
+    }
+
+    func setLbs(_ e: Int, _ s: Int, _ v: Amount) { edit { $0.exercises[e].sets[s].lbs = v } }
+    func setReps(_ e: Int, _ s: Int, _ v: Amount) { edit { $0.exercises[e].sets[s].reps = v } }
+    func setCustom(_ e: Int, _ s: Int, _ v: String) { edit { $0.exercises[e].sets[s].custom = v.isEmpty ? nil : v } }
+
+    /// + Add Set: a copy of the last set, not done.
+    func addSet(_ e: Int) {
+        edit { c in
+            guard var last = c.exercises[e].sets.last else { return }
+            last.done = false
+            c.exercises[e].sets.append(last)
+        }
+    }
+
+    private func edit(_ change: (inout Current) -> Void) {
+        guard var c = current else { return }
+        change(&c)
+        guard c != current else { return }
+        current = c
+        changed()
+    }
+
+    /// Every change: the draft now, the server 2 s later (#68). Only once a set is checked; a failure stays quiet
+    /// (the draft has it, and the next change or Finish retries).
+    private func changed() {
+        writeDraft()
+        saveTask?.cancel()
+        saveTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let self else { return }
+            await self.saveQuietly()
+        }
+    }
+
+    private func saveQuietly() async {
+        guard let c = current, c.exercises != synced, c.exercises.contains(where: { $0.sets.contains(where: \.done) }) else { return }
+        do {
+            try await save(c, status: c.finished ? "done" : "in progress")
+            setStatus("Synced to Wilo " + Self.time(Date()))
+        } catch {
+            setStatus("Not synced yet — kept on this phone", error: true)
+        }
+    }
+
+    private func save(_ c: Current, status: String, rating: String? = nil) async throws {
+        try await session.api.save(.init(docId: c.docId, log: c.exercises, logBase: c.logBase, status: status,
+                                          finishedAt: status == "done" ? (c.finishedAt ?? Date()) : nil, rating: rating))
+        if current?.docId == c.docId { synced = c.exercises }
+    }
+
+    // MARK: Finish
+
+    struct Stats { var done: Int; var planned: Int; var volume: Double; var minutes: Int? }
+
+    var stats: Stats {
+        let exs = current?.exercises.filter { !$0.removed } ?? []
+        let sets = exs.flatMap(\.sets)
+        let volume = exs.filter { !$0.timed }.flatMap { $0.sets.filter(\.done) }
+            .reduce(0) { $0 + ($1.lbs.value ?? 0) * ($1.reps.value ?? 0) }
+        let minutes = current?.startedAt.map { Int(Date().timeIntervalSince($0) / 60) }
+        return Stats(done: sets.filter(\.done).count, planned: sets.count, volume: volume, minutes: minutes)
+    }
+
+    /// Done on the Finish card: status done, the time it finished, and the rating (bad, good or great), in one save.
+    /// On failure the draft keeps everything and Done can be tapped again.
+    func finish(rating: String?) async -> Bool {
+        guard var c = current else { return false }
+        saveTask?.cancel()
+        c.finishedAt = c.finishedAt ?? Date()
+        setStatus("Saving…")
+        do {
+            try await save(c, status: "done", rating: rating)
+        } catch {
+            setStatus("Save failed (\(error.localizedDescription)) — tap Done to retry", error: true)
+            return false
+        }
+        c.finished = true
+        current = c
+        writeDraft()
+        setStatus("Saved ✓ " + Self.time(Date()) + " · your coach will see it")
+        return true
+    }
+
+    /// Back to in progress, so Finish works again.
+    func reopen() async {
+        guard var c = current else { return }
+        do {
+            c.finished = false
+            c.finishedAt = nil
+            try await save(c, status: "in progress")
+            current = c
+            writeDraft()
+            setStatus("Reopened")
+        } catch {
+            setStatus("Couldn't reopen (\(error.localizedDescription))", error: true)
+        }
+    }
+
+    func signedOut() {
+        saveTask?.cancel()
+        loaded = false
+    }
+
+    // MARK: Draft and helpers
+
+    private func setStatus(_ text: String, error: Bool = false) {
+        status = text
+        statusIsError = error
+    }
+
+    private static var draftURL: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("workout-draft.json")
+    }
+
+    private func writeDraft() {
+        if let current, let data = try? JSONEncoder().encode(current) {
+            try? data.write(to: Self.draftURL, options: .atomic)
+        } else {
+            try? FileManager.default.removeItem(at: Self.draftURL)
+        }
+    }
+
+    private static func readDraft() -> Current? {
+        guard let data = try? Data(contentsOf: draftURL) else { return nil }
+        return try? JSONDecoder().decode(Current.self, from: data)
+    }
+
+    /// Today as YYYY-MM-DD on this phone, as assignedFor has it.
+    static func today() -> String {
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: Date())
+    }
+
+    static func time(_ d: Date) -> String { d.formatted(date: .omitted, time: .shortened) }
+
+    static func date(_ iso: String?) -> Date? {
+        // The server's times may carry microseconds (Python's isoformat), which ISO8601DateFormatter doesn't read.
+        guard let iso else { return nil }
+        let plain = iso.replacingOccurrences(of: #"\.\d+"#, with: "", options: .regularExpression)
+        return ISO8601DateFormatter().date(from: plain)
+    }
+}
