@@ -23,59 +23,23 @@ const mergePlan = eval(`(${extract('mergePlan')})`)
 
 const def = (exId, name, sets = 3, extra = {}) => ({ exId, name, sets, ...extra })
 const view = ex => ex.map(x => `${x.exId}:${x.name}:${x.sets.filter(s => s.done).length}/${x.sets.length}${x.removed ? ':removed' : ''}`)
-const tick = (ex, i) => { ex.sets[i].done = true; return ex }
 
-// Plan x1 bench, x2 row. Log: 2 bench sets done.
-const plan1 = [def('x1', 'Bench'), def('x2', 'Row')]
-const log = plan1.map(makeExercise)
-tick(log[0], 0); tick(log[0], 1)
-
-// The coach adds a set to bench: logged sets stay, the rest comes from the plan (#145).
-let m = mergePlan(log, [def('x1', 'Bench', 4), def('x2', 'Row')], plan1)
-assert.deepEqual(view(m), ['x1:Bench:2/4', 'x2:Row:0/3'])
-assert.equal(m[0].instanceId, log[0].instanceId, 'same exercise keeps its instanceId')
-
-// Plan done flags are ignored: a set is never counted twice.
-m = mergePlan(log, [def('x1', 'Bench', 3), def('x2', 'Row')].map(d => ({ ...d, sets: [{ done: true }, { done: true }, { done: true }] })), plan1)
-assert.equal(m[0].sets.filter(s => s.done).length, 2)
-
-// You renamed it: your name stays when the coach's change didn't touch the name...
-log[1].name = 'Barbell row'
-m = mergePlan(log, [def('x1', 'Bench'), def('x2', 'Row', 4)], plan1)
-assert.equal(m[1].name, 'Barbell row')
-assert.equal(m[1].sets.length, 4)
-// ...but the coach's rename wins when it changes the name.
-m = mergePlan(log, [def('x1', 'Bench'), def('x2', 'Seated row')], plan1)
-assert.equal(m[1].name, 'Seated row')
-
-// You deleted a plan exercise: it stays deleted. One you added stays, at the end.
-log[1].removed = true
-const mine = makeExercise({ exId: 'u-mine', name: 'Curls', sets: 2 })
-const withMine = [...log, mine]
-m = mergePlan(withMine, [def('x1', 'Bench'), def('x2', 'Row'), def('x3', 'Squat')], plan1)
-assert.deepEqual(view(m), ['x1:Bench:2/3', 'x2:Barbell row:0/3:removed', 'x3:Squat:0/3', 'u-mine:Curls:0/2'])
-
-// The coach drops one: gone if nothing was logged on it, kept with its logged sets (first) if started.
-const log2 = [def('x1', 'Bench'), def('x2', 'Row')].map(makeExercise)
-tick(log2[1], 0)
-m = mergePlan(log2, [def('x3', 'Squat')], plan1)
-assert.deepEqual(view(m), ['x2:Row:1/1', 'x3:Squat:0/3'])
-m = mergePlan([def('x1', 'Bench'), def('x2', 'Row')].map(makeExercise), [def('x3', 'Squat')], plan1)
-assert.deepEqual(view(m), ['x3:Squat:0/3'])
-
-// Merging the same plan twice changes nothing.
-const once = mergePlan(log2, [def('x2', 'Row'), def('x3', 'Squat')], plan1)
-assert.deepEqual(view(mergePlan(once, [def('x2', 'Row'), def('x3', 'Squat')], plan1)), view(once))
-
-console.log('merge_test: all assertions passed')
-
-// Form videos (#152) stay on the exercise when the coach changes the plan.
-const withVideo = plan1.map(makeExercise)
-withVideo[0].media = [{ key: 'users/u/d/x1/a.mp4', type: 'video', at: 't' }]
-m = mergePlan(withVideo, [def('x1', 'Bench', 4), def('x2', 'Row')], plan1)
-assert.deepEqual(m[0].media, withVideo[0].media)
-assert.deepEqual(m[1].media, [])
-console.log('media ok')
+// The cases the iPhone app's port runs too (#279): tests/fixtures/merge_plan.json.
+const { cases } = JSON.parse(readFileSync(new URL('../fixtures/merge_plan.json', import.meta.url), 'utf8'))
+for (const c of cases) {
+  const current = c.current.map(makeExercise)
+  const m = mergePlan(current, c.plan, c.prevPlan)
+  assert.deepEqual(view(m), c.expect, c.name)
+  const by = exId => m.find(x => x.exId === exId)
+  for (const [exId, sets] of Object.entries(c.sets || {}))
+    assert.deepEqual(by(exId).sets.map(s => [s.lbs, s.reps, s.done]), sets, c.name)
+  for (const [exId, media] of Object.entries(c.media || {})) assert.deepEqual(by(exId).media, media, c.name)
+  for (const [exId, fields] of Object.entries(c.fields || {}))
+    for (const [k, v] of Object.entries(fields)) assert.equal(by(exId)[k], v, c.name)
+  // A matched exercise keeps its instanceId (the web's own bookkeeping; the app keys by exId only).
+  for (const x of m) { const old = current.find(o => o.exId === x.exId); if (old) assert.equal(x.instanceId, old.instanceId, c.name) }
+}
+console.log(`merge_test: ${cases.length} fixture cases passed`)
 
 // Sets checked elsewhere (the iPhone Shortcut, #276) come in; a set unchecked here, or this phone's own echo, doesn't.
 {
