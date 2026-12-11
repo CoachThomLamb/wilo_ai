@@ -26,6 +26,11 @@ public struct WiloAPI: Sendable {
         /// The server says sign in again (an expired or bad token).
         public var signIn: Bool { status == 401 }
         public var notFound: Bool { status == 404 }
+
+        public init(status: Int, message: String) {
+            self.status = status
+            self.message = message
+        }
     }
 
     func request(_ path: String, method: String = "GET", body: Data? = nil) async throws -> URLRequest {
