@@ -118,7 +118,10 @@ What the rules say for a Canadian developer selling CA$10/mo coaching in the Can
   - Account deletion must be in the app (5.1.1(v)).
 - Apple's cut is 15% for small developers (Small Business Program), so about CA$1.50 of CA$10.
 
-**Recommendation for v1: TestFlight with internal testers, no purchase screens at all.**
+**Decided (Thom, 2026-12-11): the app takes Apple payments** (StoreKit 2 in-app purchase, #280). Thom joins the
+Small Business Program before the first sale. Until the purchase screen is built:
+
+**v1: TestFlight with internal testers, no purchase screens at all.**
 - Internal TestFlight builds skip App Review.
 - Thom is uncapped. Anyone else on the build sees the server's allowance and waitlist text, with no pay button or
   link.
@@ -173,8 +176,8 @@ Sources:
 ## Open questions (with my answer)
 
 1. **Bundle id and name?** `com.hiwilo.wilo`, shown as "Wilo".
-2. **Sell in-app (Apple's cut) or stay TestFlight-only?** TestFlight-only until Thom uses the app daily. Then
-   in-app purchase at CA$9.99, Stripe stays on the web.
+2. **Sell in-app (Apple's cut) or stay TestFlight-only?** Decided 2026-12-11 (Thom): the app sells Wilo Solo with
+   Apple in-app purchase. Thom joins the Small Business Program (15%). TestFlight first; Stripe stays on the web.
 3. **Sign in with Apple?** Required for the App Store (4.8). Add it in M4, on the web too, so the same person can use
    both.
 4. **Port PRs to Swift or compute them on the server?** Server (`/tracker/prs`). One rule in one place.
