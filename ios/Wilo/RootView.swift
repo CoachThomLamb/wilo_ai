@@ -29,7 +29,7 @@ struct SignInView: View {
     var body: some View {
         VStack(spacing: 24) {
             Spacer()
-            Text("Wilo").font(.system(size: 48, weight: .bold, design: .rounded))
+            Text("Wilo").font(.system(size: 48, weight: .bold, design: .rounded)).foregroundStyle(Theme.moss)
             Text("Your workout, checked off as you go.").foregroundStyle(.secondary)
             Spacer()
             Button {
@@ -46,12 +46,14 @@ struct SignInView: View {
             .buttonStyle(.borderedProminent)
             .disabled(busy || !session.configured)
             if !session.configured {
-                Text("Missing GoogleService-Info.plist: add it from the Firebase console.").font(.footnote).foregroundStyle(.red)
+                Text("Missing GoogleService-Info.plist: add it from the Firebase console.").font(.footnote).foregroundStyle(Theme.clay)
             }
             if let error = session.error {
-                Text(error).font(.footnote).foregroundStyle(.red).multilineTextAlignment(.center)
+                Text(error).font(.footnote).foregroundStyle(Theme.clay).multilineTextAlignment(.center)
             }
         }
         .padding(32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Theme.stone)
     }
 }

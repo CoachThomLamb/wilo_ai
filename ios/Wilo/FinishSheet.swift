@@ -31,7 +31,7 @@ struct FinishSheet: View {
                     } label: {
                         Text(face).font(.system(size: 40))
                             .padding(8)
-                            .background(Circle().fill(rating == key ? Color.accentColor.opacity(0.2) : .clear))
+                            .background(Circle().fill(rating == key ? Theme.moss.opacity(0.2) : .clear))
                     }
                     .accessibilityLabel(key.capitalized)
                 }
@@ -52,7 +52,7 @@ struct FinishSheet: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(saving)
             }
-            if tracker.statusIsError { Text(tracker.status).font(.footnote).foregroundStyle(.red) }
+            if tracker.statusIsError { Text(tracker.status).font(.footnote).foregroundStyle(Theme.clay) }
         }
         .padding(24)
     }

@@ -26,6 +26,14 @@ final class Session {
         #else
         useLocalServer = false
         #endif
+        #if DEBUG
+        if DemoServer.enabled {
+            signedIn = true
+            email = "demo (no sign-in)"
+            DemoServer.scheduleCoachChange()
+            return
+        }
+        #endif
         guard configured else { return }
         let user = Auth.auth().currentUser
         signedIn = user != nil
@@ -39,7 +47,10 @@ final class Session {
     }
 
     var api: WiloAPI {
-        WiloAPI(base: useLocalServer ? WiloAPI.local : WiloAPI.production) {
+        #if DEBUG
+        if DemoServer.enabled { return WiloAPI(base: DemoServer.base, session: DemoServer.session) { "demo" } }
+        #endif
+        return WiloAPI(base: useLocalServer ? WiloAPI.local : WiloAPI.production) {
             guard let user = await MainActor.run(body: { Auth.auth().currentUser }) else {
                 throw WiloAPI.Failure(status: 401, message: "not signed in")
             }

@@ -21,6 +21,7 @@ struct WiloApp: App {
             RootView()
                 .environment(session)
                 .environment(tracker)
+                .tint(Theme.moss)
                 .onOpenURL { _ = GIDSignIn.sharedInstance.handle($0) }
         }
     }

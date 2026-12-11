@@ -17,8 +17,11 @@ struct WorkoutView: View {
                 .toolbar { toolbar }
                 .safeAreaInset(edge: .bottom) { statusBar }
                 .refreshable { await tracker.refresh() }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Theme.stone)
+                .toolbarBackground(Theme.stone, for: .navigationBar)
         }
-        .sheet(isPresented: $finishing) { FinishSheet().presentationDetents([.medium]) }
+        .sheet(isPresented: $finishing) { FinishSheet().presentationDetents([.medium]).presentationBackground(Theme.stone) }
         .confirmationDialog("Reopen this workout?", isPresented: $confirmReopen, titleVisibility: .visible) {
             Button("Reopen") { Task { await tracker.reopen() } }
         } message: {
@@ -37,6 +40,8 @@ struct WorkoutView: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background(Theme.stone)
         } else if tracker.loaded {
             ContentUnavailableView {
                 Label("No workout today", systemImage: "figure.walk")
@@ -57,6 +62,11 @@ struct WorkoutView: View {
             Menu {
                 if let email = session.email { Text(email) }
                 Button("Refresh", systemImage: "arrow.clockwise") { Task { await tracker.refresh() } }
+                #if DEBUG
+                if DemoServer.enabled {
+                    Button("Demo: coach changes the plan", systemImage: "person.badge.clock") { DemoServer.coachChange() }
+                }
+                #endif
                 #if DEBUG
                 Toggle("Local server (localhost:8000)", isOn: Binding(get: { session.useLocalServer },
                                                                       set: { session.useLocalServer = $0 }))
@@ -88,10 +98,10 @@ struct WorkoutView: View {
         if !tracker.status.isEmpty {
             Text(tracker.status)
                 .font(.footnote)
-                .foregroundStyle(tracker.statusIsError ? .red : .secondary)
+                .foregroundStyle(tracker.statusIsError ? Theme.clay : .secondary)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 8)
-                .background(.bar)
+                .background(Theme.stone.opacity(0.95))
         }
     }
 }
@@ -106,11 +116,11 @@ private struct ExerciseSection: View {
 
     var body: some View {
         Section {
-            header
+            header.listRowBackground(Theme.card)
             ForEach(exercise.sets.indices, id: \.self) { s in
                 SetRow(exercise: exercise, e: index, s: s, isNext: next == s, typing: typing)
             }
-            Button("+ Add Set") { tracker.addSet(index) }.font(.subheadline)
+            Button("+ Add Set") { tracker.addSet(index) }.font(.subheadline).listRowBackground(Theme.card)
         } header: {
             Text(exercise.name).font(.headline).foregroundStyle(.primary).textCase(nil)
         } footer: {
@@ -158,13 +168,13 @@ private struct SetRow: View {
             } label: {
                 Image(systemName: set.done ? "checkmark.circle.fill" : "circle")
                     .font(.title2)
-                    .foregroundStyle(set.done ? Color.green : Color.secondary)
+                    .foregroundStyle(set.done ? Theme.moss : Theme.bark)
             }
             .buttonStyle(.borderless)
             .frame(width: 36)
             .accessibilityLabel(set.done ? "Done, set \(s + 1)" : "Check set \(s + 1)")
         }
-        .listRowBackground(isNext ? Color.accentColor.opacity(0.12) : nil)
+        .listRowBackground(isNext ? Theme.moss.opacity(0.14) : Theme.card)
     }
 }
 
