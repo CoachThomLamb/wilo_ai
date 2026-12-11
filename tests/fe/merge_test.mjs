@@ -76,19 +76,3 @@ m = mergePlan(withVideo, [def('x1', 'Bench', 4), def('x2', 'Row')], plan1)
 assert.deepEqual(m[0].media, withVideo[0].media)
 assert.deepEqual(m[1].media, [])
 console.log('media ok')
-
-// Sets checked elsewhere (the iPhone Shortcut, #276) come in; a set unchecked here, or this phone's own echo, doesn't.
-{
-  const mergeChecks = eval(`(${extract('mergeChecks')})`)
-  const ex = [def('x1', 'Bench'), def('x2', 'Row')].map(makeExercise)
-  ex[0].sets[1].lbs = 225   // typed here, not saved yet
-  const saved = (doneSets) => [{ exId: 'x1', sets: [0, 1, 2].map(i => ({ done: doneSets.includes(i) })) }]
-  assert.equal(mergeChecks(ex, saved([1]), saved([])), 1)
-  assert.equal(ex[0].sets[1].done, true)
-  assert.equal(ex[0].sets[1].lbs, 225, 'typed numbers stay')
-  ex[0].sets[1].done = false   // unchecked here: a later snapshot that still has it done doesn't re-check it
-  assert.equal(mergeChecks(ex, saved([1]), saved([1])), 0)
-  assert.equal(mergeChecks(ex, saved([0]), saved([]), saved([0])), 0, "this phone's own save echoing back")
-  assert.equal(mergeChecks(ex, saved([2]), undefined), 1, 'no log before')
-}
-console.log('mergeChecks ok')

@@ -231,14 +231,6 @@
   }
   .menu [hidden] { display: none; }
   .menu .ver { color: var(--dim); font-size: 11px; padding: 8px 12px 4px; }
-  /* the iPhone shortcut key (#276) */
-  .keybox { position: fixed; inset: 0; z-index: 7; background: rgba(0,0,0,.7); display: flex; align-items: center; padding: 16px; }
-  .keybox[hidden] { display: none; }
-  .keybox > div { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px; width: 100%; }
-  .keybox p { margin: 0 0 10px; font-size: 15px; }
-  .keybox input { width: 100%; box-sizing: border-box; font: 14px ui-monospace, monospace; padding: 10px; margin-bottom: 10px;
-                  background: #000; color: var(--text); border: 1px solid var(--line); border-radius: 8px; }
-  .keybox button, .keybox a { font: inherit; font-size: 16px; margin-right: 14px; background: none; border: 0; color: var(--accent); padding: 6px 0; }
   .sess-l { flex: 1; min-width: 0; }
 
   /* timeline: ‹ day › under the header */
@@ -359,7 +351,6 @@
   <button class="more" id="moreBtn" aria-label="More" aria-expanded="false">&middot;&middot;&middot;</button>
   <div class="menu" id="menu" hidden>
     <a href="day.html">Today</a>
-    <button id="keyBtn">iPhone shortcut key</button>
     <button id="authBtn" hidden>Sign out</button>
     <div class="ver">v2026-11-19-nav</div>
   </div>
@@ -480,19 +471,6 @@
       .map(x => ({ ...x, sets: x.sets.filter(s => s.done) }));
     const added = rest.filter(x => x.exId.startsWith('u-'));
     return [...dropped, ...merged, ...added];
-  }
-
-  // Sets checked somewhere else (the iPhone Shortcut, #276, or another phone): a set the saved log has just
-  // turned done is checked here too: done in `log`, not done in any of `before` (the saved log as last seen,
-  // and the log this phone last sent, whose own echo comes back live). Only those, so a set you unchecked here
-  // stays unchecked, and your typed numbers stay. Matches by exId and set number. Returns how many.
-  function mergeChecks(exercises, log, ...before) {
-    const done = (l, exId, i) => { const x = (l || []).find(y => y.exId === exId); return !!(x && x.sets && x.sets[i] && x.sets[i].done); };
-    let n = 0;
-    exercises.forEach(ex => ex.sets.forEach((s, i) => {
-      if (!s.done && done(log, ex.exId, i) && !before.some(b => done(b, ex.exId, i))) { s.done = true; n++; }
-    }));
-    return n;
   }
 
   // Same workout, new plan from the coach: merge it into what you've logged.
@@ -944,13 +922,11 @@
   // (and the draft), so a retry or a second Finish never duplicates it.
   // Once finished, it keeps the time it was finished, so a later edit doesn't
   // make an old workout look like the latest one.
-  let sentLog = null;   // the log this phone last sent (mergeChecks)
   async function saveWorkout(status, stamp) {
     const a = window.__auth;
     if (!a || !a.currentUser()) throw new Error('not signed in');
     const iso = stamp.toISOString();
     const fields = { log: buildLog(), logBase: state.logBase, status, updatedAt: iso };
-    sentLog = fields.log;
     if (status === 'done') fields.finishedAt = state.finishedAt || iso;
     let create = false;   // this save has to create the doc
     if (state.docId) {
@@ -1182,14 +1158,6 @@
         redraw = true;
         note(`Coach updated the plan${logged ? `, kept ${logged} logged set${logged === 1 ? '' : 's'}` : ''}`, 'ok');
       }
-      if (!state.finished && prev) {
-        const n = mergeChecks(state.exercises, cur.doc.log, prev.log, sentLog);
-        if (n) {
-          persist();
-          redraw = true;
-          note(`Checked ${n} set${n === 1 ? '' : 's'} from your Shortcut`, 'ok');
-        }
-      }
     }
     rebuild();
     const ticked = () => state.exercises.some(x => x.sets.some(s => s.done));
@@ -1329,33 +1297,6 @@
   const sessName = document.getElementById('sessName');
   sessName.addEventListener('input', e => {
     state.workoutName = e.target.value;
-  });
-
-  // ---- iPhone shortcut key (#276) -----------------------------------
-  // A new key each time (the old one stops working), shown once to copy into the Shortcut. Never in a URL.
-  document.getElementById('keyBtn').addEventListener('click', async () => {
-    if (!confirm('Make a new shortcut key? An old one stops working.')) return;
-    try {
-      const key = await window.__store.shortcutKey();
-      const box = document.createElement('div');
-      box.className = 'keybox';
-      box.innerHTML = '<div><p>Your shortcut key. Copy it into the Shortcut; it’s shown only once.</p>'
-        + '<input readonly><button data-k="copy">Copy</button>'
-        + '<a href="https://github.com/CoachThomLamb/wilo_ai/blob/main/docs/iphone-shortcut.md" target="_blank" rel="noopener">How to set it up</a>'
-        + '<button data-k="close">Close</button></div>';
-      const input = box.querySelector('input');
-      input.value = key;
-      box.addEventListener('click', async e => {
-        const k = e.target.dataset && e.target.dataset.k;
-        if (k === 'copy') {
-          try { await navigator.clipboard.writeText(key); e.target.textContent = 'Copied'; }
-          catch { input.select(); }
-        } else if (k === 'close' || e.target === box) box.remove();
-      });
-      document.body.appendChild(box);
-    } catch (err) {
-      note('Shortcut key: ' + (err.message || err), 'err');
-    }
   });
 
   // ---- sign-in -------------------------------------------------------

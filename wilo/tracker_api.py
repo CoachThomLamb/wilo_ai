@@ -10,11 +10,6 @@ Whose data: the uid in the token, never the request. Open to every signed-in acc
                                        (a workout logged with no plan: made then). wilo/data.py save_log
     GET  /tracker/records?exclude=id   {"exercises": {record_key: [{lbs, reps}]}}: what the Finish card's PRs
                                        compare against, without the workout on screen
-    POST /tracker/shortcut-key         {"key": "wilo_..."}: a new key for the iPhone Shortcut (#276), replacing the
-                                       old one; shown once, only its hash is kept
-    POST /shortcut/next-set            the Shortcut, with Authorization: Bearer wilo_... (not a Google token): checks
-                                       today's next set → {"text": "✓ Squat 225×5 (set 2/5). Next: ..."}; GET only
-                                       says what's next. docs/iphone-shortcut.md
     GET  /tracker/events               server-sent events: "data: changed" whenever the user's workouts change,
                                        ": ping" every PING seconds so proxies keep it open
 
@@ -81,9 +76,6 @@ class Hub:
 HUB = Hub()
 
 
-SHORTCUT_SIGN_IN = "Sign in again: make a new shortcut key in Wilo's ⋯ menu"
-
-
 def postgres():
     return bool(os.environ.get('WILO_DATABASE_URL'))
 
@@ -135,27 +127,6 @@ def add_tracker_routes(s):
         if out['ok']:
             return JSONResponse(out, headers=headers)
         return JSONResponse(out, status_code=404 if out['error'] == 'not found' else 400, headers=headers)
-
-    @route('/tracker/shortcut-key', 'POST')
-    async def shortcut_key(request, uid, headers):
-        key = await in_thread(wilo_data.new_shortcut_key, uid, datetime.now(timezone.utc))
-        return JSONResponse({'key': key}, headers={**headers, 'Cache-Control': 'no-store'})
-
-    async def shortcut(request, write):
-        """The iPhone Shortcut (#276): its key in Authorization: Bearer wilo_..., no Google sign-in, no CORS (it
-        isn't a browser). {"text": ...} either way, so the Shortcut can show or say it."""
-        if not postgres():
-            return JSONResponse({'text': 'The Shortcut needs Wilo on Postgres'}, status_code=409)
-        key = request.headers.get('authorization', '').removeprefix('Bearer ').strip()
-        now = datetime.now(timezone.utc)
-        uid = await in_thread(wilo_data.shortcut_uid, key, now)
-        if uid is None:
-            return JSONResponse({'text': SHORTCUT_SIGN_IN}, status_code=401)
-        return JSONResponse(await in_thread(wilo_data.next_set, uid, srv._today(), now, write))
-
-    @s.custom_route('/shortcut/next-set', methods=['GET', 'POST'])
-    async def next_set(request):
-        return await shortcut(request, request.method == 'POST')
 
     @route('/tracker/records', 'GET')
     async def records(request, uid, headers):
