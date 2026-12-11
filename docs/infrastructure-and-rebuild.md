@@ -182,6 +182,8 @@ The code-level guide for the connector is [`mcp-server-and-connector-guide.md`](
 - **All of this lives only in the Render dashboard.** There's no `render.yaml`.
 - Sleeps after 15 min idle. The first request takes ~1 min.
 - Why Render: Google billing rejected the prepaid card, so Cloud Run wasn't possible. Details and the Cloud Run alternative are in the connector guide.
+- iPhone Shortcut (#276): `POST /shortcut/next-set` with a per-user key (`app.shortcut_tokens`, sha256 only; made in
+  the tracker's ⋯ menu) checks today's next set. Postgres only. Setup for users: [`iphone-shortcut.md`](iphone-shortcut.md).
 
 ### 5.3b Exercise media in Backblaze B2 (#152)
 
