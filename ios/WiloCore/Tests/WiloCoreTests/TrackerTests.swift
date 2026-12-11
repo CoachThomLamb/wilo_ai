@@ -13,14 +13,15 @@ final class TrackerTests: XCTestCase {
        "log": [{"exId": "x1", "name": "Squat", "sets": [{"lbs": 225, "reps": 5, "done": true}, {"lbs": "235", "reps": 5, "done": false}]},
                {"exId": "x2", "name": "Dead hang", "timed": true, "sets": [{"lbs": "", "reps": 45, "done": false}]},
                {"exId": "u-ab12", "name": "Curls", "removed": true, "sets": [{"lbs": 30, "reps": 12, "done": true, "custom": "slow"}]}]},
-      {"docId": "11-dec-old", "status": "done", "assignedFor": "2026-12-11", "exercises": [], "log": []},
+      {"docId": "11-dec-old", "status": "done", "assignedFor": "2026-12-11", "rating": "good", "exercises": [],
+       "log": [{"exId": "x1", "name": "Incline walk", "custom_name": "incline", "sets": [{"lbs": "", "reps": 600, "done": true, "custom": 12}]}]},
+      {"docId": "broken", "exercises": "not a list"},
       {"docId": "12-dec-push", "status": "planned", "assignedFor": "2026-12-12", "exercises": [{"exId": "x1", "name": "Bench", "sets": 3}], "log": []}
     ]}
     """
 
     func workouts() throws -> [Workout] {
-        struct Out: Decodable { var workouts: [Workout] }
-        return try JSONDecoder().decode(Out.self, from: Data(json.utf8)).workouts
+        try decodeWorkouts(Data(json.utf8))
     }
 
     func testDecodesTheServersDoc() throws {
@@ -33,6 +34,9 @@ final class TrackerTests: XCTestCase {
         XCTAssertTrue(ex[1].timed, "timed from the server's flag")
         XCTAssertEqual(ex[2].sets[0].custom, "slow")
         XCTAssertEqual(exercises(of: ws[2])[0].sets.count, 3, "a plan with a set count")
+        XCTAssertEqual(ws[1].rating, "good", "the rating is text: bad, good or great")
+        XCTAssertEqual(exercises(of: ws[1])[0].sets[0].custom, "12", "a custom value sent as a number")
+        XCTAssertFalse(ws.contains { $0.docId == "broken" }, "a doc the app can't read is skipped, not the list")
     }
 
     func testTodaysWorkoutPrefersInProgress() throws {

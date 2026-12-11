@@ -52,8 +52,7 @@ public struct WiloAPI: Sendable {
 
     /// Every workout of the signed-in user (GET /tracker/workouts).
     public func workouts() async throws -> [Workout] {
-        struct Out: Decodable { var workouts: [Workout] }
-        return try JSONDecoder().decode(Out.self, from: try await send(try await request("tracker/workouts"))).workouts
+        try decodeWorkouts(try await send(try await request("tracker/workouts")))
     }
 
     /// What a save sends (POST /tracker/save): the whole log, as the web's saveWorkout does.
@@ -64,13 +63,13 @@ public struct WiloAPI: Sendable {
         public var status: String
         public var updatedAt: String
         public var finishedAt: String?
-        public var rating: Int?
+        public var rating: String?
         /// Only for a workout logged with no plan: the server makes it on the first save.
         public var name: String?
         public var assignedFor: String?
 
         public init(docId: String, log: [Exercise], logBase: Int?, status: String, updatedAt: Date = Date(),
-                    finishedAt: Date? = nil, rating: Int? = nil, name: String? = nil, assignedFor: String? = nil) {
+                    finishedAt: Date? = nil, rating: String? = nil, name: String? = nil, assignedFor: String? = nil) {
             self.docId = docId
             self.log = log
             self.logBase = logBase
@@ -116,6 +115,16 @@ public struct WiloAPI: Sendable {
         }
     }
     #endif
+}
+
+/// The body of GET /tracker/workouts. A workout this app can't read is skipped, not the whole list.
+public func decodeWorkouts(_ data: Data) throws -> [Workout] {
+    struct Lossy: Decodable {
+        var workout: Workout?
+        init(from decoder: Decoder) throws { workout = try? Workout(from: decoder) }
+    }
+    struct Out: Decodable { var workouts: [Lossy] }
+    return try JSONDecoder().decode(Out.self, from: data).workouts.compactMap(\.workout)
 }
 
 /// Server-sent events, read a line at a time: whether this line is a "data: changed" event. Pings (": ping") and

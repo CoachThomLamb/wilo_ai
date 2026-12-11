@@ -53,6 +53,24 @@ public struct SetDef: Codable, Equatable, Sendable {
     public var reps: Amount?
     public var done: Bool?
     public var custom: String?
+
+    enum CodingKeys: String, CodingKey { case lbs, reps, done, custom }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        lbs = try c.decodeIfPresent(Amount.self, forKey: .lbs)
+        reps = try c.decodeIfPresent(Amount.self, forKey: .reps)
+        done = try? c.decodeIfPresent(Bool.self, forKey: .done)
+        custom = lenientText(c, .custom)
+    }
+}
+
+/// A free-form value the server may send as text or a number (a custom field like an incline height of 30).
+func lenientText<K: CodingKey>(_ c: KeyedDecodingContainer<K>, _ key: K) -> String? {
+    if let s = try? c.decodeIfPresent(String.self, forKey: key) { return s }
+    if let n = try? c.decodeIfPresent(Double.self, forKey: key) { return Amount.number(n).description }
+    if let b = try? c.decodeIfPresent(Bool.self, forKey: key) { return String(b) }
+    return nil
 }
 
 /// The plan's sets: a count (an older plan) or a list.
@@ -100,7 +118,8 @@ public struct Workout: Codable, Equatable, Sendable, Identifiable {
     public var name: String?
     public var status: String          // planned, in progress, done
     public var assignedFor: String?    // YYYY-MM-DD
-    public var rating: Int?
+    /// "bad", "good" or "great" (the faces on Finish); the server keeps it as text.
+    public var rating: String?
     public var note: String?
     public var createdAt: String?
     public var startedAt: String?
