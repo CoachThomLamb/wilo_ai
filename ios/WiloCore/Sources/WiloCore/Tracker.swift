@@ -1,0 +1,84 @@
+import Foundation
+
+// The tracker's logic, ported from fe/index.html. The cases both run are in tests/fixtures/ (#279): change one side,
+// and the other side's tests say so.
+
+/// An exercise from the plan or the log, ready to log (makeExercise). Sets come from the def's list, or `count` sets
+/// of the plan's starting weight and reps (or seconds). A def with no exId is one you added: "u-" ids.
+/// Unlike the web's makeExercise, `timed` from the server counts too: on Postgres a plan says `timed`, not `target`.
+public func makeExercise(_ def: ExerciseDef, newId: () -> String = { "u-" + UUID().uuidString.prefix(8).lowercased() }) -> Exercise {
+    let timed = def.timed == true || def.target?.duration_sec != nil
+    let defaultLbs = Amount.number(def.start_weight_lbs ?? 0)
+    let defaultReps = Amount.number(Double(timed ? (def.target?.duration_sec?.first ?? 0) : (def.target?.reps ?? 10)))
+    let sets: [LoggedSet]
+    switch def.sets {
+    case .list(let l):
+        sets = l.map { LoggedSet(lbs: $0.lbs ?? defaultLbs, reps: $0.reps ?? defaultReps, done: $0.done ?? false, custom: $0.custom) }
+    case .count(let n):
+        sets = Array(repeating: LoggedSet(lbs: defaultLbs, reps: defaultReps, done: false, custom: nil), count: max(n, 1))
+    case nil:
+        sets = [LoggedSet(lbs: defaultLbs, reps: defaultReps, done: false, custom: nil)]
+    }
+    return Exercise(exId: def.exId ?? newId(), name: def.name, timed: timed, cue: def.cue ?? "", note: def.note ?? "",
+                    custom_name: def.custom_name, removed: def.removed ?? false, media: def.media ?? [], sets: sets)
+}
+
+/// The coach changed the workout you're on (#68, #145): merge the new plan into what you've logged (mergePlan).
+/// - Logged (done) sets stay as logged; the sets still to do come from the new plan. The plan's done flags are ignored.
+/// - Exercises match by exId. Your rename stays unless this change renamed it (`prevPlan`: the plan before).
+/// - Your note, deletion and form videos stay; the cue is the plan's.
+/// - A started exercise the plan dropped keeps its logged sets, first. One you added ("u-") stays, at the end.
+public func mergePlan(_ current: [Exercise], plan: [ExerciseDef], prevPlan: [ExerciseDef] = []) -> [Exercise] {
+    var used = Set<Int>()
+    let merged: [Exercise] = plan.map { def in
+        var fresh = makeExercise(def)
+        for i in fresh.sets.indices { fresh.sets[i].done = false }
+        guard let j = current.indices.first(where: { !used.contains($0) && current[$0].exId == fresh.exId }) else { return fresh }
+        used.insert(j)
+        let old = current[j]
+        let logged = old.sets.filter(\.done)
+        if let before = prevPlan.first(where: { $0.exId == fresh.exId }), before.name != fresh.name {
+            // the coach renamed it: keep fresh.name
+        } else {
+            fresh.name = old.name
+        }
+        fresh.note = old.note.isEmpty ? fresh.note : old.note
+        fresh.removed = old.removed
+        fresh.media = old.media
+        fresh.sets = logged + fresh.sets.dropFirst(logged.count)
+        return fresh
+    }
+    let rest = current.indices.filter { !used.contains($0) }.map { current[$0] }
+    let dropped = rest.filter { !$0.exId.hasPrefix("u-") && !$0.removed && $0.sets.contains(where: \.done) }
+        .map { x -> Exercise in var x = x; x.sets = x.sets.filter(\.done); return x }
+    let added = rest.filter { $0.exId.hasPrefix("u-") }
+    return dropped + merged + added
+}
+
+/// Where the next set is: the first set not done, in order, skipping exercises you took out. Nil when every set is done.
+public func nextSet(_ exercises: [Exercise]) -> (exercise: Int, set: Int)? {
+    for (e, x) in exercises.enumerated() where !x.removed {
+        if let s = x.sets.firstIndex(where: { !$0.done }) { return (e, s) }
+    }
+    return nil
+}
+
+/// "Squat 225×5", "Push-up 12 reps", "Dead hang 45s": a set as the lock screen and the chat say it.
+public func setText(_ x: Exercise, _ i: Int) -> String {
+    let s = x.sets[i]
+    let weighted = (s.lbs.value ?? 0) > 0
+    if x.timed { return "\(x.name) " + (weighted ? "\(s.lbs) lbs × " : "") + "\(s.reps)s" }
+    return weighted ? "\(x.name) \(s.lbs)×\(s.reps)" : "\(x.name) \(s.reps) reps"
+}
+
+/// The workout the app opens on (#181): today's, in progress before planned before done. Nil on a day with none.
+public func todaysWorkout(_ workouts: [Workout], today: String) -> Workout? {
+    let rank = ["in progress": 0, "planned": 1, "done": 2]
+    return workouts.filter { $0.assignedFor?.prefix(10) == today.prefix(10) }
+        .min { (rank[$0.status] ?? 3, $0.docId) < (rank[$1.status] ?? 3, $1.docId) }
+}
+
+/// What the screen starts from for a workout: its log if something was logged, else its plan.
+public func exercises(of w: Workout) -> [Exercise] {
+    (w.log.isEmpty ? w.exercises : w.log).map { makeExercise($0) }
+}

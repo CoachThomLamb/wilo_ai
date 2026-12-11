@@ -1,0 +1,140 @@
+import Foundation
+
+/// A set's weight, reps or seconds as the server sends it: a number, or "" when blank (a bodyweight set has no lbs).
+/// A key that's missing altogether is `nil` where it's optional: then the exercise's default fills it in.
+public enum Amount: Codable, Equatable, Sendable, CustomStringConvertible {
+    case blank
+    case number(Double)
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let n = try? c.decode(Double.self) {
+            self = .number(n)
+        } else if let s = try? c.decode(String.self) {
+            let t = s.trimmingCharacters(in: .whitespaces)
+            self = Double(t).map(Amount.number) ?? .blank
+        } else if c.decodeNil() {
+            self = .blank
+        } else {
+            throw DecodingError.dataCorruptedError(in: c, debugDescription: "a set value: a number or a string")
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .blank: try c.encode("")
+        case .number(let n) where n == n.rounded() && abs(n) < 1e15: try c.encode(Int(n))
+        case .number(let n): try c.encode(n)
+        }
+    }
+
+    public var value: Double? { if case .number(let n) = self { return n } else { return nil } }
+
+    /// 225, 22.5, or "" when blank.
+    public var description: String {
+        switch self {
+        case .blank: return ""
+        case .number(let n): return n == n.rounded() ? String(Int(n)) : String(n)
+        }
+    }
+}
+
+/// A form video or photo on an exercise (#152).
+public struct Media: Codable, Equatable, Sendable {
+    public var key: String
+    public var type: String
+    public var at: String?
+}
+
+/// One set as a plan or a log has it. Every field may be missing in a plan; makeExercise fills in defaults.
+public struct SetDef: Codable, Equatable, Sendable {
+    public var lbs: Amount?
+    public var reps: Amount?
+    public var done: Bool?
+    public var custom: String?
+}
+
+/// The plan's sets: a count (an older plan) or a list.
+public enum SetsDef: Codable, Equatable, Sendable {
+    case count(Int)
+    case list([SetDef])
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if let n = try? c.decode(Int.self) { self = .count(n) } else { self = .list(try c.decode([SetDef].self)) }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .count(let n): try c.encode(n)
+        case .list(let l): try c.encode(l)
+        }
+    }
+}
+
+public struct Target: Codable, Equatable, Sendable {
+    public var reps: Int?
+    public var duration_sec: [Int]?
+}
+
+/// An exercise as a workout doc has it, in the plan (`exercises`) or the log (`log`): what makeExercise reads.
+public struct ExerciseDef: Codable, Equatable, Sendable {
+    public var exId: String?
+    public var name: String
+    public var sets: SetsDef?
+    public var target: Target?
+    public var start_weight_lbs: Double?
+    public var timed: Bool?
+    public var cue: String?
+    public var note: String?
+    public var custom_name: String?
+    public var removed: Bool?
+    public var media: [Media]?
+}
+
+/// A workout doc from GET /tracker/workouts: the coach's plan (`exercises`) and what was logged (`log`).
+public struct Workout: Codable, Equatable, Sendable, Identifiable {
+    public var docId: String
+    public var name: String?
+    public var status: String          // planned, in progress, done
+    public var assignedFor: String?    // YYYY-MM-DD
+    public var rating: Int?
+    public var note: String?
+    public var createdAt: String?
+    public var startedAt: String?
+    public var updatedAt: String?
+    public var finishedAt: String?
+    public var exercises: [ExerciseDef]
+    public var log: [ExerciseDef]
+    /// How many times the coach changed the plan, and how many of those the log has merged in.
+    public var changes: Int?
+    public var logBase: Int?
+
+    public var id: String { docId }
+    public var planVersion: Int { changes ?? 0 }
+}
+
+/// A set on screen.
+public struct LoggedSet: Codable, Equatable, Sendable {
+    public var lbs: Amount
+    public var reps: Amount       // seconds, for a timed exercise
+    public var done: Bool
+    public var custom: String?
+}
+
+/// An exercise on screen, and in the log the tracker saves (buildLog). Keyed by exId only (#193).
+public struct Exercise: Codable, Equatable, Sendable, Identifiable {
+    public var exId: String
+    public var name: String
+    public var timed: Bool
+    public var cue: String
+    public var note: String
+    public var custom_name: String?
+    public var removed: Bool
+    public var media: [Media]
+    public var sets: [LoggedSet]
+
+    public var id: String { exId }
+}

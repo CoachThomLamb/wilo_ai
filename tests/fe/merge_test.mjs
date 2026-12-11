@@ -1,5 +1,6 @@
 // The tracker's merge of a new coach plan into the log (#126, #145): logged sets, renames,
-// deletions and added exercises survive. Run with: node tests/fe/merge_test.mjs
+// deletions and added exercises survive. Run with: node tests/fe/merge_test.mjs. The cases are in
+// tests/fixtures/merge_plan.json, shared with the iPhone app (#279).
 // Extracts makeExercise and mergePlan from fe/index.html verbatim.
 import { readFileSync } from 'node:fs'
 import assert from 'node:assert/strict'

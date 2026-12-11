@@ -1,0 +1,77 @@
+import Foundation
+import XCTest
+@testable import WiloCore
+
+final class TrackerTests: XCTestCase {
+    /// A workout doc as GET /tracker/workouts sends it on Postgres: blank lbs as "", `timed` on the exercise.
+    let json = """
+    {"workouts": [
+      {"docId": "11-dec-legs", "id": "11-dec-legs", "name": "Legs", "status": "in progress", "assignedFor": "2026-12-11",
+       "changes": 1, "logBase": 1,
+       "exercises": [{"exId": "x1", "name": "Squat", "sets": [{"lbs": 225, "reps": 5, "done": false}, {"lbs": 225, "reps": 5, "done": false}]},
+                     {"exId": "x2", "name": "Dead hang", "timed": true, "sets": [{"lbs": "", "reps": 45, "done": false}]}],
+       "log": [{"exId": "x1", "name": "Squat", "sets": [{"lbs": 225, "reps": 5, "done": true}, {"lbs": "235", "reps": 5, "done": false}]},
+               {"exId": "x2", "name": "Dead hang", "timed": true, "sets": [{"lbs": "", "reps": 45, "done": false}]},
+               {"exId": "u-ab12", "name": "Curls", "removed": true, "sets": [{"lbs": 30, "reps": 12, "done": true, "custom": "slow"}]}]},
+      {"docId": "11-dec-old", "status": "done", "assignedFor": "2026-12-11", "exercises": [], "log": []},
+      {"docId": "12-dec-push", "status": "planned", "assignedFor": "2026-12-12", "exercises": [{"exId": "x1", "name": "Bench", "sets": 3}], "log": []}
+    ]}
+    """
+
+    func workouts() throws -> [Workout] {
+        struct Out: Decodable { var workouts: [Workout] }
+        return try JSONDecoder().decode(Out.self, from: Data(json.utf8)).workouts
+    }
+
+    func testDecodesTheServersDoc() throws {
+        let ws = try workouts()
+        XCTAssertEqual(ws.count, 3)
+        let ex = exercises(of: ws[0])
+        XCTAssertEqual(ex.map(\.exId), ["x1", "x2", "u-ab12"])
+        XCTAssertEqual(ex[0].sets[1].lbs, .number(235), "a typed number as a string")
+        XCTAssertEqual(ex[1].sets[0].lbs, .blank, "blank stays blank, not the default")
+        XCTAssertTrue(ex[1].timed, "timed from the server's flag")
+        XCTAssertEqual(ex[2].sets[0].custom, "slow")
+        XCTAssertEqual(exercises(of: ws[2])[0].sets.count, 3, "a plan with a set count")
+    }
+
+    func testTodaysWorkoutPrefersInProgress() throws {
+        let ws = try workouts()
+        XCTAssertEqual(todaysWorkout(ws, today: "2026-12-11")?.docId, "11-dec-legs")
+        XCTAssertEqual(todaysWorkout(ws, today: "2026-12-12")?.docId, "12-dec-push")
+        XCTAssertNil(todaysWorkout(ws, today: "2026-12-13"))
+    }
+
+    func testNextSetSkipsDoneSetsAndRemovedExercises() throws {
+        var ex = exercises(of: try workouts()[0])
+        XCTAssertEqual(nextSet(ex)?.exercise, 0)
+        XCTAssertEqual(nextSet(ex)?.set, 1)
+        XCTAssertEqual(setText(ex[0], 1), "Squat 235×5")
+        ex[0].sets[1].done = true
+        XCTAssertEqual(nextSet(ex)?.exercise, 1)
+        XCTAssertEqual(setText(ex[1], 0), "Dead hang 45s")
+        ex[1].sets[0].done = true
+        XCTAssertNil(nextSet(ex), "the removed exercise doesn't count")
+    }
+
+    func testSaveSendsWhatTheWebSends() throws {
+        let ex = exercises(of: try workouts()[0])
+        let save = WiloAPI.Save(docId: "11-dec-legs", log: ex, logBase: 1, status: "in progress",
+                                updatedAt: Date(timeIntervalSince1970: 0))
+        let out = try JSONSerialization.jsonObject(with: JSONEncoder().encode(save)) as! [String: Any]
+        XCTAssertEqual(out["docId"] as? String, "11-dec-legs")
+        XCTAssertEqual(out["updatedAt"] as? String, "1970-01-01T00:00:00.000Z")
+        XCTAssertNil(out["finishedAt"], "nothing sent for what isn't set")
+        let log = out["log"] as! [[String: Any]]
+        let sets = log[1]["sets"] as! [[String: Any]]
+        XCTAssertEqual(sets[0]["lbs"] as? String, "", "blank goes back as \"\"")
+        XCTAssertEqual((log[0]["sets"] as! [[String: Any]])[1]["lbs"] as? Int, 235)
+        XCTAssertEqual(log[2]["removed"] as? Bool, true)
+    }
+
+    func testChangeEvents() {
+        XCTAssertTrue(isChangeEvent("data: changed"))
+        XCTAssertFalse(isChangeEvent(": ping"))
+        XCTAssertFalse(isChangeEvent(""))
+    }
+}
