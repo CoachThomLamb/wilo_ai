@@ -160,7 +160,7 @@ private struct SetRow: View {
             if let f = exercise.custom_name, !f.isEmpty {
                 TextField(f, text: Binding(get: { set.custom ?? "" }, set: { tracker.setCustom(e, s, $0) }))
                     .multilineTextAlignment(.center)
-                    .textFieldStyle(.roundedBorder)
+                    .modifier(FieldStyle())
                     .focused(typing)
             }
             Button {
@@ -188,7 +188,7 @@ private struct AmountField: View {
         TextField("", text: $text)
             .keyboardType(.decimalPad)
             .multilineTextAlignment(.center)
-            .textFieldStyle(.roundedBorder)
+            .modifier(FieldStyle())
             .frame(maxWidth: .infinity)
             .onAppear { text = value.description }
             .onChange(of: text) { _, t in
