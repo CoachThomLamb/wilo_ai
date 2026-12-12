@@ -1,0 +1,56 @@
+import ActivityKit
+import Foundation
+import WiloCore
+
+/// Keeps the lock screen card (WorkoutActivity) in step with the workout on screen (M2): it starts when the first set
+/// is checked, follows every change, and ends at Finish or when the workout goes away.
+@MainActor
+enum LiveActivity {
+    private static var last: WorkoutActivity.ContentState?
+
+    static func sync(_ c: TrackerModel.Current?) {
+        guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
+        let running = Activity<WorkoutActivity>.activities
+        guard let c, !c.finished else { return endAll(running) }
+        let started = c.exercises.contains { !$0.removed && $0.sets.contains(where: \.done) }
+        let mine = running.first { $0.attributes.docId == c.docId }
+        endAll(running.filter { $0.attributes.docId != c.docId })
+        guard started else { return endAll(mine.map { [$0] } ?? []) }
+        let state = Self.state(c)
+        if let mine {
+            guard state != last else { return }
+            last = state
+            Task { await mine.update(ActivityContent(state: state, staleDate: nil)) }
+        } else {
+            last = state
+            let attributes = WorkoutActivity(docId: c.docId, workoutName: c.name)
+            _ = try? Activity.request(attributes: attributes, content: ActivityContent(state: state, staleDate: nil))
+        }
+    }
+
+    private static func endAll(_ activities: [Activity<WorkoutActivity>]) {
+        guard !activities.isEmpty else { return }
+        last = nil
+        for a in activities { Task { await a.end(nil, dismissalPolicy: .immediate) } }
+    }
+
+    static func state(_ c: TrackerModel.Current) -> WorkoutActivity.ContentState {
+        let shown = c.exercises.filter { !$0.removed }
+        let total = shown.reduce(0) { $0 + $1.sets.count }
+        let done = shown.reduce(0) { $0 + $1.sets.filter(\.done).count }
+        guard let n = nextSet(c.exercises) else {
+            return .init(exercise: "", detail: "", setLabel: "", exId: "", set: 0, done: done, total: total)
+        }
+        let x = c.exercises[n.exercise]
+        return .init(exercise: x.name, detail: detail(x, n.set), setLabel: "Set \(n.set + 1) of \(x.sets.count)",
+                     exId: x.exId, set: n.set, done: done, total: total)
+    }
+
+    /// "205 lbs × 5", "12 reps", "45 s", "20 lbs × 45 s".
+    static func detail(_ x: Exercise, _ i: Int) -> String {
+        let s = x.sets[i]
+        let weight = (s.lbs.value ?? 0) > 0 ? "\(s.lbs) lbs × " : ""
+        if x.timed { return weight + "\(s.reps) s" }
+        return weight.isEmpty ? "\(s.reps) reps" : weight + "\(s.reps)"
+    }
+}

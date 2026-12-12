@@ -13,7 +13,9 @@ struct WiloApp: App {
         let configured = Self.configureFirebase()
         let session = Session(configured: configured)
         _session = State(initialValue: session)
-        _tracker = State(initialValue: TrackerModel(session: session))
+        let tracker = TrackerModel(session: session)
+        _tracker = State(initialValue: tracker)
+        DoneSetIntent.handler = { exId, set in await tracker.checkFromLockScreen(exId: exId, set: set) }
     }
 
     var body: some Scene {

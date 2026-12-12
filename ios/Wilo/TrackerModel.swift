@@ -136,6 +136,16 @@ final class TrackerModel {
         }
     }
 
+    /// Done on the lock screen (DoneSetIntent): checks that set if it's still the one shown, and saves now, not in
+    /// 2 s, since iOS gives the app only a moment in the background.
+    func checkFromLockScreen(exId: String, set s: Int) async {
+        guard let e = current?.exercises.firstIndex(where: { $0.exId == exId && !$0.removed }),
+              let c = current, s < c.exercises[e].sets.count, !c.exercises[e].sets[s].done else { return }
+        toggle(e, s)
+        saveTask?.cancel()
+        await saveQuietly()
+    }
+
     func setLbs(_ e: Int, _ s: Int, _ v: Amount) { edit { $0.exercises[e].sets[s].lbs = v } }
     func setReps(_ e: Int, _ s: Int, _ v: Amount) { edit { $0.exercises[e].sets[s].reps = v } }
     func setCustom(_ e: Int, _ s: Int, _ v: String) { edit { $0.exercises[e].sets[s].custom = v.isEmpty ? nil : v } }
@@ -257,6 +267,7 @@ final class TrackerModel {
         } else {
             try? FileManager.default.removeItem(at: Self.draftURL)
         }
+        LiveActivity.sync(current)   // the lock screen follows every change (M2)
     }
 
     private static func readDraft() -> Current? {
