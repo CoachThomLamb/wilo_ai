@@ -1,0 +1,23 @@
+# Try the router's Jev classifier (#255) on made-up messages only (ml/router/synthetic.py), never real chat data.
+# Runs on pushes to the router branch that touch it, or by hand. Needs the TYPESAFE_API_KEY repo secret.
+name: Router Jev test
+on:
+  push:
+    branches: [feat/255-router]
+    paths: ['wilo/router.py', 'ml/router/synthetic.py', '.github/workflows/router-jev-test.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  jev:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install httpx==0.28.1
+      - run: python ml/router/synthetic.py --classifier jev
+        env:
+          TYPESAFE_API_KEY: ${{ secrets.TYPESAFE_API_KEY }}
