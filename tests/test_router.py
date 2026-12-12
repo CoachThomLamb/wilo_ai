@@ -143,6 +143,12 @@ class Jev(unittest.TestCase):
                                                                          exercise=('Barbell curls', 0.9)))
         self.assertEqual(got[0]['exercise']['name'], 'Hammer curls')
 
+    def test_only_n_sets_is_a_total(self):
+        got = ops('only 2 sets of bench today', self.client(intent=('drop_sets', 0.9), exercise=('Bench press', 0.9)))
+        self.assertEqual(len(got[0]['fields']['sets']), 2)
+        self.assertIsNone(ops('just 3 sets of bench', self.client(intent=('drop_sets', 0.9),
+                                                                  exercise=('Bench press', 0.9))), 'already 3')
+
     def test_reschedule(self):
         self.assertEqual(ops('lets shift it all over to monday', self.client(intent=('reschedule', 0.9))),
                          [{'op': 'workout', 'assignedFor': '2026-12-14'}])

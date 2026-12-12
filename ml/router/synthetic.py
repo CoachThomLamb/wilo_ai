@@ -37,7 +37,7 @@ CASES = [
     ('go heavier on curls like 60', ('weight', 'x5', 60)),
     ('throw in one more set of bench', ('sets', 'x1', 4)),
     ('give me another set on face pulls', ('sets', 'x4', 3)),
-    ('only 2 sets of seated rows', None),   # a target count, not "drop n": the coach
+    ('only 2 sets of seated rows', ('sets', 'x2', 2)),   # a total, not "drop 2"
     ('do face pulls right after bench', [{'op': 'move', 'exId': 'x4', 'to': 1}]),
     ('curls before meadows rows pls', [{'op': 'move', 'exId': 'x5', 'to': 2}]),
     ('lets do pushdowns first', [{'op': 'move', 'exId': 'x6', 'to': 0}]),

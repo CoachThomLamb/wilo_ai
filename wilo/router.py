@@ -330,7 +330,15 @@ def jev_classifier(key, http=None):
         if intent['choice'] == 'weight':
             out['number'] = nums[-1] if len(nums) == 1 else 0   # two numbers: which one? the coach
         elif intent['choice'] in ('add_sets', 'drop_sets'):
-            out['number'] = (nums or words or [1])[0]
+            total = re.search(r'\b(?:only|just)\s+(\d+|one|two|three|four|five)\s+sets?\b', text, re.I)
+            if total:   # "only 2 sets of X": a total, not how many to drop
+                n = WORD_NUMBERS.get(total.group(1).lower()) or int(total.group(1))
+                have = next((len(_sets(e)) for e in workout['exercises'] if e['name'] == out['exercise']), 0)
+                if n == have or n < 1:
+                    return {**out, 'intent': 'none'}
+                out['intent'], out['number'] = ('add_sets', n - have) if n > have else ('drop_sets', have - n)
+            else:
+                out['number'] = (nums or words or [1])[0]
         elif intent['choice'] == 'move_to':
             pos = re.search(r'\b(first|second|third|fourth|fifth|last|end)\b', text, re.I)
             order = ['first', 'second', 'third', 'fourth', 'fifth']
