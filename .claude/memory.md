@@ -7,19 +7,17 @@ Earlier: does an AI *plan* make Thom's training better (#25, from 2026-10-05).
 ## Status (2026-11-20)
 - hiwilo.com serves the landing page and the app. Signed-out visitors land on `landing.html`.
 - The coach lives in the tracker's chat (`fe/chat.js` → `wilo/chat.py` on Render). Usage is recorded per request
-  (#143); each user has a spend cap (`WILO_CHAT_SPEND_LIMIT`, default $5) and new accounts wait on an invite list
-  (`WILO_CHAT_UIDS`).
-- Workouts flow through Firestore as one doc per workout (#126): the coach plans → `users/{uid}/workouts` → the
-  tracker logs into the same doc → the coach reads it back.
+  (#143); each user has a weekly cost-weighted coaching allowance (`wilo/billing.py`, #248, replaced the $5 lifetime
+  spend cap) and new accounts wait on an invite list (`WILO_CHAT_UIDS`). Paid plan (free week, no card, then $10/mo
+  via Stripe) is built but off until the Stripe keys are on Render.
+- Workouts live in Render Postgres (`wilo-db`, since 2026-12-08, #241): the coach plans → the tracker logs into
+  the same workout → the coach reads it back. Days, events and todos are still on Firestore.
 - The Claude connector (`https://wilo-connector.onrender.com/mcp`) still works; locally, Claude Code uses the
   `wilo` stdio server.
-- Firestore free tier: 50k reads a day for the whole app (hit on 2026-11-19 by a polling admin viewer). Reads that
-  load a user's whole history are #225.
-- Postgres migration (#241, restarted 2026-11-25): schema + Firestore loader in; the app still runs on Firestore.
-  Don't over-invest in Firestore-only infrastructure.
+- `wilo-db` is on Render's free plan, deleted 2027-01-07: upgrade before then.
 
 ## Decisions
-- No Qdrant, no admin agent. Firestore holds the data.
+- No Qdrant, no admin agent. Postgres holds the training data (#241).
 - Pages are plain HTML, not a PWA (no service worker).
 - `wilo/coach.md` is the only place for coaching instructions; Thom writes it.
 - The repo is public: no other users' data in git.

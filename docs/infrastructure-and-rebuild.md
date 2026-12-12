@@ -58,6 +58,7 @@ flowchart LR
 | **Pages** `fe/` (`landing.html`, `index.html`, `day.html`, `week.html`, `chat.js`, `auth.js`) | Plain HTML pages: the landing page (signed-out visitors), the tracker (opens the next unfinished workout, ‹ › through done and planned ones, log sets, Finish), the Day page, the Week page (appointments) and the coach chat. Sign-in required except the landing page | Firebase Hosting `https://hiwilo.com` and `https://wilo2-1ee44.web.app` | `firebase.json` | GitHub Action on merge to `main`; PRs deploy to one fixed preview channel `dev` (#115) | $0 (Spark) |
 | **Firestore** database `wilo` | All workout data, todos, coach profiles + sign-in tokens | GCP `northamerica-northeast2` (Toronto) | `firestore.rules`, `config/wilo.json` | Rules: **manually** with `firebase deploy --only firestore:rules` (last 2026-10-12) | $0 (free quota) |
 | **Firebase Auth** | Google sign-in, one uid per person | Firebase project `wilo2-1ee44` | Console only (provider: Google; authorized domains) | Console | $0 |
+| **Stripe** (#248) | Wilo Solo subscription: Checkout, Customer Portal, webhook to the connector | Stripe account (Thom's; test mode first) | Stripe dashboard; keys as env on Render (§5.3d) | Dashboard | 2.9% + 30¢ per charge |
 | **Data engine** `wilo/data.py` | All Firestore logic + CLI | Repo (runs wherever it's imported) | `config/wilo.json`, `schema/workout.schema.json` | With the connector | — |
 | **Connector** `wilo/mcp_server.py` + `wilo/auth.py` + `wilo/login.html` + `wilo/chat.py` | MCP server: 16 tools + OAuth sign-in, plus `/chat`: the tracker's coach chat (Claude API over the same tools, plus the chat-only `offer_choices` tool that shows tap-to-answer buttons, #246) | Render web service `wilo-connector` → `https://wilo-connector.onrender.com/mcp` | `Dockerfile`; env + secret file **in the Render dashboard** | Render auto-deploys every commit to `main` | $0 (sleeps after 15 min) |
 | **Local MCP server** | Same tools over stdio, for Claude Code. **Being removed (#87):** sessions reach the data through the connector, like a user. The stdio mode stays in the code for tests | Laptop: `.venv`, editable install | `~/.claude.json` (`claude mcp add wilo …`) | Runs the checked-out branch | $0 |
@@ -177,7 +178,7 @@ The code-level guide for the connector is [`mcp-server-and-connector-guide.md`](
 ### 5.3 Connector on Render
 - Service `wilo-connector`: repo `wilo_ai`, branch `main`, Docker (`Dockerfile` at the root), Free instance, region Virginia, auto-deploy on every commit to `main`.
 - Env: `PUBLIC_URL=https://wilo-connector.onrender.com`, `GOOGLE_APPLICATION_CREDENTIALS=/etc/secrets/wilo-connector-key.json`. Render sets `$PORT`.
-- Env for the coach chat (`/chat`, `wilo/chat.py`): `ANTHROPIC_API_KEY` (secret: our Claude API key; without it `/chat` answers 502 and the rest of the server is unaffected). Optional: `WILO_CHAT_MODEL` (default `claude-sonnet-5-5`, what production runs), `WILO_CHAT_EFFORT` (default `medium`), `WILO_CHAT_UIDS` (who may chat; default the uid in `config/wilo.json`), `WILO_CHAT_DAILY_LIMIT` (default 100 messages per user per day), `WILO_CHAT_SPEND_LIMIT` (dollars a user's chat may cost in total before the coach stops answering; default 5, running totals in `chat_spend/{uid}`), `WILO_CHAT_UNCAPPED` (uids with no spend cap; default the uid in `config/wilo.json`), `WILO_TZ` (default `America/Toronto`). Every model call logs one `chat:` line to the Render log: model, stop reason, and tokens as `in` (uncached), `read` (cache hits, 0.1× input price on Sonnet 5.5), `write` (cache writes: 2×; both the fixed prefix and the chat are cached for 1 hour since #144) and `out`. Total input = in + read + write.
+- Env for the coach chat (`/chat`, `wilo/chat.py`): `ANTHROPIC_API_KEY` (secret: our Claude API key; without it `/chat` answers 502 and the rest of the server is unaffected). Optional: `WILO_CHAT_MODEL` (default `claude-sonnet-5-5`, what production runs), `WILO_CHAT_EFFORT` (default `medium`), `WILO_CHAT_UIDS` (who may chat; default the uid in `config/wilo.json`; `*` = anyone who signs in, no invites), `WILO_CHAT_DAILY_LIMIT` (default 100 messages per user per day), `WILO_CHAT_UNCAPPED` (uids with no allowance and no plan check; default the uid in `config/wilo.json`). `WILO_TZ` (default `America/Toronto`). The flat `WILO_CHAT_SPEND_LIMIT` is gone (#248): delete it on Render; the weekly allowance and plans are §5.3d. Every model call logs one `chat:` line to the Render log: model, stop reason, and tokens as `in` (uncached), `read` (cache hits, 0.1× input price on Sonnet 5.5), `write` (cache writes: 2×; both the fixed prefix and the chat are cached for 1 hour since #144) and `out`. Total input = in + read + write.
 - Secret file: `wilo-connector-key.json` (the `wilo-connector` key).
 - **All of this lives only in the Render dashboard.** There's no `render.yaml`.
 - Sleeps after 15 min idle. The first request takes ~1 min.
@@ -220,7 +221,7 @@ the container's settings). Production is planned on Render Postgres (#241).
   to `localhost:8000`. A phone can't reach the laptop's localhost, so test on the laptop browser (phone-sized window).
 - Known gaps on Postgres: the tracker's swap to an easier version (`fallback`) isn't kept (the loader drops it too);
   the Finish card's PRs ignore variations (same rule as today's tracker); spend is the sum of every loaded call, so
-  a user may start closer to the cap than `chat_spend` said.
+  a user may start closer to the cap than `chat_spend` said (moot since #248: the allowance counts this week only).
 
 **Cutover checklist** (Thom runs it; nothing here is automated):
 1. Create Render Postgres (paid tier, same region as `wilo-connector`, Virginia). Copy its *internal* URL.
@@ -237,6 +238,60 @@ the container's settings). Production is planned on Render Postgres (#241).
 7. Rollback: unset `WILO_DATABASE_URL` and revert the rules (anything logged on Postgres meanwhile is only there).
 8. After: delete the one-time loaders (#241 comment), turn on Render's daily backups, move the data check and admin
    viewer to Postgres.
+
+### 5.3d Payments: Stripe and the weekly coaching allowance (#248)
+
+**The flow.** A new user gets a free week of full coaching, no card. The tracker asks `GET /billing/status` after
+sign-in; the first time billing sees an invited user, their free week starts (an `app.plans` row,
+`migrations/007_plans.sql`). The chat sheet shows a thin "coaching left this week" bar (never dollars). The ask for a
+card comes at the moment of value: when the free week ends, or sooner if the week's coaching runs out. Then the chat
+shows a pay card ("You logged N workouts with Wilo this week. Keep going for $10/mo.") whose button opens Stripe
+Checkout (`POST /billing/checkout`, subscription mode, `client_reference_id` = the uid). Stripe sends the user back
+to `/?billing=success`; Stripe's webhook (`POST /billing/webhook`) sets the plan to `solo`. Paying users get "Manage
+billing" in the tracker's ⋯ menu (`POST /billing/portal`, Stripe's Customer Portal: card, invoices, cancel). Tracking
+never stops; only the coach chat pauses. Code: `wilo/billing.py`, `fe/chat.js`.
+
+**The allowance.** What the user's chat cost us since Monday 00:00 (`WILO_TZ`), summed from
+`traces.llm_calls.cost_usd` (#143), against their plan's dollars a week. After paying, the week counts from the
+payment, so paying opens the chat at once. A paying user who uses it up sees "Wilo is back Monday". A failed card
+(`past_due`) keeps coaching on while Stripe retries, with an "Update your card" link.
+
+**Open sign-up.** With `WILO_CHAT_UIDS=*` anyone who signs in gets the free week at once: no invite list, the
+free week and the weekly allowance are the cost cap. Set it together with the Stripe keys: with billing off, `*`
+would give every new account $1 of coaching a week, forever free.
+
+**Off unless set.** Billing is on only with `STRIPE_SECRET_KEY` and `STRIPE_PRICE_SOLO` set and the app on Postgres.
+Off: no free week starts or ends, nobody is asked to pay, every invited user gets the trial allowance each week, and
+`/billing/checkout`, `/billing/portal` answer 404 and `/billing/webhook` 503. The invite list (`WILO_CHAT_UIDS`) and
+`WILO_CHAT_UNCAPPED` work the same, on or off; uncapped users never see a bar or a pay card.
+
+**Env on `wilo-connector` (Render):**
+- `STRIPE_SECRET_KEY` (secret): `sk_test_...` in test mode, `sk_live_...` later. Better: a restricted key with write
+  access to Checkout Sessions, Customer Portal sessions and read access to Subscriptions.
+- `STRIPE_PRICE_SOLO`: the `price_...` id of the Wilo Solo $10/mo recurring price.
+- `STRIPE_WEBHOOK_SECRET` (secret): the `whsec_...` signing secret of the webhook endpoint below.
+- Optional: `WILO_TRIAL_DAYS` (default 7), `WILO_TRIAL_REQUIRES_CARD` (default off; `1` asks for a card before the
+  free week, which then is Stripe's subscription trial: for a split test later), `WILO_ALLOWANCE_TRIAL` and
+  `WILO_ALLOWANCE_SOLO` (dollars of coaching a week; default 1.00 each, about 8 workouts' worth at ~$0.12 a
+  workout, #248; a daily user like Thom costs about $1 a week), `WILO_APP_URL` (where Stripe sends people back when
+  the request didn't come from a tracker page; default `https://hiwilo.com`).
+
+**Stripe dashboard (test mode first):**
+1. Product "Wilo Solo", recurring price $10/month: its id is `STRIPE_PRICE_SOLO`.
+2. Webhook endpoint `https://wilo-connector.onrender.com/billing/webhook` with the events
+   `checkout.session.completed`, `customer.subscription.created`, `customer.subscription.updated`,
+   `customer.subscription.deleted`, `invoice.payment_failed`. Its signing secret is `STRIPE_WEBHOOK_SECRET`.
+   Each event is handled once (`app.stripe_events`), and an older event arriving late changes nothing.
+3. Customer Portal: turn it on (Settings → Billing → Customer portal): cancel, update card, invoices.
+4. Test: sign in with a second Google account that is on `WILO_CHAT_UIDS` but not `WILO_CHAT_UNCAPPED`, end its free
+   week by hand (`UPDATE app.plans SET trial_ends_at = now() WHERE uid = ...`), pay with card `4242 4242 4242 4242`.
+   Render's log prints one `billing:` line per webhook event. Render's free instance sleeps: Stripe retries a
+   webhook that timed out, so a cold start delays the plan, it doesn't lose it.
+
+Not built yet: coach plans (#244), Stripe Tax (Thom decides), and taking real money (switch to live keys only after
+`wilo-db` is off the free plan, which is deleted on 2027-01-07). Don't re-run the one-time Firestore loader
+(`wilo/app_load.py`) after billing is live: it deletes `app.users` rows missing from Firestore, and their plans
+with them.
 
 ### 5.4 Python package `wilo/`
 - `pyproject.toml`: Python ≥ 3.12; dependencies `firebase-admin`, `jsonschema`, `mcp` are **unpinned**. **The code needs MCP SDK v2** (`MCPServer`). Working versions on 2026-10-09: Python 3.14.7, `mcp` 2.3.0, `firebase-admin` 7.7.0, `google-cloud-firestore` 2.31.0, `jsonschema` 4.26.0, `starlette` 1.7.0, `uvicorn` 0.54.0, `pydantic` 2.13.5.

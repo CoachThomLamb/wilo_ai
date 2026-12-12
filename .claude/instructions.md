@@ -35,15 +35,17 @@ still matters: it's how Wilo gets better.
 
 ## How it works now (2026-11-20)
 
-- **Data:** Firestore, `wilo` database, everything per user under `users/{uid}/`: `workouts` (one doc per workout
-  from plan to done, #126), `days` (the Day page), `events` (the Week page, #168), `todos`, `coach/profile`, `coach/records` (personal records, updated on Finish, #236).
-  `assigned` / `completed` are the pre-#126 copies, kept as a backup (#200).
+- **Data:** Render Postgres (`wilo-db`) since 2026-12-08 (#241): workouts, coach profile, users, chat, plans
+  (`migrations/`). Days, events and todos stay on Firestore (`users/{uid}/`); Firestore `workouts` and `coach/` are
+  read-only. Read and write only through `wilo/data.py`.
 - **Python package `wilo/`** (set up once with `.venv/bin/pip install -e .`):
   - `wilo/data.py`: read and write the data (CLI: `.venv/bin/python -m wilo.data history bench`).
   - `wilo/mcp_server.py`: the same functions as MCP tools. Runs locally as `wilo` (stdio) and on Render as the
     hosted connector with OAuth sign-in (`wilo/auth.py`).
   - `wilo/chat.py`: the coach chat behind the tracker's chat sheet. `POST /chat` runs Claude over the same tools;
-    spend cap, invite list and "How's Wilo doing?" ratings live here.
+    invite list and "How's Wilo doing?" ratings live here.
+  - `wilo/billing.py`: plans and Stripe (#248): free week, Wilo Solo $10/mo, the weekly coaching allowance.
+    Off until the Stripe keys are set on Render.
   - `wilo/coach.md`: **the only place for coaching instructions.** Thom writes it.
 - **Pages (`fe/`, Firebase Hosting, served at hiwilo.com and wilo2-1ee44.web.app):** `landing.html` (signed-out
   visitors land here), `index.html` (the tracker: opens on today,
@@ -59,11 +61,8 @@ still matters: it's how Wilo gets better.
 - **Now:** go-live for paid cold traffic (#162): the landing page, Talk to Wilo (#165), cost caps (#166), and
   onboarding the first invited users (the `WILO_CHAT_UIDS` invite list on Render).
 - **Tech debt:** the `tech-debt` label, prioritized P1 / P2 / P3 on the board (project 5).
-- **Scaling:** Firestore's free tier is 50k reads a day for the whole app, and we hit it on 2026-11-19.
-  Readers that load a user's whole history (#225) are the fix to make before more users.
-- **Postgres migration (#241):** the schema and a loader from Firestore are in (`migrations/`, `wilo/pg_load.py`);
-  the plan for deploying it and switching the app is the "Plan (2026-12-07)" comment on #241. Until the switch, the
-  app runs on Firestore: build on it through `wilo/data.py` only.
+- **Postgres (#241):** switched 2026-12-08. `wilo-db` is on Render's free plan, deleted 2027-01-07: upgrade before
+  then (and before taking real payments). Follow-ups are on #241.
 
 ## What's parked (do not touch)
 

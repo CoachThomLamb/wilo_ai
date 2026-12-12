@@ -1,4 +1,4 @@
-"""What a model call costs, from the usage the API reports. Used by the chat's spend cap (wilo/chat.py) and the
+"""What a model call costs, from the usage the API reports. Used by the chat's weekly allowance (wilo/billing.py) and the
 token report (scripts/token-cost/usage_report.py). Update PRICES if Anthropic's change."""
 
 # $ per million tokens: input, output, cache read, cache write 5 min (1.25x input), cache write 1 hour (2x input)

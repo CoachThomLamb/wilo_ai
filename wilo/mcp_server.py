@@ -262,7 +262,7 @@ TOOLS = [coaching_method, get_profile, update_profile, workout_schema, current_w
 
 
 def make_server(provider=None, issuer=None):
-    """The WILO MCP server, plus the tracker's /chat, /media and /tracker (its workouts on Postgres). With a provider: OAuth sign-in (SDK endpoints) plus our Firebase login page."""
+    """The WILO MCP server, plus the tracker's /chat, /media, /tracker (its workouts on Postgres) and /billing. With a provider: OAuth sign-in (SDK endpoints) plus our Firebase login page."""
     kwargs = {}
     if provider:
         from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
@@ -282,6 +282,8 @@ def make_server(provider=None, issuer=None):
     add_media_routes(s)
     from wilo.tracker_api import add_tracker_routes
     add_tracker_routes(s)
+    from wilo.billing import add_billing_routes
+    add_billing_routes(s)
     return s
 
 

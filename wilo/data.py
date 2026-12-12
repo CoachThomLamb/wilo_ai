@@ -17,6 +17,8 @@ functions take either and return the same shapes. On Postgres a workout is rows 
 reads build the same doc from them (the plan as it is now and the log; no original plan or diffs, the changes
 are in training.edits), and writes go through wilo/training.py write(), so every change is logged.
 
+Plans (#248): app.plans on Postgres (plan_state, set_plan, plan_uid); wilo/billing.py decides what they mean.
+
 Settings come from config/wilo.json, and the workout shape from
 schema/workout.schema.json. Output is JSON on stdout.
 
@@ -1049,6 +1051,54 @@ def update_profile(db, uid, new, write, now):
     ref = _profile_ref(db, uid)
     ref.set({**{k: v for k, v in doc.items() if v}, 'updatedAt': _iso(now)})
     return {'ok': True, 'path': path, 'changes': changes}
+
+
+# ---- plans (#248): app.plans, Postgres only (migrations/007_plans.sql). wilo/billing.py decides what they mean.
+PLAN_FIELDS = ('plan', 'trial_ends_at', 'stripe_customer_id', 'stripe_subscription_id', 'status',
+               'current_period_end', 'paid_since')
+
+
+def plan_state(conn, uid, trial_ends=None):
+    """The user's app.plans row as a dict, or None. With trial_ends, a user with no row gets one first: their free
+    week starts now (app.users has no row yet for a user who never synced, so that one is made bare)."""
+    if trial_ends is not None:
+        with conn.transaction():
+            conn.execute('INSERT INTO app.users (uid) VALUES (%s) ON CONFLICT DO NOTHING', [uid])
+            conn.execute('INSERT INTO app.plans (uid, trial_ends_at) VALUES (%s, %s) ON CONFLICT DO NOTHING',
+                         [uid, trial_ends])
+    rows = _rows(conn, 'SELECT * FROM app.plans WHERE uid = %s', [uid])
+    return rows[0] if rows else None
+
+
+def plan_uid(conn, customer=None, subscription=None):
+    """Whose plan a Stripe customer or subscription is, or None."""
+    for column, value in (('stripe_subscription_id', subscription), ('stripe_customer_id', customer)):
+        row = value and conn.execute(f'SELECT uid FROM app.plans WHERE {column} = %s', [value]).fetchone()
+        if row:
+            return row[0]
+    return None
+
+
+def set_plan(conn, uid, fields, now, event_at=None):
+    """Change a user's plan columns (PLAN_FIELDS), making the row if there is none (trial_ends_at = now: Stripe
+    knew them before billing did). With event_at (a Stripe event's time), nothing changes if a newer event was
+    already applied. Returns True if the row changed. Call inside the caller's transaction."""
+    bad = set(fields) - set(PLAN_FIELDS)
+    if bad:
+        raise ValueError(f'not plan fields: {sorted(bad)}')
+    conn.execute('INSERT INTO app.users (uid) VALUES (%s) ON CONFLICT DO NOTHING', [uid])
+    conn.execute('INSERT INTO app.plans (uid, trial_ends_at) VALUES (%s, %s) ON CONFLICT DO NOTHING', [uid, now])
+    sets = ', '.join(f'{k} = %s' for k in fields)
+    return conn.execute(
+        f'UPDATE app.plans SET {sets}, updated_at = %s, stripe_event_at = greatest(stripe_event_at, %s) '
+        'WHERE uid = %s AND (%s::timestamptz IS NULL OR stripe_event_at IS NULL OR stripe_event_at <= %s)',
+        [*fields.values(), now, event_at, uid, event_at, event_at]).rowcount == 1
+
+
+def done_since(conn, uid, since):
+    """How many workouts the user finished since then (the pay screen: "you logged N workouts this week")."""
+    return conn.execute("SELECT count(*) FROM training.workouts WHERE uid = %s AND status = 'done' "
+                        'AND coalesce(finished_at, updated_at) >= %s', [uid, since]).fetchone()[0]
 
 
 # ---- personal records (#236) -------------------------------------------------

@@ -148,7 +148,7 @@ def add_media_routes(s):
                 uid, db = chat.verified_uid(request), srv.store()
                 if uid is None:
                     return fail(401, 'sign in again')
-                if uid not in chat.allowed_uids() and uid not in coach_uids():
+                if not chat.may_chat(uid) and uid not in coach_uids():
                     return fail(403, 'uploads are not open for this account yet')
                 try:
                     body = await request.json()

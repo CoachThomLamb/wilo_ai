@@ -10,6 +10,7 @@ dependencies = [
     "jsonschema",
     "mcp",
     "psycopg[binary]",  # Postgres (#241): used only when WILO_DATABASE_URL is set
+    "stripe",  # paid plans (#248, wilo/billing.py): used only when STRIPE_SECRET_KEY is set
 ]
 
 [project.optional-dependencies]
