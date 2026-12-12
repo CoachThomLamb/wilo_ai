@@ -42,6 +42,7 @@ final class TrackerModel {
     init(session: Session) {
         self.session = session
         current = Self.readDraft()
+        LiveActivity.sync(current)   // bring the lock screen card back after a restart or an update
     }
 
     // MARK: Loading and live updates
@@ -110,7 +111,7 @@ final class TrackerModel {
             return
         }
         c.plan = w.exercises
-        if c != current { current = c; writeDraft() }
+        if c != current { current = c; writeDraft() } else { LiveActivity.sync(c, restUntil: restUntil) }
     }
 
     private func load(_ w: Workout?) {
