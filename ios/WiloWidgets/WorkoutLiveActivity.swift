@@ -3,21 +3,30 @@ import AppIntents
 import SwiftUI
 import WidgetKit
 
-/// The lock screen and Dynamic Island: the next set and Done (M2). Done checks it in the app and saves it; when every
-/// set is done it says so and tapping opens the app to finish.
+/// The lock screen and Dynamic Island (M2): the next set with − / + for weight and reps, Done, the coach's cue, and
+/// the rest countdown after a set. Done and − / + run in the app, which saves at once. When every set is done it
+/// says so, and tapping opens the app to finish.
 struct WorkoutLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: WorkoutActivity.self) { context in
-            LockScreenView(name: context.attributes.workoutName, state: context.state)
+            LockScreenView(name: context.attributes.workoutName, state: context.state,
+                           resting: Self.resting(context))
                 .activityBackgroundTint(Theme.stone)
                 .activitySystemActionForegroundColor(Theme.moss)
         } dynamicIsland: { context in
             let s = context.state
+            let resting = Self.resting(context)
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    Text(s.allDone ? "Done" : s.setLabel)
-                        .font(.caption).foregroundStyle(.secondary)
-                        .padding(.leading, 4)
+                    Group {
+                        if let until = resting {
+                            RestClock(until: until, width: 36).foregroundStyle(Theme.moss)
+                        } else {
+                            Text(s.allDone ? "Done" : s.setLabel).foregroundStyle(.secondary)
+                        }
+                    }
+                    .font(.caption.monospacedDigit())
+                    .padding(.leading, 4)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     Text("\(s.done)/\(s.total)")
@@ -29,52 +38,138 @@ struct WorkoutLiveActivity: Widget {
                         .font(.headline).lineLimit(1)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
-                    HStack {
-                        Text(s.allDone ? "All sets done. Open Wilo to finish." : s.detail)
-                            .font(.title3.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.7)
-                        Spacer()
-                        if !s.allDone { DoneButton(state: s) }
+                    if s.allDone {
+                        Text("All sets done. Open Wilo to finish.").font(.subheadline)
+                    } else {
+                        HStack(spacing: 10) {
+                            Amounts(state: s)
+                            Spacer(minLength: 4)
+                            DoneButton(state: s)
+                        }
+                        .padding(.horizontal, 4)
                     }
-                    .padding(.horizontal, 4)
                 }
             } compactLeading: {
-                Image(systemName: "dumbbell.fill").foregroundStyle(Theme.moss)
+                Image(systemName: resting == nil ? "dumbbell.fill" : "timer").foregroundStyle(Theme.moss)
             } compactTrailing: {
-                Text(s.allDone ? "✓" : "\(s.done)/\(s.total)")
-                    .font(.caption.monospacedDigit()).foregroundStyle(Theme.moss)
+                if let until = resting {
+                    RestClock(until: until, width: 36).font(.caption.monospacedDigit()).foregroundStyle(Theme.moss)
+                } else {
+                    Text(s.allDone ? "✓" : "\(s.done)/\(s.total)")
+                        .font(.caption.monospacedDigit()).foregroundStyle(Theme.moss)
+                }
             } minimal: {
-                Image(systemName: s.allDone ? "checkmark" : "dumbbell.fill").foregroundStyle(Theme.moss)
+                Image(systemName: s.allDone ? "checkmark" : resting == nil ? "dumbbell.fill" : "timer")
+                    .foregroundStyle(Theme.moss)
             }
             .keylineTint(Theme.moss)
         }
+    }
+
+    /// When the rest ends: nil when not resting, or once the card has gone stale (the rest is over).
+    static func resting(_ context: ActivityViewContext<WorkoutActivity>) -> Date? {
+        guard !context.isStale, let until = context.state.restUntil, until > .now else { return nil }
+        return until
     }
 }
 
 private struct LockScreenView: View {
     let name: String
     let state: WorkoutActivity.ContentState
+    let resting: Date?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 12) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(state.allDone ? name : "\(name) · \(state.setLabel)")
-                        .font(.caption).foregroundStyle(Theme.bark).lineLimit(1)
-                    Text(state.allDone ? "All sets done" : state.exercise)
-                        .font(.headline).lineLimit(1)
-                    if state.allDone {
-                        Text("Open Wilo to finish").font(.subheadline).foregroundStyle(.secondary)
-                    } else {
-                        Text(state.detail).font(.title2.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.7)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(state.allDone ? name : "\(name) · \(state.setLabel)")
+                    .font(.caption).foregroundStyle(Theme.bark).lineLimit(1)
+                Spacer()
+                if let until = resting {
+                    HStack(spacing: 4) {
+                        Image(systemName: "timer")
+                        RestClock(until: until)
                     }
+                    .font(.title3.weight(.bold).monospacedDigit())
+                    .foregroundStyle(Theme.moss)
+                } else {
+                    Text("\(state.done)/\(state.total) sets").font(.caption.monospacedDigit()).foregroundStyle(Theme.bark)
                 }
-                Spacer(minLength: 8)
-                if !state.allDone { DoneButton(state: state) }
+            }
+            if state.allDone {
+                Text("All sets done").font(.headline)
+                Text("Open Wilo to finish").font(.subheadline).foregroundStyle(.secondary)
+            } else {
+                Text(state.exercise).font(.headline).lineLimit(1)
+                HStack(spacing: 12) {
+                    Amounts(state: state)
+                    Spacer(minLength: 4)
+                    DoneButton(state: state)
+                }
+                if !state.cue.isEmpty {
+                    Text(state.cue).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
             }
             ProgressView(value: Double(state.done), total: Double(max(state.total, 1)))
                 .tint(Theme.moss)
         }
-        .padding(16)
+        .padding(14)
+    }
+}
+
+/// The weight and the reps (or seconds), each with − and +.
+private struct Amounts: View {
+    let state: WorkoutActivity.ContentState
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if let w = state.weight {
+                Adjuster(value: w, unit: "lbs", field: "lbs", state: state)
+            }
+            Adjuster(value: state.amount, unit: state.amountUnit, field: "reps", state: state)
+        }
+    }
+}
+
+private struct Adjuster: View {
+    let value: String
+    let unit: String
+    let field: String
+    let state: WorkoutActivity.ContentState
+
+    var body: some View {
+        HStack(spacing: 6) {
+            step(-1, "minus")
+            VStack(spacing: -2) {
+                Text(value).font(.title3.weight(.semibold).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.6)
+                Text(unit).font(.caption2).foregroundStyle(.secondary)
+            }
+            .frame(minWidth: 34)
+            step(1, "plus")
+        }
+    }
+
+    private func step(_ steps: Int, _ symbol: String) -> some View {
+        Button(intent: AdjustSetIntent(exId: state.exId, set: state.set, field: field, steps: steps)) {
+            Image(systemName: symbol)
+                .font(.caption.weight(.bold))
+                .frame(width: 26, height: 26)
+                .background(Theme.moss.opacity(0.18), in: Circle())
+                .foregroundStyle(Theme.moss)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// A countdown to the end of the rest, drawn by iOS: it keeps ticking with no updates from the app.
+private struct RestClock: View {
+    let until: Date
+    var width: CGFloat = 52
+
+    var body: some View {
+        // A timer Text takes all the width it's offered: pin it to what "0:00" needs.
+        Text(timerInterval: Date.now...max(until, .now), countsDown: true)
+            .multilineTextAlignment(.trailing)
+            .frame(width: width, alignment: .trailing)
     }
 }
 
@@ -83,7 +178,7 @@ private struct DoneButton: View {
 
     var body: some View {
         Button(intent: DoneSetIntent(exId: state.exId, set: state.set)) {
-            Text("Done").font(.headline).padding(.horizontal, 10).padding(.vertical, 4)
+            Text("Done").font(.headline).padding(.horizontal, 8).padding(.vertical, 4)
         }
         .buttonStyle(.borderedProminent)
         .buttonBorderShape(.capsule)

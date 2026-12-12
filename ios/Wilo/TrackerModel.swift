@@ -25,6 +25,13 @@ final class TrackerModel {
     /// Loaded once: false until the first fetch answers, so the screen can say "Loading…" instead of "No workout".
     private(set) var loaded = false
     private(set) var status = ""
+    /// Resting until then: checking a set starts the rest timer (#274), shown in the app and on the lock screen.
+    private(set) var restUntil: Date?
+    /// The rest between sets, in seconds; 0 is off. Kept on the phone. The web's steps: off, 1:00, 1:30, 2:00, 3:00.
+    var restSeconds: Int = UserDefaults.standard.object(forKey: "restSeconds") as? Int ?? 90 {
+        didSet { UserDefaults.standard.set(restSeconds, forKey: "restSeconds") }
+    }
+    static let restSteps = [0, 60, 90, 120, 180]
     private(set) var statusIsError = false
 
     private let session: Session
@@ -130,10 +137,28 @@ final class TrackerModel {
     // MARK: Editing
 
     func toggle(_ e: Int, _ s: Int) {
+        guard let was = current?.exercises[e].sets[s].done else { return }
+        // Rest after a set you check, unless it was the last one; unchecking stops it.
+        restUntil = was ? nil : (restSeconds > 0 ? Date().addingTimeInterval(TimeInterval(restSeconds)) : nil)
         edit { c in
             c.exercises[e].sets[s].done.toggle()
             if c.exercises[e].sets[s].done && c.startedAt == nil { c.startedAt = Date() }
         }
+        if nextSet(current?.exercises ?? []) == nil { restUntil = nil; LiveActivity.sync(current) }
+    }
+
+    /// − or + on the lock screen (AdjustSetIntent): weight by 5 lbs, reps by 1 (seconds by 5), never below 0.
+    func adjustFromLockScreen(exId: String, set s: Int, field: String, steps: Int) async {
+        guard let e = current?.exercises.firstIndex(where: { $0.exId == exId && !$0.removed }),
+              let x = current?.exercises[e], s < x.sets.count, !x.sets[s].done else { return }
+        let set = x.sets[s]
+        if field == "lbs" {
+            setLbs(e, s, .number(max(0, (set.lbs.value ?? 0) + Double(steps * 5))))
+        } else {
+            setReps(e, s, .number(max(0, (set.reps.value ?? 0) + Double(steps * (x.timed ? 5 : 1)))))
+        }
+        saveTask?.cancel()
+        await saveQuietly()
     }
 
     /// Done on the lock screen (DoneSetIntent): checks that set if it's still the one shown, and saves now, not in
@@ -267,7 +292,7 @@ final class TrackerModel {
         } else {
             try? FileManager.default.removeItem(at: Self.draftURL)
         }
-        LiveActivity.sync(current)   // the lock screen follows every change (M2)
+        LiveActivity.sync(current, restUntil: restUntil)   // the lock screen follows every change (M2)
     }
 
     private static func readDraft() -> Current? {

@@ -8,7 +8,7 @@ import WiloCore
 enum LiveActivity {
     private static var last: WorkoutActivity.ContentState?
 
-    static func sync(_ c: TrackerModel.Current?) {
+    static func sync(_ c: TrackerModel.Current?, restUntil: Date? = nil) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         let running = Activity<WorkoutActivity>.activities
         guard let c, !c.finished else { return endAll(running) }
@@ -16,15 +16,17 @@ enum LiveActivity {
         let mine = running.first { $0.attributes.docId == c.docId }
         endAll(running.filter { $0.attributes.docId != c.docId })
         guard started else { return endAll(mine.map { [$0] } ?? []) }
-        let state = Self.state(c)
+        let state = Self.state(c, restUntil: restUntil)
+        // Stale when the rest ends: iOS redraws the card then, from the timer back to the set.
+        let content = ActivityContent(state: state, staleDate: state.restUntil)
         if let mine {
             guard state != last else { return }
             last = state
-            Task { await mine.update(ActivityContent(state: state, staleDate: nil)) }
+            Task { await mine.update(content) }
         } else {
             last = state
             let attributes = WorkoutActivity(docId: c.docId, workoutName: c.name)
-            _ = try? Activity.request(attributes: attributes, content: ActivityContent(state: state, staleDate: nil))
+            _ = try? Activity.request(attributes: attributes, content: content)
         }
     }
 
@@ -34,7 +36,7 @@ enum LiveActivity {
         for a in activities { Task { await a.end(nil, dismissalPolicy: .immediate) } }
     }
 
-    static func state(_ c: TrackerModel.Current) -> WorkoutActivity.ContentState {
+    static func state(_ c: TrackerModel.Current, restUntil: Date? = nil) -> WorkoutActivity.ContentState {
         let shown = c.exercises.filter { !$0.removed }
         let total = shown.reduce(0) { $0 + $1.sets.count }
         let done = shown.reduce(0) { $0 + $1.sets.filter(\.done).count }
@@ -42,8 +44,14 @@ enum LiveActivity {
             return .init(exercise: "", detail: "", setLabel: "", exId: "", set: 0, done: done, total: total)
         }
         let x = c.exercises[n.exercise]
+        let s = x.sets[n.set]
+        let weighted = (s.lbs.value ?? 0) > 0 || !x.timed
         return .init(exercise: x.name, detail: detail(x, n.set), setLabel: "Set \(n.set + 1) of \(x.sets.count)",
-                     exId: x.exId, set: n.set, done: done, total: total)
+                     exId: x.exId, set: n.set, done: done, total: total,
+                     weight: weighted ? (s.lbs == .blank ? "0" : "\(s.lbs)") : nil,
+                     amount: s.reps == .blank ? "0" : "\(s.reps)", amountUnit: x.timed ? "s" : "reps",
+                     cue: [x.cue, x.note].filter { !$0.isEmpty }.joined(separator: " · "),
+                     restUntil: restUntil.flatMap { $0 > Date() ? $0 : nil })
     }
 
     /// "205 lbs × 5", "12 reps", "45 s", "20 lbs × 45 s".

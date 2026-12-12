@@ -71,6 +71,10 @@ struct WorkoutView: View {
                 Toggle("Local server (localhost:8000)", isOn: Binding(get: { session.useLocalServer },
                                                                       set: { session.useLocalServer = $0 }))
                 #endif
+                Button("Rest timer: \(restLabel)", systemImage: "timer") {
+                    let steps = TrackerModel.restSteps
+                    tracker.restSeconds = steps[((steps.firstIndex(of: tracker.restSeconds) ?? 0) + 1) % steps.count]
+                }
                 Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
                     tracker.signedOut()
                     session.signOut()
@@ -94,7 +98,20 @@ struct WorkoutView: View {
         }
     }
 
+    private var restLabel: String {
+        tracker.restSeconds == 0 ? "off" : RestBar.clock(tracker.restSeconds)
+    }
+
     @ViewBuilder private var statusBar: some View {
+        VStack(spacing: 0) {
+            if let until = tracker.restUntil {
+                RestBar(until: until)
+            }
+            status
+        }
+    }
+
+    @ViewBuilder private var status: some View {
         if !tracker.status.isEmpty {
             Text(tracker.status)
                 .font(.footnote)
@@ -203,4 +220,23 @@ private struct AmountField: View {
     static func parse(_ t: String) -> Amount {
         Double(t.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")).map(Amount.number) ?? .blank
     }
+}
+
+/// Resting between sets: a countdown that counts from the clock, so it's right after the phone sleeps (#274).
+private struct RestBar: View {
+    let until: Date
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            let left = Int(until.timeIntervalSince(ctx.date).rounded(.up))
+            Text(left > 0 ? "Rest \(Self.clock(left))" : "Rest done: next set")
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .foregroundStyle(left > 0 ? Theme.moss : Theme.clay)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(Theme.moss.opacity(0.12))
+        }
+    }
+
+    static func clock(_ secs: Int) -> String { "\(secs / 60):" + String(format: "%02d", secs % 60) }
 }

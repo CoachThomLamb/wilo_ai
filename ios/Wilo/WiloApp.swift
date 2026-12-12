@@ -16,6 +16,9 @@ struct WiloApp: App {
         let tracker = TrackerModel(session: session)
         _tracker = State(initialValue: tracker)
         DoneSetIntent.handler = { exId, set in await tracker.checkFromLockScreen(exId: exId, set: set) }
+        AdjustSetIntent.handler = { exId, set, field, steps in
+            await tracker.adjustFromLockScreen(exId: exId, set: set, field: field, steps: steps)
+        }
     }
 
     var body: some Scene {
