@@ -18,6 +18,8 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) private static var doc: [String: Any] = start()
     nonisolated(unsafe) private static var streams: [DemoServer] = []
     nonisolated(unsafe) static var saves: [[String: Any]] = []
+    /// `-demoEmpty`: no workout today until you ask the pretend coach to plan one (chat-first, #222).
+    nonisolated(unsafe) private static var empty = ProcessInfo.processInfo.arguments.contains("-demoEmpty")
 
     private static func start() -> [String: Any] {
         let f = DateFormatter()
@@ -66,7 +68,8 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
         switch path {
         case "/tracker/workouts":
             let w = Self.latest
-            reply(200, try! JSONSerialization.data(withJSONObject: ["workouts": [w]]))
+            Self.lock.lock(); let none = Self.empty; Self.lock.unlock()
+            reply(200, try! JSONSerialization.data(withJSONObject: ["workouts": none ? [] : [w]]))
         case "/tracker/save":
             let body = request.httpBody ?? request.httpBodyStream.map(Self.read) ?? Data()
             guard let s = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
@@ -85,6 +88,33 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
             client?.urlProtocol(self, didReceive: r, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: Data(": connected\n\n".utf8))
             Self.lock.lock(); Self.streams.append(self); Self.lock.unlock()
+        case "/chat/access":
+            reply(200, Data(#"{"open":true}"#.utf8))
+        case "/chat/feedback":
+            reply(200, Data(#"{"ok":true}"#.utf8))
+        case "/chat":
+            let body = request.httpBody ?? request.httpBodyStream.map(Self.read) ?? Data()
+            let message = ((try? JSONSerialization.jsonObject(with: body)) as? [String: Any])?["message"] as? String ?? ""
+            // A pretend coach, slow enough to see "Thinking…": asks with buttons, and "Yes, lighter" changes the plan.
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { [self] in
+                var out: [String: Any] = ["chatId": "demo-chat", "tools": [String]()]
+                if message.lowercased().contains("plan") {
+                    Self.lock.lock(); Self.empty = false; let open = Self.streams; Self.lock.unlock()
+                    for o in open { o.client?.urlProtocol(o, didLoad: Data("data: changed\n\n".utf8)) }
+                    out["reply"] = "Planned: Legs, about 45 minutes. Squats, Romanian deadlifts and planks. It's on your screen."
+                    out["tools"] = ["assign_workout"]
+                } else if message.lowercased().contains("lighter") {
+                    Self.coachChange()
+                    out["reply"] = "Done. Your last squat set is 215 now, and I added calf raises at the end."
+                    out["tools"] = ["change_workout"]
+                } else if message.lowercased().contains("keep") {
+                    out["reply"] = "Keeping it as planned. Brace hard on the last set."
+                } else {
+                    out["reply"] = "Squats felt heavy last week. Want me to take the last set down a little today?"
+                    out["choices"] = ["Yes, lighter", "Keep it"]
+                }
+                self.reply(200, try! JSONSerialization.data(withJSONObject: out))
+            }
         default:
             reply(404, Data(#"{"error":"not found"}"#.utf8))
         }

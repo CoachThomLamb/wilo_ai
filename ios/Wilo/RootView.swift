@@ -4,6 +4,7 @@ import SwiftUI
 struct RootView: View {
     @Environment(Session.self) private var session
     @Environment(TrackerModel.self) private var tracker
+    @Environment(ChatModel.self) private var chat
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
@@ -14,6 +15,7 @@ struct RootView: View {
                     guard phase == .active else { return }
                     await tracker.live()
                 }
+                .task(id: session.email) { await chat.checkAccess() }
         } else {
             SignInView()
         }

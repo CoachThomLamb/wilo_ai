@@ -8,6 +8,7 @@ import GoogleSignIn
 struct WiloApp: App {
     @State private var session: Session
     @State private var tracker: TrackerModel
+    @State private var chat: ChatModel
 
     init() {
         let configured = Self.configureFirebase()
@@ -15,6 +16,7 @@ struct WiloApp: App {
         _session = State(initialValue: session)
         let tracker = TrackerModel(session: session)
         _tracker = State(initialValue: tracker)
+        _chat = State(initialValue: ChatModel(session: session, tracker: tracker))
         DoneSetIntent.handler = { exId, set in await tracker.checkFromLockScreen(exId: exId, set: set) }
         AdjustSetIntent.handler = { exId, set, field, steps in
             await tracker.adjustFromLockScreen(exId: exId, set: set, field: field, steps: steps)
@@ -26,6 +28,7 @@ struct WiloApp: App {
             RootView()
                 .environment(session)
                 .environment(tracker)
+                .environment(chat)
                 .tint(Theme.moss)
                 .onOpenURL { _ = GIDSignIn.sharedInstance.handle($0) }
         }

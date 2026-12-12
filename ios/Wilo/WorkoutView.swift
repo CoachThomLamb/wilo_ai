@@ -5,7 +5,10 @@ import WiloCore
 struct WorkoutView: View {
     @Environment(Session.self) private var session
     @Environment(TrackerModel.self) private var tracker
+    @Environment(ChatModel.self) private var chat
     @State private var finishing = false
+    @State private var chatting = false
+    @State private var chatSize: PresentationDetent = .medium
     @State private var confirmReopen = false
     @FocusState private var typing: Bool
 
@@ -15,11 +18,29 @@ struct WorkoutView: View {
                 .navigationTitle(tracker.current?.name ?? "Wilo")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { toolbar }
-                .safeAreaInset(edge: .bottom) { statusBar }
+                .safeAreaInset(edge: .bottom) { VStack(spacing: 0) { statusBar; chatBar } }
                 .refreshable { await tracker.refresh() }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Theme.stone)
                 .toolbarBackground(Theme.stone, for: .navigationBar)
+        }
+        .sheet(isPresented: $chatting) {
+            ChatSheet()
+                .presentationDetents([.medium, .large], selection: $chatSize)
+                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+                .presentationBackground(Theme.stone)
+        }
+        // Chat-first (#222): a day with nothing on it opens with Wilo's chat, full, Wilo speaking first.
+        .onChange(of: tracker.loaded) { _, loaded in
+            if loaded && tracker.current == nil && chat.waitlist == nil && !chatting {
+                chat.refreshDay()
+                chat.greeting = chat.log.messages.isEmpty
+                openChat(.large)
+            }
+        }
+        // A workout for today just landed (the coach planned it): drop the chat to half so you see it.
+        .onChange(of: tracker.current?.docId) { old, new in
+            if chatting && old == nil && new != nil { chatSize = .medium }
         }
         .sheet(isPresented: $finishing) { FinishSheet().presentationDetents([.medium]).presentationBackground(Theme.stone) }
         .confirmationDialog("Reopen this workout?", isPresented: $confirmReopen, titleVisibility: .visible) {
@@ -46,7 +67,10 @@ struct WorkoutView: View {
             ContentUnavailableView {
                 Label("No workout today", systemImage: "figure.walk")
             } description: {
-                Text("Ask Wilo to plan one, then pull down to refresh.")
+                Text("Ask Wilo to plan one.")
+            } actions: {
+                Button("Ask Wilo") { chat.greeting = chat.log.messages.isEmpty; openChat(.large) }
+                    .buttonStyle(.borderedProminent).tint(Theme.moss)
             }
         } else {
             VStack(spacing: 12) {
@@ -77,6 +101,7 @@ struct WorkoutView: View {
                 }
                 Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
                     tracker.signedOut()
+                    chat.signedOut()
                     session.signOut()
                 }
             } label: {
@@ -100,6 +125,35 @@ struct WorkoutView: View {
 
     private var restLabel: String {
         tracker.restSeconds == 0 ? "off" : RestBar.clock(tracker.restSeconds)
+    }
+
+    /// The bar under the workout that opens the chat (the web's chat bar): half height, so the workout stays usable.
+    private var chatBar: some View {
+        Button { openChat(tracker.current == nil ? .large : .medium) } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "bubble.left.and.text.bubble.right.fill")
+                Text(chat.log.messages.last.map { $0.role == .coach ? $0.text : "Ask Wilo" } ?? "Ask Wilo")
+                    .lineLimit(1)
+                Spacer()
+                Image(systemName: "chevron.up").font(.caption.weight(.semibold))
+            }
+            .foregroundStyle(Theme.moss)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(Theme.card, in: Capsule())
+            .overlay(Capsule().stroke(Theme.bark.opacity(0.25)))
+            .padding(.horizontal, 12)
+            .padding(.bottom, 6)
+        }
+        .buttonStyle(.plain)
+        .background(Theme.stone)
+    }
+
+    private func openChat(_ size: PresentationDetent) {
+        typing = false
+        chat.refreshDay()
+        chatSize = size
+        chatting = true
     }
 
     @ViewBuilder private var statusBar: some View {
