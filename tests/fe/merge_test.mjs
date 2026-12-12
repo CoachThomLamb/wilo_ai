@@ -77,6 +77,14 @@ assert.deepEqual(m[0].media, withVideo[0].media)
 assert.deepEqual(m[1].media, [])
 console.log('media ok')
 
+// A timed exercise from Postgres says `timed`, with no target: it logs seconds, not lbs × reps.
+const hang = makeExercise({ exId: 'x9', name: 'Dead hang', timed: true, sets: [{ lbs: '', reps: 45, done: false }] })
+assert.equal(hang.timed, true)
+assert.equal(hang.sets[0].reps, 45)
+assert.equal(makeExercise({ exId: 'x8', name: 'Plank', target: { duration_sec: [30, 60] }, sets: 2 }).timed, true)
+assert.equal(makeExercise({ exId: 'x7', name: 'Bench', sets: 2 }).timed, false)
+console.log('timed ok')
+
 // Sets checked elsewhere (the iPhone Shortcut, #276) come in; a set unchecked here, or this phone's own echo, doesn't.
 {
   const mergeChecks = eval(`(${extract('mergeChecks')})`)

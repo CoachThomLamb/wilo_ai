@@ -399,9 +399,9 @@
 
   // ---- program -> logging state -------------------------------------
   function makeExercise(def) {
-    const timed = !!(def.target && def.target.duration_sec);
+    const timed = !!(def.timed || (def.target && def.target.duration_sec));   // Postgres sends `timed` (#241), older plans a target
     const defaultLbs = def.start_weight_lbs || 0;
-    const defaultReps = timed ? (def.target.duration_sec[0])
+    const defaultReps = timed ? (def.target && def.target.duration_sec ? def.target.duration_sec[0] : 0)
                                : (def.target && def.target.reps ? def.target.reps : 10);
     // def.sets can be a number (program) or an array of logged sets (export)
     const sets = Array.isArray(def.sets)
