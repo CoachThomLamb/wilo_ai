@@ -11,6 +11,7 @@
     records(excludeDocId)        the records the Finish card compares against ({} if none yet)
     saveRecords(records)         Firestore only: on Postgres records are worked out from the sets
     postgres()                   which one (a promise of true / false)
+    settings() / saveSettings(o) the account's tracker settings (#274); Postgres only, null on Firestore
 
   Postgres: live updates come as server-sent events (GET /tracker/events, read with fetch so the ID token goes in
   a header, not the URL). Each event, and each reconnect, refetches the whole list.
@@ -119,6 +120,8 @@ const postgres = {
   create: (docId, doc) => post("/tracker/save", { docId, ...doc, assignedFor: day(doc.assignedFor) }),
   records: async exclude => (await api("/tracker/records" + (exclude ? "?exclude=" + encodeURIComponent(exclude) : ""))).exercises,
   saveRecords: async () => {},
+  settings: async () => (await api("/tracker/settings")).settings,
+  saveSettings: o => post("/tracker/settings", o),
 };
 
 const pick = async () => (await mode) ? postgres : firestore;
@@ -134,4 +137,6 @@ window.__store = {
   create: async (docId, doc) => (await pick()).create(docId, doc),
   records: async exclude => (await pick()).records(exclude),
   saveRecords: async records => (await pick()).saveRecords(records),
+  settings: async () => (await mode) ? postgres.settings() : null,
+  saveSettings: async o => (await mode) ? postgres.saveSettings(o) : null,
 };

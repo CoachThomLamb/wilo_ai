@@ -480,6 +480,27 @@ def _pg_workouts(conn, uid, doc_id=None):
 TRACKER = training.Who('user', 'tracker')
 
 
+# The tracker's settings (#274), in app.users.settings. Only these keys, each with its check.
+SETTINGS = {'restSeconds': lambda v: isinstance(v, int) and not isinstance(v, bool) and 0 <= v <= 600}
+
+
+def settings(conn, uid):
+    row = conn.execute('SELECT settings FROM app.users WHERE uid = %s', [uid]).fetchone()
+    return (row and row[0]) or {}
+
+
+def update_settings(conn, uid, new):
+    """Merge new settings in (the tracker's ⋯ menu, or Thom for a client). {"ok", "settings"} or {"ok": False, "errors"}."""
+    bad = [k for k, v in new.items() if k not in SETTINGS or not SETTINGS[k](v)]
+    if bad or not new:
+        return {'ok': False, 'errors': [f'bad setting: {k}' for k in bad] or ['nothing to set']}
+    from psycopg.types.json import Jsonb
+    row = conn.execute('INSERT INTO app.users (uid, settings) VALUES (%s, %s) ON CONFLICT (uid) DO UPDATE '
+                       'SET settings = app.users.settings || EXCLUDED.settings RETURNING settings',
+                       [uid, Jsonb(new)]).fetchone()
+    return {'ok': True, 'settings': row[0]}
+
+
 def tracker_workouts(conn, uid):
     """Every workout of the user as [{docId, ...doc}], in three queries."""
     return [{'docId': k, **d} for k, d in _pg_workouts(conn, uid).items()]
