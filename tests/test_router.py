@@ -1,0 +1,102 @@
+"""Tests for wilo/router.py (#255): the rules, name matching, and the classifier's answers checked like a rule's.
+No network: the classifier is a stub.
+
+    .venv/bin/python -m unittest tests.test_router
+"""
+import unittest
+from datetime import date
+
+from wilo import router
+
+TODAY = date(2026, 12, 12)   # a Saturday
+SETS = [{'lbs': 135, 'reps': 5}, {'lbs': 135, 'reps': 5}, {'lbs': 135, 'reps': 5}]
+W = {'docId': 'd1', 'name': 'Upper', 'assignedFor': '2026-12-12', 'exercises': [
+    {'exId': 'x1', 'name': 'Bench press', 'sets': SETS},
+    {'exId': 'x2', 'name': 'Seated rows', 'sets': 3},
+    {'exId': 'x3', 'name': 'Meadows rows', 'sets': 3},
+    {'exId': 'x4', 'name': 'Face pulls', 'sets': [{'lbs': 30, 'reps': 15}] * 2},
+    {'exId': 'x5', 'name': 'Barbell curls', 'sets': 3},
+]}
+
+
+def ops(text, classify=None):
+    p = router.route(text, W, TODAY, classify)
+    return p and p['ops']
+
+
+class Rules(unittest.TestCase):
+    def test_remove(self):
+        self.assertEqual(ops('Drop seated rows.'), [{'op': 'remove', 'exId': 'x2'}])
+        self.assertEqual(ops('take the face pulls out please'), [{'op': 'remove', 'exId': 'x4'}])
+
+    def test_weight(self):
+        got = ops('change bench weight to 145')
+        self.assertEqual([s['lbs'] for s in got[0]['fields']['sets']], [145, 145, 145])
+        self.assertEqual([s['reps'] for s in got[0]['fields']['sets']], [5, 5, 5], 'reps stay')
+        self.assertEqual(ops('face pulls at 35 lbs')[0]['fields']['sets'][0], {'lbs': 35, 'reps': 15})
+
+    def test_sets(self):
+        self.assertEqual(len(ops('add a set to face pulls')[0]['fields']['sets']), 3)
+        self.assertEqual(len(ops('add two sets to bench')[0]['fields']['sets']), 5)
+        self.assertEqual(len(ops('drop a set from bench press')[0]['fields']['sets']), 2)
+
+    def test_replace(self):
+        got = ops('swap barbell curls for hammer curls')
+        self.assertEqual(got[0]['op'], 'replace')
+        self.assertEqual(got[0]['exercise']['name'], 'Hammer curls')
+        self.assertIsNone(ops('change bench to 12 reps each'), 'not a new exercise: the coach')
+
+    def test_move(self):
+        self.assertEqual(ops('move face pulls after seated rows'), [{'op': 'move', 'exId': 'x4', 'to': 2}])
+        self.assertEqual(ops('put curls first'), [{'op': 'move', 'exId': 'x5', 'to': 0}])
+        self.assertIsNone(ops('move bench first'), 'already first')
+
+    def test_reschedule(self):
+        self.assertEqual(ops('move this workout to monday'), [{'op': 'workout', 'assignedFor': '2026-12-14'}])
+        self.assertEqual(ops('push it to tomorrow'), [{'op': 'workout', 'assignedFor': '2026-12-13'}])
+
+    def test_names(self):
+        self.assertIsNone(ops('drop rows'), 'two exercises are rows: ask, not guess')
+        self.assertIsNone(ops('drop squats'), 'not in the workout')
+        self.assertIsNone(ops('remove step four from bench press'), 'more words than the name')
+        self.assertEqual(ops('drop meadow row'), [{'op': 'remove', 'exId': 'x3'}])
+
+    def test_to_claude(self):
+        for text in ('drop seated rows and add a set to bench', 'should I drop seated rows?', 'yes',
+                     'I did 3 sets of curls at 25', 'bench felt heavy. drop seated rows'):
+            self.assertIsNone(ops(text), text)
+
+    def test_say(self):
+        self.assertEqual(router.route('drop seated rows', W, TODAY)['say'], 'Drop Seated rows?')
+
+
+class Classifier(unittest.TestCase):
+    def stub(self, **answer):
+        base = {'intent': 'none', 'exercise': '', 'other': '', 'number': 0, 'day': ''}
+        return lambda text, workout, today: {**base, **answer}
+
+    def test_rules_first(self):
+        def boom(*a):
+            raise AssertionError('classifier called')
+        self.assertEqual(ops('drop seated rows', boom), [{'op': 'remove', 'exId': 'x2'}])
+
+    def test_answer_is_checked(self):
+        self.assertEqual(ops('lose the meadows rose', self.stub(intent='remove', exercise='Meadows rows')),
+                         [{'op': 'remove', 'exId': 'x3'}])
+        self.assertIsNone(ops('lose the squats', self.stub(intent='remove', exercise='Squats')), 'not listed')
+        self.assertIsNone(ops('whatever', self.stub(intent='weight', exercise='Bench press', number=0)))
+        self.assertIsNone(ops('next month', self.stub(intent='reschedule', day='2027-02-01')), 'too far out')
+
+    def test_failure_goes_to_claude(self):
+        def down(*a):
+            raise RuntimeError('API down')
+        self.assertIsNone(ops('get rid of the meadows rose', down))
+
+    def test_rule_name(self):
+        p = router.route('ditch the meadow rose thing', W, TODAY,
+                         self.stub(intent='remove', exercise='Meadows rows'))
+        self.assertEqual(p['rule'], 'classifier:remove')
+
+
+if __name__ == '__main__':
+    unittest.main()
