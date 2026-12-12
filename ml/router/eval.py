@@ -1,8 +1,9 @@
 """Score the router (#255) against what Claude actually did on the logged messages (ml/router/cases.jsonl).
 
     .venv/bin/python ml/router/eval.py                 # rules only, free
-    .venv/bin/python ml/router/eval.py --classifier    # + Haiku on what the rules pass (ANTHROPIC_API_KEY,
-                                                       or ~/.config/wilo/anthropic_key)
+    .venv/bin/python ml/router/eval.py --classifier jev     # + Jev on what the rules pass (TYPESAFE_API_KEY,
+                                                            or ~/.config/wilo/typesafe_key)
+    .venv/bin/python ml/router/eval.py --classifier haiku   # or Haiku (ANTHROPIC_API_KEY or .../anthropic_key)
 
 A proposal is right when it is the change Claude wrote (same op, same exercise, same number); "partial" when
 Claude also made other changes in that turn; "wrong" otherwise. On turns where Claude changed nothing, any
@@ -64,15 +65,19 @@ def verdict(prop, label):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--classifier', action='store_true')
+    ap.add_argument('--classifier', choices=['jev', 'haiku'], help='after the rules (default: rules only)')
     ap.add_argument('--show', type=int, default=40, help='how many misses/wrongs to print')
     a = ap.parse_args()
     classify = None
     if a.classifier:
-        import anthropic
         import os
-        key = os.environ.get('ANTHROPIC_API_KEY') or (Path.home() / '.config/wilo/anthropic_key').read_text().strip()
-        classify = router.haiku_classifier(anthropic.Anthropic(api_key=key))
+        if a.classifier == 'jev':
+            key = os.environ.get('TYPESAFE_API_KEY') or (Path.home() / '.config/wilo/typesafe_key').read_text().strip()
+            classify = router.jev_classifier(key)
+        else:
+            import anthropic
+            key = os.environ.get('ANTHROPIC_API_KEY') or (Path.home() / '.config/wilo/anthropic_key').read_text().strip()
+            classify = router.haiku_classifier(anthropic.Anthropic(api_key=key))
     cases = [json.loads(l) for l in open(HERE / 'cases.jsonl')]
     tally, rows, cost_tokens = Counter(), [], Counter()
     t0 = time.time()
@@ -91,6 +96,7 @@ def main():
         def counted(text, workout, day):
             out = classify(text, workout, day)
             meta.update(out)
+            meta['_jev'] = out.get('_jev')
             for k, v in (out.get('_usage') or {}).items():
                 if isinstance(v, int):
                     cost_tokens[k] += v
@@ -100,7 +106,7 @@ def main():
         tally[('change: ' if change else 'other: ') + v] += 1
         rows.append({'id': c['id'], 'text': c['text'], 'verdict': v, 'proposal': prop, 'label': c['label'],
                      'classifier': {k: x for k, x in meta.items() if k != '_usage'} or None})
-    out = HERE / 'results' / f"{'classifier' if a.classifier else 'rules'}-{datetime.now():%Y%m%d-%H%M}.jsonl"
+    out = HERE / 'results' / f"{a.classifier or 'rules'}-{datetime.now():%Y%m%d-%H%M}.jsonl"
     out.parent.mkdir(exist_ok=True)
     out.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows))
     for k in sorted(tally):

@@ -3,6 +3,7 @@ No network: the classifier is a stub.
 
     .venv/bin/python -m unittest tests.test_router
 """
+import json
 import unittest
 from datetime import date
 
@@ -100,3 +101,54 @@ class Classifier(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class Jev(unittest.TestCase):
+    """jev_classifier against a stand-in for TypeSafe's API (no network)."""
+
+    def client(self, one=0.9, intent=('remove', 0.9), exercise=('Meadows rows', 0.9), other=('Bench press', 0.9),
+               day=('Monday', 0.9)):
+        import httpx
+        self.sent = []
+
+        def answer(request):
+            self.sent.append(json.loads(request.content))
+            choice = lambda c: {'type': 'choice', 'choice': c[0], 'confidence': c[1], 'probabilities': {}}
+            return httpx.Response(200, json={'model': 'jev-1.14.0', 'usage': {'input_tokens': 300},
+                                             'answers': {'one_change': {'type': 'noul', 'noul': one},
+                                                         'intent': choice(intent), 'exercise': choice(exercise),
+                                                         'other': choice(other), 'day': choice(day)}})
+        return router.jev_classifier('test-key', httpx.Client(transport=httpx.MockTransport(answer)))
+
+    def test_remove(self):
+        self.assertEqual(ops('get rid of the meadows rose', self.client()), [{'op': 'remove', 'exId': 'x3'}])
+        q = self.sent[0]
+        self.assertEqual(q['model'], 'jev-1.14.0')
+        self.assertIn('Meadows rows', q['questions']['exercise']['criteria'])
+        self.assertEqual(q['state']['message'], 'get rid of the meadows rose')
+
+    def test_unsure_goes_to_claude(self):
+        self.assertIsNone(ops('get rid of the meadows rose', self.client(one=0.4)))
+        self.assertIsNone(ops('get rid of the meadows rose', self.client(exercise=('Meadows rows', 0.3))))
+
+    def test_numbers_from_the_text(self):
+        got = ops('bump up the bench presses to 155 lbs ok', self.client(intent=('weight', 0.9),
+                                                                         exercise=('Bench press', 0.9)))
+        self.assertEqual({s['lbs'] for s in got[0]['fields']['sets']}, {155})
+        self.assertIsNone(ops('bench 135 then 155 ok', self.client(intent=('weight', 0.9),
+                                                                   exercise=('Bench press', 0.9))))
+
+    def test_swap_name_from_the_text(self):
+        got = ops('could we do the curls with hammer curls', self.client(intent=('replace', 0.9),
+                                                                         exercise=('Barbell curls', 0.9)))
+        self.assertEqual(got[0]['exercise']['name'], 'Hammer curls')
+
+    def test_reschedule(self):
+        self.assertEqual(ops('lets shift it all over to monday', self.client(intent=('reschedule', 0.9))),
+                         [{'op': 'workout', 'assignedFor': '2026-12-14'}])
+
+    def test_api_error_goes_to_claude(self):
+        import httpx
+        down = router.jev_classifier('k', httpx.Client(transport=httpx.MockTransport(
+            lambda r: httpx.Response(529, json={'detail': 'overloaded'}))))
+        self.assertIsNone(ops('get rid of the meadows rose', down))

@@ -2,8 +2,9 @@
 becomes that change, worked out in Python, shown as a chip; the tap makes it (#254). Anything else goes to Claude.
 
     route(text, workout, today)                   rules only: regular patterns ("drop seated rows")
-    route(text, workout, today, classify=haiku)   then a small model for the messy ones; Python still checks
-                                                  every name and number against the workout
+    route(text, workout, today, classify=jev)     then a classifier for the messy ones (jev_classifier, or
+                                                  haiku_classifier); Python still checks every name and
+                                                  number against the workout
 
 A proposal: {"ops": [...change_workout ops...], "say": "Drop Seated rows?", "rule": "remove", "meta": {...}}.
 None means "not sure": the message goes to Claude as today. A miss costs a fraction of a cent, a wrong
@@ -251,6 +252,95 @@ def haiku_classifier(client):
     return classify
 
 
+JEV = os.environ.get('WILO_JEV_MODEL', 'jev-1.14.0')   # pinned: thresholds are tuned to a version
+JEV_URL = 'https://api.typesafe.ai/v1/systemone'
+SURE = 0.6   # below this a Jev answer goes to Claude
+INTENT_CRITERIA = {
+    'remove': 'Take one exercise out of the workout',
+    'replace': 'Swap one exercise for a different exercise',
+    'weight': 'Set the weight of one exercise',
+    'add_sets': 'Add sets to one exercise',
+    'drop_sets': 'Take sets off one exercise',
+    'move_after': 'Move one exercise to right after another exercise',
+    'move_before': 'Move one exercise to right before another exercise',
+    'move_to': 'Move one exercise to a numbered position (first, second, last ...)',
+    'reschedule': 'Move the whole workout to another day',
+}
+SWAP_TO = re.compile(r'\b(?:to|for|with|into)\s+(?:an?\s+|the\s+|some\s+)?([a-z][\w’\'\- ]{2,40}?)\s*[.!]*$', re.I)
+NUMBER = re.compile(r'(\d+(?:\.\d+)?)')
+WORD_NUMBERS = {'one': 1, 'a': 1, 'another': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5}
+
+
+def jev_classifier(key, http=None):
+    """A classify(text, workout, today) → intent dict from one Jev call (TypeSafe, ~0.002¢). Jev only picks
+    labels: which change, which listed exercise, which day or position. Numbers and a swap's new name come from
+    the text in Python, since Jev doesn't read numbers or write names (docs.typesafe.ai/model-jaggedness)."""
+    import httpx
+    http = http or httpx.Client(timeout=5)
+
+    def classify(text, workout, today):
+        names = {}
+        for e in workout['exercises']:
+            names.setdefault(e['name'], e)   # option keys must be unique
+        listed = list(names)
+        days = {d.capitalize(): d for d in DAYS}
+        questions = {
+            'one_change': {'type': 'noul', 'instructions': 'Does the message ask for exactly one edit to the '
+                           'workout, clearly enough to make without asking anything back?',
+                           'criteria': {'true': 'One clear edit: remove, swap, set a weight, add or drop sets, move '
+                                                'an exercise, or move the workout to another day',
+                                        'false': 'A question, a report of what was done, a yes/no reply, two or '
+                                                 'more edits, or anything else'}},
+            'intent': {'type': 'choice', 'instructions': 'Which edit does the message ask for?',
+                       'criteria': INTENT_CRITERIA},
+            'exercise': {'type': 'choice', 'instructions': 'Which listed exercise is the edit about? Names may be '
+                         'misspelled or garbled by dictation.', 'criteria': {n: None for n in listed}},
+            'other': {'type': 'choice', 'instructions': 'If the exercise moves next to another listed exercise, '
+                      'which one?', 'criteria': {n: None for n in listed}},
+            'day': {'type': 'choice', 'instructions': f'If the workout moves to another day, which day? '
+                    f'Today is {today:%A}.', 'criteria': {'Today': None, 'Tomorrow': None, **{d: None for d in days}}},
+        }
+        state = {'message': text, 'workout': [f"{i + 1}. {n}" for i, n in enumerate(listed)]}
+        r = http.post(JEV_URL, headers={'Authorization': f'Bearer {key}'},
+                      json={'model': JEV, 'state': state, 'questions': questions})
+        r.raise_for_status()
+        body = r.json()
+        a = body['answers']
+        out = {'intent': 'none', 'exercise': '', 'other': '', 'number': 0, 'day': '',
+               '_jev': {k: {x: v for x, v in ans.items() if x != 'probabilities'} for k, ans in a.items()},
+               '_usage': body.get('usage', {})}
+        intent = a['intent']
+        if a['one_change']['noul'] < SURE or intent['confidence'] < SURE:
+            return out
+        out['intent'] = intent['choice']
+        if intent['choice'] != 'reschedule':
+            if a['exercise']['confidence'] < SURE:
+                return {**out, 'intent': 'none'}
+            out['exercise'] = a['exercise']['choice']
+        if intent['choice'] in ('move_after', 'move_before'):
+            out['other'] = a['other']['choice'] if a['other']['confidence'] >= SURE else ''
+        if intent['choice'] == 'replace':
+            m = SWAP_TO.search(text)
+            out['other'] = m.group(1) if m else ''
+        if intent['choice'] == 'reschedule' and a['day']['confidence'] >= SURE:
+            d = _day(a['day']['choice'], today)
+            out['day'] = d.isoformat() if d else ''
+        nums = [float(x) for x in NUMBER.findall(text)]
+        words = [WORD_NUMBERS[w] for w in re.findall(r'[a-z]+', text.lower()) if w in WORD_NUMBERS]
+        if intent['choice'] == 'weight':
+            out['number'] = nums[-1] if len(nums) == 1 else 0   # two numbers: which one? the coach
+        elif intent['choice'] in ('add_sets', 'drop_sets'):
+            out['number'] = (nums or words or [1])[0]
+        elif intent['choice'] == 'move_to':
+            pos = re.search(r'\b(first|second|third|fourth|fifth|last|end)\b', text, re.I)
+            order = ['first', 'second', 'third', 'fourth', 'fifth']
+            if pos:
+                p = pos.group(1).lower()
+                out['number'] = len(workout['exercises']) if p in ('last', 'end') else order.index(p) + 1
+        return out
+    return classify
+
+
 def from_intent(c, workout, today):
     """The classifier's answer → a proposal, checked like a rule's: names must match, numbers must fit."""
     w, kind = workout, c.get('intent')
@@ -278,7 +368,7 @@ def from_intent(c, workout, today):
     if kind in ('move_after', 'move_before'):
         other = match(c.get('other', ''), w['exercises'])
         return move_next_to(w, ex, other, kind == 'move_after') if other else None
-    if kind == 'move_to' and float(n).is_integer() and n >= 1:
+    if kind == 'move_to' and n and float(n).is_integer() and n >= 1:
         return move(w, ex, int(n) - 1, f'to number {int(n)}')
     return None
 
