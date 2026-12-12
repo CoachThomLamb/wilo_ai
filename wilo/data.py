@@ -34,11 +34,9 @@ if set, overrides the key path in the config. WILO_DATABASE_URL, if set, points 
 
 import argparse
 import copy
-import hashlib
 import json
 import os
 import re
-import secrets
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -588,70 +586,6 @@ def _pg_save_sets(conn, ex_id, sets, timed, key, hevy):
             training.write(conn, TRACKER, 'set', workout_exercise_id=ex_id, position=i, tags=tags, **f)
     for r in rows[len(sets):]:
         training.write(conn, TRACKER, 'set', r['id'], lbs=None, reps=None, seconds=None, tags={}, done=False)
-
-
-# ---- the iPhone Shortcut (#276, wilo/tracker_api.py) -------------------------------
-# A Shortcut can't sign in with Google, so it sends a long-lived key ("wilo_..."). Only its sha256 is stored; one key
-# per user. The key only ever reaches that user's own workouts.
-
-def _key_hash(key):
-    return hashlib.sha256(key.encode()).hexdigest()
-
-
-def new_shortcut_key(conn, uid, now):
-    """A new key for the user's Shortcut, replacing any old one. Returned once; only its hash is kept."""
-    key = 'wilo_' + secrets.token_urlsafe(32)
-    with conn.transaction():
-        conn.execute('INSERT INTO app.users (uid) VALUES (%s) ON CONFLICT DO NOTHING', [uid])
-        conn.execute('DELETE FROM app.shortcut_tokens WHERE uid = %s', [uid])
-        conn.execute('INSERT INTO app.shortcut_tokens (token_hash, uid, created_at) VALUES (%s, %s, %s)',
-                     [_key_hash(key), uid, now])
-    return key
-
-
-def shortcut_uid(conn, key, now):
-    """Whose key this is (and note it was used), or None."""
-    if not isinstance(key, str) or not key.startswith('wilo_'):
-        return None
-    row = conn.execute('UPDATE app.shortcut_tokens SET last_used_at = %s WHERE token_hash = %s RETURNING uid',
-                       [now, _key_hash(key)]).fetchone()
-    return row and row[0]
-
-
-def _set_text(name, s, timed):
-    n, lbs = s.get('reps'), s.get('lbs')
-    amount = f'{n}s' if timed else (f'{lbs}×{n}' if lbs not in (None, '', 0, '0') else f'{n} reps')
-    return f'{name} {amount}'
-
-
-def next_set(conn, uid, today, now, write):
-    """The Shortcut: today's workout (in progress before planned), its first set not done, in order. With write, that
-    set is checked as it stands (the planned numbers, or what the tracker put in it) through save_log, so the open
-    tracker updates live. Returns {"text": what the Shortcut shows or says}."""
-    docs = [{'docId': k, **d} for k, d in _pg_workouts(conn, uid).items()
-            if d.get('assignedFor') == today and d.get('status') in ('in progress', 'planned')]
-    if not docs:
-        return {'text': 'No workout today'}
-    w = sorted(docs, key=lambda d: d['status'] != 'in progress')[0]
-    log = copy.deepcopy(w.get('log') or [])
-    have = {x.get('exId') for x in log}
-    log += [copy.deepcopy(x) for x in w.get('exercises', []) if x.get('exId') not in have]  # planned, not yet logged
-    todo = [(x, i) for x in log if not x.get('removed') for i, s in enumerate(x.get('sets') or []) if not s.get('done')]
-    if not todo:
-        return {'text': 'Workout done: every set is checked'}
-
-    def line(x, i):
-        return f"{_set_text(x['name'], x['sets'][i], x.get('timed'))} (set {i + 1}/{len(x['sets'])})"
-
-    x, i = todo[0]
-    if not write:
-        return {'text': 'Next: ' + line(x, i)}
-    x['sets'][i]['done'] = True
-    out = save_log(conn, uid, w['docId'], {'status': 'in progress', 'log': log}, now)
-    if not out['ok']:
-        return {'text': "Couldn't log it: " + out['error']}
-    after = ('. Next: ' + line(*todo[1])) if len(todo) > 1 else '. That was the last set: finish the workout in Wilo'
-    return {'text': '✓ ' + line(x, i) + after}
 
 
 # ---- reading ---------------------------------------------------------------
