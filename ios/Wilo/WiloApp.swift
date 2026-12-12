@@ -21,6 +21,8 @@ struct WiloApp: App {
         AdjustSetIntent.handler = { exId, set, field, steps in
             await tracker.adjustFromLockScreen(exId: exId, set: set, field: field, steps: steps)
         }
+        WhatsNextIntent.handler = { Spoken.next(tracker) }
+        LogSetIntent.handler = { await Spoken.logged(tracker) }
     }
 
     var body: some Scene {
