@@ -562,14 +562,13 @@ def _mentioned(name, text, every=False):
         return True
     said = _words(text)
     norm = _norm(name).split()
-    single = [w for w in norm if len(w) >= 4 and w not in GENERIC] or [w for w in norm if len(w) >= 3]
-    pairs = [a + b for a, b in zip(norm, norm[1:])]
+    single = [w for w in norm if len(w) >= 4 and (every or w not in GENERIC)] or [w for w in norm if len(w) >= 3]
     heard = lambda w, r=0.75: any(w == x or (len(w) >= 4 and w[0] == x[0] and difflib.SequenceMatcher(
         None, w, x).ratio() >= r) for x in said)
-    pair = any(heard(p, 0.9) for p in pairs)   # a run-together pair ("pushdown" for "push downs")
+    paired = {w for a, b in zip(norm, norm[1:]) if heard(a + b, 0.9) for w in (a, b)}   # "pushdown": "push downs"
     if every:
-        return bool(single) and (all(heard(w) for w in single) or pair)
-    return pair or any(heard(w) for w in single)
+        return bool(single) and all(w in paired or heard(w) for w in single)
+    return bool(paired) or any(heard(w) for w in single)
 
 
 def named(text, exercises):
@@ -619,8 +618,8 @@ def from_intent(c, workout, today, text=''):
             return None
     n = c.get('number') or 0
     if kind == 'remove':
-        if re.search(r'\b(?:sets?|steps?)\b', text, re.I):
-            return None   # "remove set 4 from X" is about a set, not X
+        if re.search(r'\b(?:sets?|steps?|columns?|fields?)\b|\bnon-', text, re.I):
+            return None   # "remove set 4 from X", "that column shouldn't be there", "the non-deadlift workout"
         return remove(w, ex)
     if kind == 'replace':
         out = replace(w, ex, c.get('other', ''))
@@ -629,6 +628,8 @@ def from_intent(c, workout, today, text=''):
             out['ops'][0]['exercise']['sets'] = _build_sets(out['ops'][0]['exercise']['sets'], sc)
         return out
     if kind == 'weight':
+        if re.search(r'\bkeep\b', text, re.I):
+            return None   # "keep X at 25": as it is
         if n > 0:
             return weight(w, ex, n)
         sc = scheme_of(text)
@@ -645,6 +646,9 @@ def from_intent(c, workout, today, text=''):
             return None
         return log(w, ex, scheme_of(text))
     if kind in ('add_sets', 'drop_sets'):
+        of = re.search(rf"\bsets?\s+of\s+(?:the\s+)?(?P<n>[a-z][\w’'\- ]+?){STOP}", text, re.I)
+        if of and not _mentioned(ex['name'], of['n']):   # "add 3 sets of sword raises before rows": a new one
+            return add(w, text) if kind == 'add_sets' else None
         n = int(n) if float(n).is_integer() and n >= 1 else 1
         return (add_sets if kind == 'add_sets' else drop_sets)(w, ex, n)
     if kind in ('move_after', 'move_before'):
