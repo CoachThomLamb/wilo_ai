@@ -222,7 +222,7 @@ def main():
             ref_tokens.update(ref)
             if i % 50 == 0 or i == len(cases):
                 print(f'  {i}/{len(cases)} messages ({time.time() - t0:.0f}s)', flush=True)
-    out = HERE / 'results' / f"{a.classifier or 'rules'}-{datetime.now():%Y%m%d-%H%M}.jsonl"
+    out = HERE / 'results' / f"{a.classifier or 'rules'}-{datetime.now():%Y%m%d-%H%M%S}.jsonl"
     out.parent.mkdir(exist_ok=True)
     out.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows))
     for k in sorted(tally):

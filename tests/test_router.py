@@ -129,8 +129,14 @@ class Jev(unittest.TestCase):
 
     def test_unsure_goes_to_claude(self):
         self.assertIsNone(ops('get rid of the meadows rose', self.client(intent=('remove', 0.2))))
-        self.assertIsNone(ops('get rid of the meadows rose', self.client(exercise=('Meadows rows', 0.2))))
+        self.assertIsNone(ops('get rid of the rows', self.client(exercise=('Meadows rows', 0.2))), 'two rows')
         self.assertIsNone(ops('get rid of the meadows rose', self.client(intent=('other', 0.9))))
+
+    def test_unsure_exercise_read_from_the_text(self):
+        self.assertEqual(ops('get rid of the meadows rose', self.client(exercise=('Meadows rows', 0.2))),
+                         [{'op': 'remove', 'exId': 'x3'}])
+        self.assertEqual(ops('get rid of the meadows rose', self.client(exercise=('Bench press', 0.9))),
+                         [{'op': 'remove', 'exId': 'x3'}], "Jev's pick isn't in the text: Python's is")
 
     def test_exercise_must_be_named(self):
         self.assertIsNone(ops('drop the bonus one', self.client(exercise=('Face pulls', 0.9))))

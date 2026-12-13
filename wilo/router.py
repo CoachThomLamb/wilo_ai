@@ -84,10 +84,18 @@ def remove(w, ex):
     return {'ops': [{'op': 'remove', 'exId': ex['exId']}], 'say': f"Drop {ex['name']}?"}
 
 
+def _same_name(a, b):
+    """"curls" for "Barbell curls": the new name says nothing the old one doesn't. "Barbell bench press" for
+    "Dumbbell bench press" is a real swap."""
+    a, b = _norm(a).split(), _norm(b).split()
+    return not a or set(a) <= set(b)
+
+
 def replace(w, ex, new_name):
     new_name = new_name.strip().rstrip('.!')
-    if (not new_name or match(new_name, [ex]) or len(new_name) > 60
-            or re.search(r'\d|\b(reps?|sets?|lbs?|pounds|seconds|each|side)\b', new_name, re.I)):
+    if (not new_name or _same_name(new_name, ex['name']) or len(new_name) > 60
+            or re.search(r'\d|\b(reps?|sets?|lbs?|pounds|seconds|each|side|like|just|those|them|it|instead)\b',
+                         new_name, re.I) or len(new_name.split()[-1]) < 3):
         return None
     sets = [{'lbs': '', 'reps': s.get('reps', 10), **({'custom': s['custom']} if s.get('custom') else {})}
             for s in _sets(ex)] or [{'lbs': '', 'reps': 10}] * 3
@@ -274,7 +282,7 @@ INTENT_CRITERIA = {
 WORD_NUMBERS = {'one': 1, 'a': 1, 'another': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5, 'six': 6}
 NUM = r'\d+(?:\.\d+)?'
 NUMBER = re.compile(rf'({NUM})')
-STOP = r'(?=\s*(?:\d|x\b|@|\b(?:with|at|for|after|before|between|in between|into|put|on each|each|please)\b|[,.:;!?]|$))'
+STOP = r'(?=\s*(?:\d|(?<![a-z])x\b|@|\b(?:with|at|for|after|before|between|in between|into|put|on each|each|please)\b|[,.:;!?]|$))'
 SWAP_TO = re.compile(rf"\b(?:to|for|with|into)\s+(?:an?\s+|the\s+|some\s+)?(?P<n>[a-z][\w’'\- ]{{2,40}}?){STOP}", re.I)
 ADD_NAME = re.compile(rf"\badd(?:ing)?:?\s+(?:in\s+)?(?:an?\s+|some\s+|the\s+|a couple(?: of)?\s+|(?:\d+|one|two|three|four)\s+)?"
                       rf"(?:(?:more|extra|new)\s+)?(?:sets?\s+of\s+)?(?:planned\s+)?(?P<n>[a-z][a-z’'\- ]{{2,40}}?){STOP}", re.I)
@@ -464,16 +472,44 @@ def _fill(out, a, text, workout, today):
     return out
 
 
-GENERIC = {'barbell', 'dumbbell', 'cable', 'machine', 'seated', 'standing', 'single', 'with', 'band', 'warm'}
+GENERIC = {'barbell', 'dumbbell', 'cable', 'machine', 'seated', 'standing', 'single', 'with', 'band', 'warm',
+           'warmup'}
+
+
+def _words(s):
+    """A name's or a message's words, plus each pair run together ("push downs" → "pushdown")."""
+    w = _norm(s).split()
+    return w + [a + b for a, b in zip(w, w[1:])]
 
 
 def _mentioned(name, text):
-    """Is the exercise named in the message (allowing typos and dictation)? Jev always picks one; this checks it."""
+    """Is the exercise named in the message (allowing typos and dictation)? Jev always picks one; this checks it.
+    A word counts when it's 4+ letters and says something ("seated" alone doesn't); a name of only such words
+    ("Seated row") falls back to all of its words of 3+ letters."""
     if not text:
         return True
-    said = _norm(text).split()
-    return any(difflib.SequenceMatcher(None, w, x).ratio() >= 0.75
-               for w in _norm(name).split() if len(w) >= 4 and w not in GENERIC for x in said)
+    said = _words(text)
+    words = [w for w in _words(name) if len(w) >= 4 and w not in GENERIC]
+    if not words:
+        words = [w for w in _norm(name).split() if len(w) >= 3]
+    return any(w == x or (len(w) >= 4 and w[0] == x[0] and difflib.SequenceMatcher(None, w, x).ratio() >= 0.75)
+               for w in words for x in said)
+
+
+def named(text, exercises):
+    """The one listed exercise the message names, read by Python: every run of 1-4 words is matched against the
+    list; None unless exactly one exercise matches well. For when Jev's pick isn't in the text."""
+    words = re.findall(r"[\w’'\-]+", text)
+    hits = {}
+    for n in (4, 3, 2, 1):
+        for i in range(len(words) - n + 1):
+            phrase = ' '.join(words[i:i + n])
+            if len(_norm(phrase)) < 4:
+                continue
+            ex = match(phrase, exercises)
+            if ex:
+                hits.setdefault(ex['exId'], ex)
+    return next(iter(hits.values())) if len(hits) == 1 else None
 
 
 def from_intent(c, workout, today, text=''):
@@ -497,7 +533,11 @@ def from_intent(c, workout, today, text=''):
         return lookup(w, c, text)
     ex = match(c.get('exercise', ''), w['exercises'])
     if not ex or not _mentioned(ex['name'], text):
-        return None
+        # Jev picked one the message doesn't name: Python reads it, except for a report of sets done ("log"),
+        # which often names exercises that aren't in the workout
+        ex = named(text, w['exercises']) if text and kind != 'log' else None
+        if not ex:
+            return None
     n = c.get('number') or 0
     if kind == 'remove':
         return remove(w, ex)
