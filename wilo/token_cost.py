@@ -2,8 +2,10 @@
 token report (scripts/token-cost/usage_report.py). Update PRICES if Anthropic's change."""
 
 # $ per million tokens: input, output, cache read, cache write 5 min (1.25x input), cache write 1 hour (2x input)
-PRICES = {'claude-sonnet-5-5': (2.00, 10.00, 0.20, 2.50, 4.00),
-          'claude-opus-5-5': (4.00, 20.00, 0.20, 5.00, 8.00)}
+# (platform.claude.com/docs/en/about-claude/pricing, 2026-12-13: cache reads are 0.05x input)
+PRICES = {'claude-sonnet-5-5': (2.00, 10.00, 0.10, 2.50, 4.00),
+          'claude-opus-5-5': (4.00, 20.00, 0.20, 5.00, 8.00),
+          'claude-haiku-5-5': (0.10, 0.50, 0.01, 0.125, 0.20)}
 
 
 def tokens(u):
