@@ -422,39 +422,46 @@ def jev_classifier(key, http=None):
         out = {'intent': sure('intent') or 'none', 'exercise': sure('exercise'), 'other': '', 'number': 0, 'day': '',
                '_jev': {k: {x: v for x, v in ans.items() if x != 'probabilities'} for k, ans in a.items()},
                '_usage': body.get('usage', {})}
-        kind = out['intent']
-        if kind == 'other':
-            out['intent'] = 'none'
-        if kind in ('move_after', 'move_before'):
-            out['other'] = sure('other')
-        if kind == 'replace':
-            m = SWAP_TO.search(text)
-            out['other'] = m['n'] if m else ''
-        if kind == 'reschedule' and sure('day') and a['day']['choice'].lower()[:3] in text.lower():
-            d = _day(a['day']['choice'], today)
-            out['day'] = d.isoformat() if d else ''
-        nums = [float(x) for x in NUMBER.findall(text)]
-        words = [WORD_NUMBERS[w] for w in re.findall(r'[a-z]+', text.lower()) if w in WORD_NUMBERS]
-        if kind == 'weight':
-            out['number'] = nums[-1] if len(nums) == 1 else 0
-        elif kind in ('add_sets', 'drop_sets'):
-            total = re.search(r'\b(?:only|just)\s+(\d+|one|two|three|four|five)\s+sets?\b', text, re.I)
-            if total and out['exercise']:   # "only 2 sets of X": a total, not how many to drop
-                n = WORD_NUMBERS.get(total.group(1).lower()) or int(total.group(1))
-                have = next((len(_sets(e)) for e in workout['exercises'] if e['name'] == out['exercise']), 0)
-                if n == have or n < 1:
-                    return {**out, 'intent': 'none'}
-                out['intent'], out['number'] = ('add_sets', n - have) if n > have else ('drop_sets', have - n)
-            else:
-                out['number'] = (nums or words or [1])[0]
-        elif kind == 'move_to':
-            pos = re.search(r'\b(first|second|third|fourth|fifth|last|end)\b', text, re.I)
-            order = ['first', 'second', 'third', 'fourth', 'fifth']
-            if pos:
-                p = pos.group(1).lower()
-                out['number'] = len(workout['exercises']) if p in ('last', 'end') else order.index(p) + 1
-        return out
+        out['_raw'] = a   # every option's probability: candidates() builds the runner-up chips from it
+        return _fill(out, a, text, workout, today)
     return classify
+
+
+def _fill(out, a, text, workout, today):
+    """Jev's labels for one intent → the numbers, names and day it needs, read from the text."""
+    sure = lambda q: a[q]['choice'] if a[q]['confidence'] >= SURE else ''
+    kind = out['intent']
+    if kind == 'other':
+        out['intent'] = 'none'
+    if kind in ('move_after', 'move_before'):
+        out['other'] = sure('other')
+    if kind == 'replace':
+        m = SWAP_TO.search(text)
+        out['other'] = m['n'] if m else ''
+    if kind == 'reschedule' and sure('day') and a['day']['choice'].lower()[:3] in text.lower():
+        d = _day(a['day']['choice'], today)
+        out['day'] = d.isoformat() if d else ''
+    nums = [float(x) for x in NUMBER.findall(text)]
+    words = [WORD_NUMBERS[w] for w in re.findall(r'[a-z]+', text.lower()) if w in WORD_NUMBERS]
+    if kind == 'weight':
+        out['number'] = nums[-1] if len(nums) == 1 else 0
+    elif kind in ('add_sets', 'drop_sets'):
+        total = re.search(r'\b(?:only|just)\s+(\d+|one|two|three|four|five)\s+sets?\b', text, re.I)
+        if total and out['exercise']:   # "only 2 sets of X": a total, not how many to drop
+            n = WORD_NUMBERS.get(total.group(1).lower()) or int(total.group(1))
+            have = next((len(_sets(e)) for e in workout['exercises'] if e['name'] == out['exercise']), 0)
+            if n == have or n < 1:
+                return {**out, 'intent': 'none'}
+            out['intent'], out['number'] = ('add_sets', n - have) if n > have else ('drop_sets', have - n)
+        else:
+            out['number'] = (nums or words or [1])[0]
+    elif kind == 'move_to':
+        pos = re.search(r'\b(first|second|third|fourth|fifth|last|end)\b', text, re.I)
+        order = ['first', 'second', 'third', 'fourth', 'fifth']
+        if pos:
+            p = pos.group(1).lower()
+            out['number'] = len(workout['exercises']) if p in ('last', 'end') else order.index(p) + 1
+    return out
 
 
 GENERIC = {'barbell', 'dumbbell', 'cable', 'machine', 'seated', 'standing', 'single', 'with', 'band', 'warm'}
@@ -604,3 +611,63 @@ def route(text, workout, today, classify=None):
         return _one(t, workout, today, classify)
     except Exception:   # the router must never block a message
         return None
+
+
+# ---- top guesses: up to k chips, the user picks one or asks Wilo ----
+
+def _probs(ans):
+    p = ans.get('probabilities')
+    if isinstance(p, dict) and p:
+        return p
+    if isinstance(p, list) and p:
+        return {x.get('choice') or x.get('label'): x.get('probability', x.get('p', 0)) for x in p}
+    return {ans['choice']: ans['confidence']}
+
+
+def candidates(c, workout, today, text, k=3):
+    """Up to k proposals from one Jev answer, likeliest first: Jev's top intents × top exercises, each checked."""
+    a = c.get('_raw')
+    if not a:
+        one = from_intent(c, workout, today, text)
+        return [{**one, 'rule': 'classifier:' + c['intent']}] if one else []
+    pi, pe = _probs(a['intent']), _probs(a['exercise'])
+    combos = []
+    for kind, p1 in sorted(pi.items(), key=lambda kv: -kv[1])[:5]:
+        if kind == 'other':
+            continue
+        exs = [('', 1.0)] if kind in ('reschedule', 'add', 'lookup') else sorted(pe.items(), key=lambda kv: -kv[1])[:3]
+        combos += [(p1 * p2, kind, ex) for ex, p2 in exs]
+    out, seen = [], set()
+    for score, kind, ex in sorted(combos, key=lambda t: -t[0]):
+        cc = _fill({'intent': kind, 'exercise': ex, 'other': '', 'number': 0, 'day': ''}, a, text, workout, today)
+        prop = from_intent(cc, workout, today, text)
+        if not prop:
+            continue
+        key = json.dumps(prop['ops'] or prop.get('read'), sort_keys=True)
+        if key not in seen:
+            seen.add(key)
+            out.append({**prop, 'rule': 'classifier:' + cc['intent'], 'score': round(score, 3)})
+        if len(out) == k:
+            break
+    return out
+
+
+def route_top(text, workout, today, classify, k=3):
+    """Up to k chips for one message (the user taps one, or "Ask Wilo"); [] sends it straight to Claude."""
+    if not workout or not workout.get('exercises') or not text or not text.strip():
+        return []
+    t = ' '.join(text.split())
+    out = rules(t, workout, today)
+    if out:
+        return [out]
+    if len(t) > 300:
+        return []
+    try:
+        parts = parts_of(t)
+        if 1 < len(parts) <= 5:
+            out = _several(parts, workout, today, classify)
+            if out:
+                return [out]
+        return candidates(classify(t, workout, today), workout, today, t, k)
+    except Exception:   # the router must never block a message
+        return []
