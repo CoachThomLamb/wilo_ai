@@ -270,7 +270,7 @@ INTENT_CRITERIA = {
     'move_to': 'Move one exercise to a numbered position (first, second, last ...)',
     'reschedule': 'Move the whole workout to another day',
     'log': 'Report sets already done (weights, reps) so they get recorded',
-    **router_read.CRITERIA,   # lookups: 'lookup', 'last_workout', 'day_workout'
+    **router_read.CRITERIA,   # lookups: lookup, last_workout, day_workout, workout_count
     'other': 'Anything else: advice, planning a workout, a question that needs judgement, a yes/no reply, chat',
 }
 WORD_NUMBERS = {'one': 1, 'a': 1, 'another': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5, 'six': 6}
