@@ -91,7 +91,7 @@ class Classifier(unittest.TestCase):
     def test_failure_goes_to_claude(self):
         def down(*a):
             raise RuntimeError('API down')
-        self.assertIsNone(ops('get rid of the meadows rose', down))
+        self.assertIsNone(ops('id rather skip the meadows rose thing', down))
 
     def test_rule_name(self):
         p = router.route('ditch the meadow rose thing', W, TODAY,
@@ -121,21 +121,21 @@ class Jev(unittest.TestCase):
         return router.jev_classifier('test-key', httpx.Client(transport=httpx.MockTransport(answer)))
 
     def test_remove(self):
-        self.assertEqual(ops('get rid of the meadows rose', self.client()), [{'op': 'remove', 'exId': 'x3'}])
+        self.assertEqual(ops('id rather skip the meadows rose thing', self.client()), [{'op': 'remove', 'exId': 'x3'}])
         q = self.sent[0]
         self.assertEqual(q['model'], 'jev-1.14.0')
         self.assertIn('Meadows rows', q['questions']['exercise']['criteria'])
-        self.assertEqual(q['state']['message'], 'get rid of the meadows rose')
+        self.assertEqual(q['state']['message'], 'id rather skip the meadows rose thing')
 
     def test_unsure_goes_to_claude(self):
-        self.assertIsNone(ops('get rid of the meadows rose', self.client(intent=('remove', 0.2))))
-        self.assertIsNone(ops('get rid of the rows', self.client(exercise=('Meadows rows', 0.2))), 'two rows')
-        self.assertIsNone(ops('get rid of the meadows rose', self.client(intent=('other', 0.9))))
+        self.assertIsNone(ops('id rather skip the meadows rose thing', self.client(intent=('remove', 0.2))))
+        self.assertIsNone(ops('id rather skip the rows thing', self.client(exercise=('Meadows rows', 0.2))), 'two rows')
+        self.assertIsNone(ops('id rather skip the meadows rose thing', self.client(intent=('other', 0.9))))
 
     def test_unsure_exercise_read_from_the_text(self):
-        self.assertEqual(ops('get rid of the meadows rose', self.client(exercise=('Meadows rows', 0.2))),
+        self.assertEqual(ops('id rather skip the meadows rose thing', self.client(exercise=('Meadows rows', 0.2))),
                          [{'op': 'remove', 'exId': 'x3'}])
-        self.assertEqual(ops('get rid of the meadows rose', self.client(exercise=('Bench press', 0.9))),
+        self.assertEqual(ops('id rather skip the meadows rose thing', self.client(exercise=('Bench press', 0.9))),
                          [{'op': 'remove', 'exId': 'x3'}], "Jev's pick isn't in the text: Python's is")
 
     def test_exercise_must_be_named(self):
@@ -193,7 +193,7 @@ class Jev(unittest.TestCase):
         import httpx
         down = router.jev_classifier('k', httpx.Client(transport=httpx.MockTransport(
             lambda r: httpx.Response(529, json={'detail': 'overloaded'}))))
-        self.assertIsNone(ops('get rid of the meadows rose', down))
+        self.assertIsNone(ops('id rather skip the meadows rose thing', down))
 
 
 class Referee(unittest.TestCase):
@@ -201,7 +201,7 @@ class Referee(unittest.TestCase):
         jev = Jev()
         jev.setUp = None
         classify = jev.client(intent=('remove', 0.5), exercise=('Meadows rows', 0.5))
-        picked = router.route_refereed('get rid of the meadows rose', W, TODAY, classify, lambda t, w, chips: chips[0])
+        picked = router.route_refereed('id rather skip the meadows rose thing', W, TODAY, classify, lambda t, w, chips: chips[0])
         self.assertEqual(picked['ops'], [{'op': 'remove', 'exId': 'x3'}])
         self.assertTrue(picked['rule'].endswith('+haiku'))
-        self.assertIsNone(router.route_refereed('get rid of the meadows rose', W, TODAY, classify, lambda *a: None))
+        self.assertIsNone(router.route_refereed('id rather skip the meadows rose thing', W, TODAY, classify, lambda *a: None))

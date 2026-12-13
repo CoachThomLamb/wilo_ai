@@ -133,6 +133,19 @@ def drop_sets(w, ex, n=1):
             'say': f"{word.capitalize()} less on {ex['name']}?"}
 
 
+def drop_set(w, ex, k):
+    """"remove set 4 from calf raise": that one set out, the others as they are."""
+    sets = _sets(ex)
+    k = k.lower()
+    order = ['first', 'second', 'third', 'fourth', 'fifth', 'sixth']
+    i = (len(sets) - 1 if k == 'last' else order.index(k) if k in order else int(k[0]) - 1 if k[0].isdigit()
+         else WORD_NUMBERS[k] - 1)
+    if not 0 <= i < len(sets) or len(sets) < 2:
+        return None
+    return {'ops': [{'op': 'set', 'exId': ex['exId'], 'fields': {'sets': sets[:i] + sets[i + 1:]}}],
+            'say': f"Remove set {i + 1} of {ex['name']}?"}
+
+
 def move(w, ex, to, where):
     exercises = w['exercises']
     if not 0 <= to < len(exercises) or to == _index(ex, exercises):
@@ -158,9 +171,10 @@ def reschedule(w, day):
 # ---- rules: one regular sentence, one change ----
 
 EX = r'(?:the )?(?P<ex>[\w’\'\- ]+?)'
-POLITE = r'(?:\s*(?:please|pls|for me|today|instead))*[.!]*'
+SET_N = r'\d|one|two|three|four|five|six|first|second|third|fourth|fifth|sixth|last|1st|2nd|3rd|4th|5th|6th'
+POLITE = r'(?:,?\s*(?:please|pls|for me|today|instead))*[.!]*'
 RULES = [
-    ('remove', rf'(?:let\'?s |can you |please )?(?:drop|remove|delete|skip|lose|cut|ditch|nix|scrap) {EX}{POLITE}',
+    ('remove', rf'(?:let\'?s |can you |please )?(?:drop|remove|delete|skip|lose|cut|ditch|nix|scrap|get rid of) {EX}{POLITE}',
      lambda w, m, t: _with(m, w, lambda ex: remove(w, ex))),
     ('remove', rf'(?:let\'?s |can you |please )?take {EX} out{POLITE}',
      lambda w, m, t: _with(m, w, lambda ex: remove(w, ex))),
@@ -177,12 +191,23 @@ RULES = [
     ('move', rf'(?:move|put|do) {EX} (?P<rel>after|before) (?:the )?(?P<other>[\w’\'\- ]+?){POLITE}',
      lambda w, m, t: _with(m, w, lambda ex: _with({'ex': m['other']}, w,
                                                   lambda o: move_next_to(w, ex, o, m['rel'] == 'after')))),
+    ('move', rf'(?:move|put|do) {EX} (?:to )?where (?:the )?(?P<other>[\w’\'\- ]+?) (?:is|are|was|were|used to be){POLITE}',
+     lambda w, m, t: _with(m, w, lambda ex: _with({'ex': m['other']}, w, lambda o: _to_where(w, ex, o)))),
+    ('drop_set', rf'(?:let\'?s |can you |please )?(?:drop|remove|delete|take off|get rid of|lose|cut) (?:the )?(?:(?:set|step) (?:number |#)?(?P<k>{SET_N})|(?P<k2>{SET_N}) (?:set|step)) (?:from|of|on|in|off) {EX}{POLITE}',
+     lambda w, m, t: _with(m, w, lambda ex: drop_set(w, ex, m['k'] or m['k2']))),
     ('move', rf'(?:move|put|do) {EX} (?:to )?(?:the )?(?P<pos>first|second|third|fourth|1st|2nd|3rd|4th|last|end|next)(?: one)?{POLITE}',
      lambda w, m, t: _with(m, w, lambda ex: _position(w, ex, m['pos']))),
     ('reschedule', rf'(?:move|push|switch|change|bump) (?:this|it|the workout|this workout|today\'?s workout|today|the session)(?: workout)? to (?P<day>today|tomorrow|(?:next |this )?\w+day|\d{{4}}-\d{{2}}-\d{{2}}){POLITE}',
      lambda w, m, t: reschedule(w, _day(m['day'], t))),
 ]
 RULES = [(name, re.compile(rx, re.I), build) for name, rx, build in RULES]
+
+
+def _to_where(w, ex, other):
+    """"move X to where Y is": X takes Y's place, Y and what follows move down one."""
+    if other['exId'] == ex['exId']:
+        return None
+    return move(w, ex, _index(other, w['exercises']), f"to where {other['name']} is")
 
 
 def _count(k):
@@ -284,8 +309,9 @@ NUM = r'\d+(?:\.\d+)?'
 NUMBER = re.compile(rf'({NUM})')
 STOP = r'(?=\s*(?:\d|(?<![a-z])x\b|@|\b(?:with|at|for|after|before|between|in between|into|put|on each|each|please)\b|[,.:;!?]|$))'
 SWAP_TO = re.compile(rf"\b(?:to|for|with|into)\s+(?:an?\s+|the\s+|some\s+)?(?P<n>[a-z][\w’'\- ]{{2,40}}?){STOP}", re.I)
-ADD_NAME = re.compile(rf"\badd(?:ing)?:?\s+(?:in\s+)?(?:an?\s+|some\s+|the\s+|a couple(?: of)?\s+|(?:\d+|one|two|three|four)\s+)?"
-                      rf"(?:(?:more|extra|new)\s+)?(?:sets?\s+of\s+)?(?:planned\s+)?(?P<n>[a-z][a-z’'\- ]{{2,40}}?){STOP}", re.I)
+ADD_NAME = re.compile(rf"\badd(?:ing)?:?\s+(?:in\s+)?(?:(?:an?|any|some|the|a couple(?: of)?|\d+|one|two|three|four|five"
+                      rf"|\d+\s*[x×]\s*\d+)\s+)?(?:(?:more|extra|new)\s+)?(?:sets?\s+of\s+)?(?:planned\s+)?"
+                      rf"(?P<n>[a-z][a-z’'\- ]{{2,50}}?){STOP}", re.I)
 LOOKUP_NAME = re.compile(rf"\b(?:for|on|did|of|my last|last)\s+(?:the\s+|my\s+)?(?P<n>[a-z][\w’'\- ]{{2,30}}?)"
                          rf"(?=\s*(?:\?|,|\.|$|\b(?:weights?|last|in|how|did|and|sets?|was)\b))", re.I)
 
@@ -363,18 +389,38 @@ def log(w, ex, sc):
             'say': f"Log {ex['name']} {_desc(done)}?"}
 
 
+BETWEEN = re.compile(r"\b(?:in )?between\s+(?:the\s+)?(?P<a>[a-z][\w’'\- ]+?)\s+and\s+(?:the\s+)?"
+                     r"(?P<b>[a-z][\w’'\- ]+?)(?=\s*(?:[,.;!?]|$|\b(?:please|with|for|at)\b))", re.I)
+
+
+def _already(name, exercises):
+    """Is a new exercise's name one the workout has? Stricter than match(): "lateral raises" is not "Seated calf
+    raise", but "rack slide presses" is "Rack slide press", and "curls" could be any curl."""
+    n = _norm(name)
+    return any(n == _norm(e['name']) or set(n.split()) <= set(_norm(e['name']).split())
+               or difflib.SequenceMatcher(None, n, _norm(e['name'])).ratio() >= 0.85 for e in exercises)
+
+
 def add(w, text):
     m = ADD_NAME.search(text)
     if not m:
         return None
     name = m['n'].strip()
-    if not name or match(name, w['exercises']) or re.search(r'\b(sets?|reps?|exercise|it|one|them|workout)\b', name, re.I):
+    if (not name or _already(name, w['exercises'])
+            or re.search(r'\b(sets?|reps?|exercise|it|one|them|workout)\b|^(?:after|before|between|with|at|for|to|in)\b',
+                         name, re.I)):
         return None
     sc = scheme_of(text)
     exercises = w['exercises']
     at = len(exercises)
-    where = re.search(rf"\b(after|before|between)\s+(?:the\s+)?(?P<o>[a-z][\w’'\- ]+?){STOP.replace('between|', '')}", text, re.I)
-    if where:
+    between = BETWEEN.search(text)
+    where = re.search(rf"\b(after|before)\s+(?:the\s+)?(?P<o>[a-z][\w’'\- ]+?){STOP.replace('between|', '')}", text, re.I)
+    if between:
+        a, b = match(between['a'], exercises), match(between['b'], exercises)
+        if not (a or b):
+            return None
+        at = _index(b, exercises) if b else _index(a, exercises) + 1
+    elif where:
         other = match(where['o'], exercises)
         if not other:
             return None
@@ -435,6 +481,10 @@ def jev_classifier(key, http=None):
     return classify
 
 
+NEXT_TO = re.compile(rf"\b(after|before|in front of|behind)\s+(?:the\s+|my\s+)?(?P<o>[a-z][\w’'\- ]+?)"
+                     rf"(?=\s*(?:[,.;!?]|$|\b(?:please|and|but|then|with|for)\b))", re.I)
+
+
 def _fill(out, a, text, workout, today):
     """Jev's labels for one intent → the numbers, names and day it needs, read from the text."""
     sure = lambda q: a[q]['choice'] if a[q]['confidence'] >= SURE else ''
@@ -443,11 +493,19 @@ def _fill(out, a, text, workout, today):
         out['intent'] = 'none'
     if kind in ('move_after', 'move_before'):
         out['other'] = sure('other')
+        rel = NEXT_TO.search(text)   # the text says which one, Jev only guesses
+        if rel and match(rel['o'], workout['exercises']):
+            out['intent'] = 'move_before' if rel[1].lower() in ('before', 'in front of') else 'move_after'
+            out['other'] = match(rel['o'], workout['exercises'])['name']
     if kind == 'replace':
         m = SWAP_TO.search(text)
         out['other'] = m['n'] if m else ''
-    if kind == 'reschedule' and sure('day') and a['day']['choice'].lower()[:3] in text.lower():
-        d = _day(a['day']['choice'], today)
+    if kind == 'reschedule':
+        said = {w for w in re.findall(r'[a-z]+', text.lower()) if w in ('today', 'tomorrow') or w in DAYS}
+        if len(said) == 1:   # one day named in the text: that one, whatever Jev's guess
+            d = _day(said.pop(), today)
+        else:
+            d = _day(a['day']['choice'], today) if sure('day') and a['day']['choice'].lower()[:3] in text.lower() else None
         out['day'] = d.isoformat() if d else ''
     nums = [float(x) for x in NUMBER.findall(text)]
     words = [WORD_NUMBERS[w] for w in re.findall(r'[a-z]+', text.lower()) if w in WORD_NUMBERS]
@@ -518,8 +576,11 @@ def from_intent(c, workout, today, text=''):
     if kind in (None, 'none'):
         return None
     if kind == 'reschedule':
-        if text and not re.search(r'\b(today|tomorrow|' + '|'.join(d[:3] for d in DAYS) + r')', text, re.I):
+        if text and not re.search(r'\b(?:to|on|till|until)\s+(?:next\s+|this\s+)?(today|tomorrow|'
+                                  + '|'.join(d[:3] for d in DAYS) + r')', text, re.I):
             return None
+        if text and named(text, w['exercises']):
+            return None   # "move the sword raise to tomorrow": one exercise, not the workout
         if text and re.search(r'\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? \d', text, re.I):
             return None   # a date in the text: Jev can't read it
         try:
@@ -540,6 +601,8 @@ def from_intent(c, workout, today, text=''):
             return None
     n = c.get('number') or 0
     if kind == 'remove':
+        if re.search(r'\b(?:sets?|steps?)\b', text, re.I):
+            return None   # "remove set 4 from X" is about a set, not X
         return remove(w, ex)
     if kind == 'replace':
         out = replace(w, ex, c.get('other', ''))
@@ -569,21 +632,23 @@ def from_intent(c, workout, today, text=''):
 
 # ---- several changes in one message: split, route each part on the workout as the parts before left it ----
 
-SPLIT = re.compile(r'\s*(?:[.;]\s+|,?\s+\b(?:and then|and also|then|also|and)\b\s+|,\s+(?=[a-z]))\s*', re.I)
-VERBS = {'drop', 'remove', 'delete', 'skip', 'lose', 'cut', 'add', 'move', 'put', 'swap', 'change', 'replace',
-         'switch', 'set', 'take'}
+SPLIT = re.compile(r'\s*(?:[.;!]\s+|\n+|,?\s+\b(?:and then|and also|then|also|and|plus)\b\s+|,\s+(?=[a-z]))\s*', re.I)
+VERB = re.compile(r'\b(drop|remove|delete|skip|lose|cut|ditch|get rid of|add|move|put|swap|change|replace|switch|'
+                  r'set|take|sub)\b', re.I)
 
 
 def parts_of(t):
+    """A message → its parts, one change each. A part with no verb of its own takes the last part's: "can you drop
+    meadows rows and cable rows" → ["can you drop meadows rows", "drop cable rows"]."""
     out, verb = [], None
-    for p in (p.strip() for p in SPLIT.split(t)):
+    for p in (p.strip(' ,') for p in SPLIT.split(t)):
         if not p:
             continue
-        first = p.split()[0].lower()
-        if first in VERBS:
-            verb = first
-        elif verb and out:
-            p = f'{verb} {p}'   # "drop meadows rows and cable rows": the verb carries over
+        v = VERB.search(p)
+        if v:
+            verb = v[1].lower()
+        elif verb and out and not re.match(r'(?:i|it|its|it’s|that|this|we|you|ok|okay|yes|ya|no)\b', p, re.I):
+            p = f'{verb} {p}'
         out.append(p)
     return out
 
