@@ -100,9 +100,9 @@ private struct LockScreenView: View {
                 Text("Open Wilo to finish").font(.subheadline).foregroundStyle(.secondary)
             } else {
                 Text(state.exercise).font(.headline).lineLimit(1)
-                HStack(spacing: 12) {
+                HStack(spacing: 8) {
                     Amounts(state: state)
-                    Spacer(minLength: 4)
+                    Spacer(minLength: 0)
                     DoneButton(state: state)
                 }
                 if !state.cue.isEmpty {
@@ -121,7 +121,7 @@ private struct Amounts: View {
     let state: WorkoutActivity.ContentState
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             if let w = state.weight {
                 Adjuster(value: w, unit: "lbs", field: "lbs", state: state)
             }
@@ -137,22 +137,23 @@ private struct Adjuster: View {
     let state: WorkoutActivity.ContentState
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             step(-1, "minus")
             VStack(spacing: -2) {
                 Text(value).font(.title3.weight(.semibold).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.6)
                 Text(unit).font(.caption2).foregroundStyle(.secondary)
             }
-            .frame(minWidth: 34)
+            .frame(minWidth: 36)
             step(1, "plus")
         }
     }
 
     private func step(_ steps: Int, _ symbol: String) -> some View {
         Button(intent: AdjustSetIntent(exId: state.exId, set: state.set, field: field, steps: steps)) {
+            // 40 pt: big enough to hit between sets, with gloves or sweaty hands.
             Image(systemName: symbol)
-                .font(.caption.weight(.bold))
-                .frame(width: 26, height: 26)
+                .font(.body.weight(.bold))
+                .frame(width: 40, height: 40)
                 .background(Theme.moss.opacity(0.18), in: Circle())
                 .foregroundStyle(Theme.moss)
         }
@@ -178,10 +179,14 @@ private struct DoneButton: View {
 
     var body: some View {
         Button(intent: DoneSetIntent(exId: state.exId, set: state.set)) {
-            Text("Done").font(.headline).padding(.horizontal, 8).padding(.vertical, 4)
+            Text("Done")
+                .font(.headline)
+                .lineLimit(1)
+                .padding(.horizontal, 14)
+                .frame(height: 44)
+                .background(Theme.moss, in: Capsule())
+                .foregroundStyle(.white)
         }
-        .buttonStyle(.borderedProminent)
-        .buttonBorderShape(.capsule)
-        .tint(Theme.moss)
+        .buttonStyle(.plain)
     }
 }
