@@ -7,7 +7,9 @@
 
 A proposal is right when it is the change Claude wrote (same op, same exercise, same number); "partial" when
 Claude also made other changes in that turn; "wrong" otherwise. On turns where Claude changed nothing, any
-proposal is a false alarm. Per-case results go to ml/router/results/ (gitignored).
+proposal is a false alarm. A lookup (a read proposal) is right when Claude only read that turn and used a tool
+that reads the same thing (READS); the $ saved is what Claude cost on the lookups caught right. Messages with no
+workout known still go to the classifier, for lookups only. Per-case results go to ml/router/results/ (gitignored).
 """
 import argparse
 import difflib
@@ -24,6 +26,22 @@ sys.path.insert(0, str(ROOT))
 from wilo import router  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
+READ_TOOLS = {'exercise_history', 'recent_workouts', 'recent_completed', 'recent_assigned', 'get_workout',
+              'current_workout', 'training_summary', 'exercise_names'}
+READS = {   # a read proposal's tool → the coach's tools that read the same thing
+    'exercise_history': {'exercise_history'},
+    'last_workout': {'recent_completed', 'recent_workouts', 'get_workout', 'training_summary'},
+    'workout_count': {'recent_workouts', 'recent_completed', 'training_summary', 'exercise_names'},
+    'day_workout': {'recent_assigned', 'recent_workouts', 'current_workout', 'get_workout', 'training_summary'},
+}
+TOTAL = 9.16   # Claude's bill on the logged turns, for the % saved
+
+
+def lookup_turn(label):
+    """Claude only read, then replied."""
+    return label['kind'] != 'change' and bool(label['tools']) and set(label['tools']) <= READ_TOOLS
+
+
 CONFIRM = {'yes', 'ya', 'yeah', 'yep', 'ok', 'okay', 'sure', 'do it', 'save it', 'yes please', 'sounds good', 'perfect'}
 
 
@@ -54,9 +72,10 @@ def same(p, op):
 
 
 def verdict(prop, label):
-    if prop.get('read'):   # a lookup: right when Claude looked up that history too
-        return 'right' if label['kind'] != 'change' and 'exercise_history' in label['tools'] else 'false alarm' \
-            if label['kind'] != 'change' else 'wrong'
+    if prop.get('read'):   # a lookup: right when Claude only read, with a tool that reads the same thing
+        if label['kind'] == 'change':
+            return 'wrong'
+        return 'right' if lookup_turn(label) and set(label['tools']) & READS[prop['read']['tool']] else 'false alarm'
     if label['kind'] != 'change':
         return 'false alarm'
     ops = label['ops']
@@ -75,6 +94,7 @@ def main():
     ap.add_argument('--referee', choices=['haiku'], help='Haiku picks among the top 3 chips when Jev is unsure')
     ap.add_argument('--top', type=int, default=0, help='score up to N chips per message (route_top)')
     ap.add_argument('--workers', type=int, default=10, help='calls at once')
+    ap.add_argument('--reads', action='store_true', help='print every lookup turn and read proposal')
     ap.add_argument('--show', type=int, default=40, help='how many misses/wrongs to print')
     a = ap.parse_args()
     import os
@@ -100,7 +120,7 @@ def main():
         """One case → (row or None, tally, classifier tokens, haiku tokens). Runs in a thread."""
         t, tok, ref = Counter(), Counter(), Counter()
         change = c['label']['kind'] == 'change'
-        if not c['exercises']:
+        if not c['exercises'] and not classify:
             t['change, workout unknown' if change else 'other, workout unknown'] += 1
             return None, t, tok, ref
         if change and c['text'].strip().lower().rstrip('.!') in CONFIRM:
@@ -147,8 +167,16 @@ def main():
         else:
             prop = router.route(c['text'], w, today, counted if classify else None)
         v = verdict(prop, c['label']) if prop else ('missed' if change else 'passed to Claude')
+        if lookup_turn(c['label']):
+            t['lookup turns'] += 1
+            t['lookup: ' + v] += 1
+            if v == 'right':
+                t['$ saved (µ$)'] += round(c.get('cost_usd', 0) * 1e6)
+        elif prop and prop.get('read'):
+            t[f"read proposed on a non-lookup turn: {v}"] += 1
         t[('change: ' if change else 'other: ') + v] += 1
         row = {'id': c['id'], 'text': c['text'], 'verdict': v, 'proposal': prop, 'label': c['label'],
+               'cost_usd': c.get('cost_usd', 0),
                'classifier': {k: x for k, x in meta.items() if k not in ('_usage', '_raw')} or None,
                **({'chips': [p['say'] for p in chips]} if a.top else {})}
         return row, t, tok, ref
@@ -166,18 +194,28 @@ def main():
     out = HERE / 'results' / f"{a.classifier or 'rules'}-{datetime.now():%Y%m%d-%H%M}.jsonl"
     out.parent.mkdir(exist_ok=True)
     out.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows))
+    saved = tally.pop('$ saved (µ$)', 0) / 1e6
     for k in sorted(tally):
         print(f'{tally[k]:5}  {k}')
+    print(f"lookups caught right: {tally['lookup: right']} of {tally['lookup turns']}; "
+          f"read false alarms: {sum(v for k, v in tally.items() if k.startswith('read proposed') and 'false' in k)}; "
+          f"$ saved {saved:.3f} = {saved / TOTAL:.1%} of ${TOTAL}")
     if referee:
         print('haiku tokens:', dict(ref_tokens), f"≈ ${(ref_tokens['in'] * 0.10 + ref_tokens['out'] * 0.50) / 1e6:.3f}")
     if cost_tokens:
         print('classifier tokens:', dict(cost_tokens), f'({time.time() - t0:.0f}s)')
     shown = 0
     for r in rows:
-        if r['verdict'] in ('wrong', 'false alarm', 'partial') and shown < a.show:
+        if r['verdict'] in ('wrong', 'false alarm', 'partial') and shown < a.show and not a.reads:
             shown += 1
             print(f"\n[{r['verdict']}] {r['text'][:120]!r}\n   router: {r['proposal']['say']} ({r['proposal']['rule']})"
                   f"\n   claude: {json.dumps(r['label'].get('ops') or r['label'].get('tools'))[:200]}")
+    if a.reads:   # every read proposal, and every lookup turn passed to Claude
+        for r in rows:
+            p = r['proposal'] or {}
+            if p.get('read') or lookup_turn(r['label']):
+                print(f"\n[{r['verdict']}] {r['text'][:140]!r}\n   router: {p.get('read')} "
+                      f"jev={(r['classifier'] or {}).get('intent')}\n   claude: {r['label'].get('tools')} ${r['cost_usd']:.4f}")
     print(f'\n→ {out}')
 
 

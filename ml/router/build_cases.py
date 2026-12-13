@@ -8,6 +8,7 @@ Writes ml/router/cases.jsonl (gitignored: real messages). One line per user turn
   exercises  [{exId, name}] of the last workout the coach had seen in this chat before the turn; when it had
              seen none, the workout from training.* (the one on screen, else that day's): today's plan, not
              necessarily the plan at the time (ex_from: "db")
+  cost_usd   what Claude cost for the turn (traces.llm_calls; 0 before costs were recorded, 2026-11-05)
   label      what Claude did: {"kind": "change", "doc_id", "ops"} for a change_workout write, else
              {"kind": "other", "tools": [...]} (nothing the router should answer)
 """
@@ -50,6 +51,7 @@ def main():
             SELECT l.turn_id, tc.tool_name, tc.args, tc.result FROM traces.tool_calls tc
             JOIN traces.llm_calls l ON l.id = tc.llm_call_id ORDER BY l.turn_id, l.seq, tc.id"""):
         calls.setdefault(turn_id, []).append((name, args or {}, result))
+    costs = dict(c.execute('SELECT turn_id, sum(cost_usd)::float FROM traces.llm_calls GROUP BY turn_id').fetchall())
     db = {}   # (uid, doc_id) and (uid, date) → [{exId, name}]
     for uid, doc_id, day, key, name in c.execute("""
             SELECT w.uid, w.doc_id, w.date, e.ex_key, e.typed_name FROM training.workouts w
@@ -78,7 +80,8 @@ def main():
             if not ex:
                 ex, src = db.get((uid, target)) or db.get((uid, at.astimezone(TZ).date())) or [], 'db'
             f.write(json.dumps({'id': turn_id, 'at': at.isoformat(), 'text': text, 'doc_id': target,
-                                'exercises': ex, 'ex_from': src, 'label': label},
+                                'exercises': ex, 'ex_from': src,
+                                'cost_usd': round(costs.get(turn_id) or 0, 6), 'label': label},
                                ensure_ascii=False, default=str) + '\n')
             n += 1
             for name, a, result in mine:   # what the coach saw this turn is known before the next one
