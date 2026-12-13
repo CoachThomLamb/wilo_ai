@@ -214,6 +214,24 @@ class TapTest(unittest.TestCase):
             r = self.post({'message': msg, 'screen': screen}).json()
             self.assertEqual((len(fake.requests), 'chip' in r), (1, False), msg)
 
+    def test_router_answers_a_lookup_from_the_data(self):
+        os.environ['WILO_ROUTER'] = 'rules'
+        saved = chat.router.route, chat.router_read.reply
+        chat.router.route = lambda *a: {'ops': [], 'read': {'tool': 'exercise_history', 'name': 'squat'},
+                                        'say': 'What you did last time on squat', 'rule': 'classifier:lookup'}
+        chat.router_read.reply = lambda read, db, uid, today: 'Squat, last time Mon Dec 7: 3×5@225'
+        try:
+            fake = self.claude()
+            r = self.post({'message': 'what did I squat last time?'}).json()
+            self.assertEqual((fake.requests, r['reply']), ([], 'Squat, last time Mon Dec 7: 3×5@225'))
+            chat.router_read.reply = lambda *a: None   # nothing to show: Claude answers
+            fake = self.claude(message('end_turn', text('ok')))
+            self.assertEqual(self.post({'message': 'and bench?', 'chatId': r['chatId']}).json()['reply'], 'ok')
+            sent = json.dumps(fake.requests[0]['messages'], ensure_ascii=False)
+            self.assertIn('3×5@225', sent)   # Claude sees the earlier answer
+        finally:
+            chat.router.route, chat.router_read.reply = saved
+
     def test_router_never_blocks_a_message(self):
         os.environ['WILO_ROUTER'] = 'rules'
         saved = chat.router.route

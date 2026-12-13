@@ -63,7 +63,7 @@ import anthropic
 
 from wilo import choices as offer_mod
 from wilo import data as wilo_data
-from wilo import chips, router, token_cost, traces, training
+from wilo import chips, router, router_read, token_cost, traces, training
 
 _pg = wilo_data._pg  # True for a Postgres connection (srv.store() with WILO_DATABASE_URL set)
 
@@ -337,24 +337,29 @@ def route_message(db, uid, screen, message, now, mode):
     is a dry run that passed, so a tap can't fail on a stale name. Never raises: the router must not block a
     message. Runs in a worker thread (Jev is a blocking HTTP call)."""
     try:
+        today = now.astimezone(TZ).date()
         doc_id = screen.get('docId') if isinstance(screen, dict) else None
-        if not isinstance(doc_id, str) or not doc_id:
-            return None, None
-        doc = wilo_data._read(db, uid, doc_id)
-        if not doc or doc.get('status') == 'done' or not doc.get('exercises'):
-            return None, None
-        workout = {'docId': doc_id, 'name': doc.get('name') or '', 'assignedFor': doc.get('assignedFor'),
-                   'exercises': [{'exId': e.get('exId'), 'name': e.get('name') or '', 'sets': e.get('sets') or []}
-                                 for e in doc['exercises']]}
-        prop = router.route(message, workout, now.astimezone(TZ).date(), classifier(mode))
+        doc = wilo_data._read(db, uid, doc_id) if isinstance(doc_id, str) and doc_id else None
+        if doc and doc.get('status') != 'done' and doc.get('exercises'):
+            workout = {'docId': doc_id, 'name': doc.get('name') or '', 'assignedFor': doc.get('assignedFor'),
+                       'exercises': [{'exId': e.get('exId'), 'name': e.get('name') or '', 'sets': e.get('sets') or []}
+                                     for e in doc['exercises']]}
+        else:
+            workout = {'docId': None, 'name': '', 'exercises': []}   # no workout on screen: only a lookup can match
+        prop = router.route(message, workout, today, classifier(mode))
+        if not prop:
+            return None, None, None
+        meta = {k: v for k, v in (prop.get('meta') or {}).items() if k != '_raw'}
+        if prop.get('read'):   # a lookup: answered from the data, no Claude; nothing to show → Claude
+            answer = router_read.reply(prop['read'], db, uid, today)
+            return None, {**meta, 'read': prop['read'], 'rule': prop.get('rule')}, answer
         chip = chips.from_proposal(prop, doc_id)
         if chip is None or not wilo_data.change(db, uid, doc_id, chip['args']['ops'], False, now).get('ok'):
-            return None, None
-        meta = {k: v for k, v in (prop.get('meta') or {}).items() if k != '_raw'}
-        return chip, meta
+            return None, None, None
+        return chip, meta, None
     except Exception as err:
         print(f'chat: router failed {err!r}', flush=True)
-        return None, None
+        return None, None, None
 
 
 def start_rules_turn(db, uid, chat_id, now, said, rule, meta):
@@ -548,8 +553,15 @@ def add_chat_routes(s):
                        'WHERE id = %s AND uid = %s', [body['turnId'], uid])
         if mode != 'off' and body.get('ask') is not True:
             import anyio
-            chip, meta = await anyio.to_thread.run_sync(
+            chip, meta, answer = await anyio.to_thread.run_sync(
                 lambda: route_message(srv.store(), uid, body.get('screen'), message.strip(), now, mode))
+            if answer:   # a lookup answered from the data: stored like a tap, so Claude's next turn sees it
+                turn_id = start_rules_turn(db, uid, chat_id, now, message.strip(), meta.get('rule') or 'lookup', meta)
+                owed = pending_results(history)
+                new = [{'role': 'user', 'content': owed + [{'type': 'text', 'text': text}] if owed else text},
+                       {'role': 'assistant', 'content': [{'type': 'text', 'text': answer}]}]
+                save_tap(db, uid, ref, turn_id, now, new, 0)
+                return JSONResponse({'chatId': chat_id, 'reply': answer, 'tools': []}, headers=headers)
             if chip:
                 turn_id = start_rules_turn(db, uid, chat_id, now, message.strip(), chip['rule'],
                                            {'say': chip['say'], 'ops': chip['args']['ops'], **(meta or {})})
