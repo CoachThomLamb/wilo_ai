@@ -254,29 +254,148 @@ def haiku_classifier(client):
 
 JEV = os.environ.get('WILO_JEV_MODEL', 'jev-1.14.0')   # pinned: thresholds are tuned to a version
 JEV_URL = 'https://api.typesafe.ai/v1/systemone'
-SURE = 0.6   # below this a Jev answer goes to Claude
+SURE = float(os.environ.get('WILO_JEV_SURE', 0.3))   # below this a Jev answer goes to Claude (low: we're experimenting)
 INTENT_CRITERIA = {
     'remove': 'Take one exercise out of the workout',
     'replace': 'Swap one exercise for a different exercise',
-    'weight': 'Set the weight of one exercise',
+    'weight': 'Change the weight of one exercise',
+    'scheme': 'Change the sets and reps of one exercise (3x10, 5 sets of 3, 12 reps each)',
     'add_sets': 'Add sets to one exercise',
     'drop_sets': 'Take sets off one exercise',
+    'add': 'Add a new exercise that is not in the workout yet',
     'move_after': 'Move one exercise to right after another exercise',
     'move_before': 'Move one exercise to right before another exercise',
     'move_to': 'Move one exercise to a numbered position (first, second, last ...)',
     'reschedule': 'Move the whole workout to another day',
+    'log': 'Report sets already done (weights, reps) so they get recorded',
+    'lookup': 'Ask what they did before on an exercise: the weight, sets or reps last time',
+    'other': 'Anything else: advice, planning a workout, a question that needs judgement, a yes/no reply, chat',
 }
-SWAP_TO = re.compile(r'\b(?:to|for|with|into)\s+(?:an?\s+|the\s+|some\s+)?([a-z][\w’\'\- ]{2,40}?)\s*[.!]*$', re.I)
-NUMBER = re.compile(r'(\d+(?:\.\d+)?)')
-WORD_NUMBERS = {'one': 1, 'a': 1, 'another': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5}
+WORD_NUMBERS = {'one': 1, 'a': 1, 'another': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5, 'six': 6}
+NUM = r'\d+(?:\.\d+)?'
+NUMBER = re.compile(rf'({NUM})')
+STOP = r'(?=\s*(?:\d|x\b|@|\b(?:with|at|for|after|before|between|in between|into|put|on each|each|please)\b|[,.:;!?]|$))'
+SWAP_TO = re.compile(rf"\b(?:to|for|with|into)\s+(?:an?\s+|the\s+|some\s+)?(?P<n>[a-z][\w’'\- ]{{2,40}}?){STOP}", re.I)
+ADD_NAME = re.compile(rf"\badd(?:ing)?:?\s+(?:in\s+)?(?:an?\s+|some\s+|the\s+|a couple(?: of)?\s+|(?:\d+|one|two|three|four)\s+)?"
+                      rf"(?:(?:more|extra|new)\s+)?(?:sets?\s+of\s+)?(?:planned\s+)?(?P<n>[a-z][a-z’'\- ]{{2,40}}?){STOP}", re.I)
+LOOKUP_NAME = re.compile(rf"\b(?:for|on|did|of|my last|last)\s+(?:the\s+|my\s+)?(?P<n>[a-z][\w’'\- ]{{2,30}}?)"
+                         rf"(?=\s*(?:\?|,|\.|$|\b(?:weights?|last|in|how|did|and|sets?|was)\b))", re.I)
+
+
+def _n(x):
+    return int(x) if float(x).is_integer() else x
+
+
+def scheme_of(text):
+    """'3x10 @ 115', '5 sets of 3 reps', '12 reps each', 'with 15,17.5,17.5' → {sets?, reps?, lbs: [..]?}."""
+    t = text.lower().replace('×', 'x')
+    w = '|'.join(WORD_NUMBERS)
+    out = {}
+    m = re.search(r'\b(\d+)\s*x\s*(\d+)\b', t) or re.search(rf'\b(\d+|{w})\s+sets?\s+of\s+(\d+)', t)
+    if m:
+        out['sets'], out['reps'] = WORD_NUMBERS.get(m[1]) or int(m[1]), int(m[2])
+    else:
+        m = re.search(rf'\b(\d+|{w})\s+sets?\b', t)
+        if m:
+            out['sets'] = WORD_NUMBERS.get(m[1]) or int(m[1])
+        m = re.search(r'\b(\d+)\s*(?:reps?|wraps)\b', t) or re.search(r'\breps? to (\d+)\b', t)
+        if m:
+            out['reps'] = int(m[1])
+    m = (re.search(rf'(?:@|\bat\b|\bwith\b|\bto\b)\s*({NUM}(?:\s*(?:lbs?|pounds?)?\s*(?:,|/|and)\s*{NUM})*)'
+                   rf'(?![\d.])(?!\s*(?:x\b|x\d|reps?|sets?|wraps|min|sec|seconds|minutes|times))', t)
+         or re.search(rf'({NUM})\s*(?:lbs?|pounds?|kg)\b', t))
+    if m:
+        out['lbs'] = [float(x) for x in re.findall(NUM, m[1])]
+    if out.get('sets', 1) > 12 or out.get('reps', 1) > 100:
+        return {}
+    return out
+
+
+def _build_sets(base, sc, done=False):
+    n = sc.get('sets') or len(base) or 3
+    lbs = sc.get('lbs') or []
+    out = []
+    for i in range(n):
+        s = dict(base[i] if i < len(base) else (base[-1] if base else {'lbs': '', 'reps': 10}))
+        s.pop('done', None)
+        if sc.get('reps'):
+            s['reps'] = sc['reps']
+        if lbs:
+            s['lbs'] = _n(lbs[i] if i < len(lbs) else lbs[-1])
+        if done:
+            s['done'] = True
+        out.append(s)
+    return out
+
+
+def _desc(sets):
+    reps = {s.get('reps') for s in sets}
+    lbs = [s.get('lbs') for s in sets]
+    r = reps.pop() if len(reps) == 1 else None
+    d = f"{len(sets)}×{r}" if r not in (None, '') else f"{len(sets)} set{'s' if len(sets) > 1 else ''}"
+    if any(x not in ('', None) for x in lbs):
+        d += f" @ {lbs[0]}" if len(set(lbs)) == 1 else ' @ ' + ', '.join(str(x) for x in lbs)
+    return d
+
+
+def set_scheme(w, ex, sc):
+    if not sc:
+        return None
+    sets = _build_sets(_sets(ex), sc)
+    return {'ops': [{'op': 'set', 'exId': ex['exId'], 'fields': {'sets': sets}}], 'say': f"{ex['name']}: {_desc(sets)}?"}
+
+
+def log(w, ex, sc):
+    if not sc:
+        return None
+    base = _sets(ex)
+    done = _build_sets(base, {**sc, 'sets': sc.get('sets') or 1}, done=True)
+    sets = done + [dict(s) for s in base[len(done):]]
+    return {'ops': [{'op': 'set', 'exId': ex['exId'], 'fields': {'sets': sets}}],
+            'say': f"Log {ex['name']} {_desc(done)}?"}
+
+
+def add(w, text):
+    m = ADD_NAME.search(text)
+    if not m:
+        return None
+    name = m['n'].strip()
+    if not name or match(name, w['exercises']) or re.search(r'\b(sets?|reps?|exercise|it|one|them|workout)\b', name, re.I):
+        return None
+    sc = scheme_of(text)
+    exercises = w['exercises']
+    at = len(exercises)
+    where = re.search(rf"\b(after|before|between)\s+(?:the\s+)?(?P<o>[a-z][\w’'\- ]+?){STOP.replace('between|', '')}", text, re.I)
+    if where:
+        other = match(where['o'], exercises)
+        if not other:
+            return None
+        at = _index(other, exercises) + (0 if where[1].lower() == 'before' else 1)
+    elif re.search(r'\b(at the start|first|to the start|warm ?up)\b', text, re.I):
+        at = 0
+    name = name[0].upper() + name[1:]
+    sets = _build_sets([], {'sets': 3, **sc})
+    return {'ops': [{'op': 'add', 'at': at, 'exercise': {'name': name, 'sets': sets}}],
+            'say': f"Add {name} {_desc(sets)}" + (f" at number {at + 1}?" if at < len(exercises) else '?')}
+
+
+def lookup(w, c, text):
+    m = LOOKUP_NAME.search(text)
+    ex = match(m['n'], w['exercises']) if m else None
+    if not ex and c.get('exercise'):
+        ex = match(c['exercise'], w['exercises'])
+    name = ex['name'] if ex else (m['n'].strip() if m else '')
+    if not name:
+        return None
+    return {'ops': [], 'read': {'tool': 'exercise_history', 'name': name}, 'say': f"What you did last time on {name}"}
 
 
 def jev_classifier(key, http=None):
     """A classify(text, workout, today) → intent dict from one Jev call (TypeSafe, ~0.002¢). Jev only picks
-    labels: which change, which listed exercise, which day or position. Numbers and a swap's new name come from
-    the text in Python, since Jev doesn't read numbers or write names (docs.typesafe.ai/model-jaggedness)."""
+    labels: which change, which listed exercise, which day. Numbers and new names come from the text in Python
+    (from_intent), since Jev doesn't read numbers or write names (docs.typesafe.ai/model-jaggedness)."""
     import httpx
-    http = http or httpx.Client(timeout=5)
+    http = http or httpx.Client(timeout=10)
 
     def classify(text, workout, today):
         names = {}
@@ -285,15 +404,8 @@ def jev_classifier(key, http=None):
         listed = list(names)
         days = {d.capitalize(): d for d in DAYS}
         questions = {
-            'one_change': {'type': 'noul', 'instructions': 'Does the message ask for exactly one edit to the '
-                           'workout, clearly enough to make without asking anything back?',
-                           'criteria': {'true': 'One clear edit: remove, swap, set a weight, add or drop sets, move '
-                                                'an exercise, or move the workout to another day',
-                                        'false': 'A question, a report of what was done, a yes/no reply, two or '
-                                                 'more edits, or anything else'}},
-            'intent': {'type': 'choice', 'instructions': 'Which edit does the message ask for?',
-                       'criteria': INTENT_CRITERIA},
-            'exercise': {'type': 'choice', 'instructions': 'Which listed exercise is the edit about? Names may be '
+            'intent': {'type': 'choice', 'instructions': 'What does the lifter want done?', 'criteria': INTENT_CRITERIA},
+            'exercise': {'type': 'choice', 'instructions': 'Which listed exercise is the message about? Names may be '
                          'misspelled or garbled by dictation.', 'criteria': {n: None for n in listed}},
             'other': {'type': 'choice', 'instructions': 'If the exercise moves next to another listed exercise, '
                       'which one?', 'criteria': {n: None for n in listed}},
@@ -306,32 +418,28 @@ def jev_classifier(key, http=None):
         r.raise_for_status()
         body = r.json()
         a = body['answers']
-        out = {'intent': 'none', 'exercise': '', 'other': '', 'number': 0, 'day': '',
+        sure = lambda q: a[q]['choice'] if a[q]['confidence'] >= SURE else ''
+        out = {'intent': sure('intent') or 'none', 'exercise': sure('exercise'), 'other': '', 'number': 0, 'day': '',
                '_jev': {k: {x: v for x, v in ans.items() if x != 'probabilities'} for k, ans in a.items()},
                '_usage': body.get('usage', {})}
-        intent = a['intent']
-        if a['one_change']['noul'] < SURE or intent['confidence'] < SURE:
-            return out
-        out['intent'] = intent['choice']
-        if intent['choice'] != 'reschedule':
-            if a['exercise']['confidence'] < SURE:
-                return {**out, 'intent': 'none'}
-            out['exercise'] = a['exercise']['choice']
-        if intent['choice'] in ('move_after', 'move_before'):
-            out['other'] = a['other']['choice'] if a['other']['confidence'] >= SURE else ''
-        if intent['choice'] == 'replace':
+        kind = out['intent']
+        if kind == 'other':
+            out['intent'] = 'none'
+        if kind in ('move_after', 'move_before'):
+            out['other'] = sure('other')
+        if kind == 'replace':
             m = SWAP_TO.search(text)
-            out['other'] = m.group(1) if m else ''
-        if intent['choice'] == 'reschedule' and a['day']['confidence'] >= SURE:
+            out['other'] = m['n'] if m else ''
+        if kind == 'reschedule' and sure('day') and a['day']['choice'].lower()[:3] in text.lower():
             d = _day(a['day']['choice'], today)
             out['day'] = d.isoformat() if d else ''
         nums = [float(x) for x in NUMBER.findall(text)]
         words = [WORD_NUMBERS[w] for w in re.findall(r'[a-z]+', text.lower()) if w in WORD_NUMBERS]
-        if intent['choice'] == 'weight':
-            out['number'] = nums[-1] if len(nums) == 1 else 0   # two numbers: which one? the coach
-        elif intent['choice'] in ('add_sets', 'drop_sets'):
+        if kind == 'weight':
+            out['number'] = nums[-1] if len(nums) == 1 else 0
+        elif kind in ('add_sets', 'drop_sets'):
             total = re.search(r'\b(?:only|just)\s+(\d+|one|two|three|four|five)\s+sets?\b', text, re.I)
-            if total:   # "only 2 sets of X": a total, not how many to drop
+            if total and out['exercise']:   # "only 2 sets of X": a total, not how many to drop
                 n = WORD_NUMBERS.get(total.group(1).lower()) or int(total.group(1))
                 have = next((len(_sets(e)) for e in workout['exercises'] if e['name'] == out['exercise']), 0)
                 if n == have or n < 1:
@@ -339,7 +447,7 @@ def jev_classifier(key, http=None):
                 out['intent'], out['number'] = ('add_sets', n - have) if n > have else ('drop_sets', have - n)
             else:
                 out['number'] = (nums or words or [1])[0]
-        elif intent['choice'] == 'move_to':
+        elif kind == 'move_to':
             pos = re.search(r'\b(first|second|third|fourth|fifth|last|end)\b', text, re.I)
             order = ['first', 'second', 'third', 'fourth', 'fifth']
             if pos:
@@ -349,27 +457,58 @@ def jev_classifier(key, http=None):
     return classify
 
 
-def from_intent(c, workout, today):
+GENERIC = {'barbell', 'dumbbell', 'cable', 'machine', 'seated', 'standing', 'single', 'with', 'band', 'warm'}
+
+
+def _mentioned(name, text):
+    """Is the exercise named in the message (allowing typos and dictation)? Jev always picks one; this checks it."""
+    if not text:
+        return True
+    said = _norm(text).split()
+    return any(difflib.SequenceMatcher(None, w, x).ratio() >= 0.75
+               for w in _norm(name).split() if len(w) >= 4 and w not in GENERIC for x in said)
+
+
+def from_intent(c, workout, today, text=''):
     """The classifier's answer → a proposal, checked like a rule's: names must match, numbers must fit."""
     w, kind = workout, c.get('intent')
     if kind in (None, 'none'):
         return None
     if kind == 'reschedule':
+        if text and not re.search(r'\b(today|tomorrow|' + '|'.join(d[:3] for d in DAYS) + r')', text, re.I):
+            return None
+        if text and re.search(r'\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.? \d', text, re.I):
+            return None   # a date in the text: Jev can't read it
         try:
             day = date.fromisoformat(c.get('day', ''))
         except ValueError:
             return None
         return reschedule(w, day) if today <= day <= today + timedelta(days=14) else None
+    if kind == 'add':
+        return add(w, text)
+    if kind == 'lookup':
+        return lookup(w, c, text)
     ex = match(c.get('exercise', ''), w['exercises'])
-    if not ex:
+    if not ex or not _mentioned(ex['name'], text):
         return None
     n = c.get('number') or 0
     if kind == 'remove':
         return remove(w, ex)
     if kind == 'replace':
-        return replace(w, ex, c.get('other', ''))
+        out = replace(w, ex, c.get('other', ''))
+        sc = scheme_of(text)
+        if out and sc:
+            out['ops'][0]['exercise']['sets'] = _build_sets(out['ops'][0]['exercise']['sets'], sc)
+        return out
     if kind == 'weight':
-        return weight(w, ex, n) if n > 0 else None
+        if n > 0:
+            return weight(w, ex, n)
+        sc = scheme_of(text)
+        return set_scheme(w, ex, {'lbs': sc['lbs']}) if sc.get('lbs') else None
+    if kind == 'scheme':
+        return set_scheme(w, ex, scheme_of(text))
+    if kind == 'log':
+        return log(w, ex, scheme_of(text))
     if kind in ('add_sets', 'drop_sets'):
         n = int(n) if float(n).is_integer() and n >= 1 else 1
         return (add_sets if kind == 'add_sets' else drop_sets)(w, ex, n)
@@ -381,19 +520,87 @@ def from_intent(c, workout, today):
     return None
 
 
-def route(text, workout, today, classify=None):
-    """One message → a proposal, or None for Claude. Rules first (free), then the classifier if given."""
-    if not workout or not workout.get('exercises') or not text or not text.strip():
-        return None
+# ---- several changes in one message: split, route each part on the workout as the parts before left it ----
+
+SPLIT = re.compile(r'\s*(?:[.;]\s+|,?\s+\b(?:and then|and also|then|also|and)\b\s+|,\s+(?=[a-z]))\s*', re.I)
+VERBS = {'drop', 'remove', 'delete', 'skip', 'lose', 'cut', 'add', 'move', 'put', 'swap', 'change', 'replace',
+         'switch', 'set', 'take'}
+
+
+def parts_of(t):
+    out, verb = [], None
+    for p in (p.strip() for p in SPLIT.split(t)):
+        if not p:
+            continue
+        first = p.split()[0].lower()
+        if first in VERBS:
+            verb = first
+        elif verb and out:
+            p = f'{verb} {p}'   # "drop meadows rows and cable rows": the verb carries over
+        out.append(p)
+    return out
+
+
+def _apply(w, ops):
+    ex, w = [dict(e) for e in w['exercises']], dict(w)
+    for i, op in enumerate(ops):
+        at = next((j for j, e in enumerate(ex) if e['exId'] == op.get('exId')), None)
+        if op['op'] == 'remove':
+            ex.pop(at)
+        elif op['op'] == 'move':
+            ex.insert(op['to'], ex.pop(at))
+        elif op['op'] == 'add':
+            ex.insert(op.get('at', len(ex)), {'exId': f'new{i}', **op['exercise']})
+        elif op['op'] == 'replace':
+            ex[at] = {'exId': op['exId'], **op['exercise']}
+        elif op['op'] == 'set':
+            ex[at] = {**ex[at], **op['fields']}
+        elif op['op'] == 'workout':
+            w['assignedFor'] = op['assignedFor']
+    w['exercises'] = ex
+    return w
+
+
+def _one(text, workout, today, classify):
     out = rules(text, workout, today)
     if out or classify is None:
         return out
+    c = classify(text, workout, today)
+    one = from_intent(c, workout, today, text)
+    return {**one, 'rule': 'classifier:' + c['intent'], 'meta': c} if one else None
+
+
+def _several(parts, workout, today, classify):
+    ops, says, metas, cur = [], [], [], workout
+    for p in parts:
+        one = _one(p, cur, today, classify)
+        if (not one or one.get('read') or not one['ops']
+                or any(str(o.get('exId', '')).startswith('new') for o in one['ops'])):
+            return None
+        ops += one['ops']
+        says.append(one['say'].rstrip('?'))
+        metas.append(one.get('meta'))
+        cur = _apply(cur, one['ops'])
+    return {'ops': ops, 'say': '; '.join(says) + '?', 'rule': 'several', 'meta': {'parts': metas}}
+
+
+def route(text, workout, today, classify=None):
+    """One message → a proposal, or None for Claude. Rules first (free), then the classifier if given; a message
+    with several changes is split and every part must work."""
+    if not workout or not workout.get('exercises') or not text or not text.strip():
+        return None
     t = ' '.join(text.split())
-    if len(t) > 200:
+    out = rules(t, workout, today)
+    if out or classify is None:
+        return out
+    if len(t) > 300:
         return None
     try:
-        c = classify(t, workout, today)
+        parts = parts_of(t)
+        if 1 < len(parts) <= 5:
+            out = _several(parts, workout, today, classify)
+            if out:
+                return out
+        return _one(t, workout, today, classify)
     except Exception:   # the router must never block a message
         return None
-    out = from_intent(c, workout, today)
-    return {**out, 'rule': 'classifier:' + c['intent'], 'meta': c} if out else None

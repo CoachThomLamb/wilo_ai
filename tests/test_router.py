@@ -128,8 +128,38 @@ class Jev(unittest.TestCase):
         self.assertEqual(q['state']['message'], 'get rid of the meadows rose')
 
     def test_unsure_goes_to_claude(self):
-        self.assertIsNone(ops('get rid of the meadows rose', self.client(one=0.4)))
-        self.assertIsNone(ops('get rid of the meadows rose', self.client(exercise=('Meadows rows', 0.3))))
+        self.assertIsNone(ops('get rid of the meadows rose', self.client(intent=('remove', 0.2))))
+        self.assertIsNone(ops('get rid of the meadows rose', self.client(exercise=('Meadows rows', 0.2))))
+        self.assertIsNone(ops('get rid of the meadows rose', self.client(intent=('other', 0.9))))
+
+    def test_exercise_must_be_named(self):
+        self.assertIsNone(ops('drop the bonus one', self.client(exercise=('Face pulls', 0.9))))
+
+    def test_add(self):
+        got = ops('add shoulder press 3x10 with 15,17.5,17.5 after seated rows',
+                  self.client(intent=('add', 0.9)))
+        self.assertEqual(got[0]['op'], 'add')
+        self.assertEqual(got[0]['at'], 2)
+        self.assertEqual(got[0]['exercise']['name'], 'Shoulder press')
+        self.assertEqual([(s['lbs'], s['reps']) for s in got[0]['exercise']['sets']], [(15, 10), (17.5, 10), (17.5, 10)])
+
+    def test_scheme(self):
+        got = ops('change bench to 12 reps each', self.client(intent=('scheme', 0.9), exercise=('Bench press', 0.9)))
+        self.assertEqual([(s['lbs'], s['reps']) for s in got[0]['fields']['sets']], [(135, 12)] * 3)
+
+    def test_log(self):
+        got = ops('i did 2 sets of face pulls at 35 for 15', self.client(intent=('log', 0.9),
+                                                                         exercise=('Face pulls', 0.9)))
+        self.assertEqual([s.get('done') for s in got[0]['fields']['sets']], [True, True])
+
+    def test_lookup(self):
+        p = router.route('what did i do on bench last time', W, TODAY,
+                         self.client(intent=('lookup', 0.9), exercise=('Bench press', 0.9)))
+        self.assertEqual(p['read'], {'tool': 'exercise_history', 'name': 'Bench press'})
+
+    def test_several(self):
+        self.assertEqual(ops('drop seated rows and face pulls', self.client(intent=('other', 0.9))),
+                         [{'op': 'remove', 'exId': 'x2'}, {'op': 'remove', 'exId': 'x4'}])
 
     def test_numbers_from_the_text(self):
         got = ops('bump up the bench presses to 155 lbs ok', self.client(intent=('weight', 0.9),

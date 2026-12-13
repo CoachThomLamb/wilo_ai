@@ -28,6 +28,9 @@ CONFIRM = {'yes', 'ya', 'yeah', 'yep', 'ok', 'okay', 'sure', 'do it', 'save it',
 
 
 def same(p, op):
+    if p['op'] == 'add' == op['op']:
+        a, b = router._norm(p['exercise']['name']), router._norm(op['exercise'].get('name', ''))
+        return difflib.SequenceMatcher(None, a, b).ratio() > 0.6 or a in b or b in a
     if p['op'] != op['op'] or p.get('exId') != op.get('exId'):
         return False
     if p['op'] == 'remove':
@@ -43,14 +46,17 @@ def same(p, op):
         mine, theirs = p['fields'].get('sets'), op['fields'].get('sets')
         if not isinstance(theirs, list) or not mine:
             return False
-        if len({s.get('lbs') for s in mine}) == 1 and mine[0].get('lbs') not in ('', None):   # a weight change
-            lbs = mine[0]['lbs']
-            return sum(s.get('lbs') == lbs for s in theirs) >= max(1, len(theirs) // 2)
-        return len(theirs) - len(op.get('_before', theirs)) == len(mine) - 3 if '_before' in op else False
+        # every field my sets set (lbs, reps, done) agrees with Claude's on at least half the sets
+        hits = sum(all(str(m.get(k)) == str(t.get(k)) for k in ('lbs', 'reps') if m.get(k) not in ('', None))
+                   for m, t in zip(mine, theirs))
+        return hits >= max(1, len(theirs) // 2) and abs(len(mine) - len(theirs)) <= 1
     return False
 
 
 def verdict(prop, label):
+    if prop.get('read'):   # a lookup: right when Claude looked up that history too
+        return 'right' if label['kind'] != 'change' and 'exercise_history' in label['tools'] else 'false alarm' \
+            if label['kind'] != 'change' else 'wrong'
     if label['kind'] != 'change':
         return 'false alarm'
     ops = label['ops']
@@ -94,13 +100,19 @@ def main():
         meta = {}
 
         def counted(text, workout, day):
-            out = classify(text, workout, day)
+            try:
+                out = classify(text, workout, day)
+            except Exception as err:
+                tally[f'classifier error: {type(err).__name__}'] += 1
+                raise
             meta.update(out)
             meta['_jev'] = out.get('_jev')
             for k, v in (out.get('_usage') or {}).items():
                 if isinstance(v, int):
                     cost_tokens[k] += v
             return out
+        if classify and len(' '.join(c['text'].split())) > 300:
+            tally['over 300 characters: Claude without asking Jev'] += 1
         prop = router.route(c['text'], w, today, counted if classify else None)
         v = verdict(prop, c['label']) if prop else ('missed' if change else 'passed to Claude')
         tally[('change: ' if change else 'other: ') + v] += 1

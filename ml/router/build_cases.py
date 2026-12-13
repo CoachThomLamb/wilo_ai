@@ -5,7 +5,9 @@
 Writes ml/router/cases.jsonl (gitignored: real messages). One line per user turn:
   text       what the user typed (the tracker's context line stripped)
   doc_id     the workout on screen, from that line, if any
-  exercises  [{exId, name}] of the last workout the coach had seen in this chat before the turn
+  exercises  [{exId, name}] of the last workout the coach had seen in this chat before the turn; when it had
+             seen none, the workout from training.* (the one on screen, else that day's): today's plan, not
+             necessarily the plan at the time (ex_from: "db")
   label      what Claude did: {"kind": "change", "doc_id", "ops"} for a change_workout write, else
              {"kind": "other", "tools": [...]} (nothing the router should answer)
 """
@@ -13,11 +15,13 @@ import json
 import os
 import re
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import psycopg
 
 OUT = Path(__file__).resolve().parent / 'cases.jsonl'
 LINE = re.compile(r'x(\d+) ([^:\n]+):')
+TZ = ZoneInfo('America/Toronto')
 SCREEN = re.compile(r'\(docId ([^)]+)\)')
 
 
@@ -39,16 +43,24 @@ def exercises_from(result):
 def main():
     c = psycopg.connect(os.environ['U'])
     turns = c.execute("""
-        SELECT t.id, t.thread_id, t.at, t.user_text, t.messages
+        SELECT t.id, t.thread_id, t.at, t.user_text, t.messages, t.uid
         FROM traces.turns t WHERE t.user_text IS NOT NULL ORDER BY t.thread_id, t.at""").fetchall()
     calls = {}
     for turn_id, name, args, result in c.execute("""
             SELECT l.turn_id, tc.tool_name, tc.args, tc.result FROM traces.tool_calls tc
             JOIN traces.llm_calls l ON l.id = tc.llm_call_id ORDER BY l.turn_id, l.seq, tc.id"""):
         calls.setdefault(turn_id, []).append((name, args or {}, result))
+    db = {}   # (uid, doc_id) and (uid, date) → [{exId, name}]
+    for uid, doc_id, day, key, name in c.execute("""
+            SELECT w.uid, w.doc_id, w.date, e.ex_key, e.typed_name FROM training.workouts w
+            JOIN training.workout_exercises e ON e.workout_id = w.id ORDER BY w.id, e.position, e.id"""):
+        for k in ((uid, doc_id), (uid, day)):
+            names = db.setdefault(k, [])
+            if key and all(x['name'] != name for x in names):
+                names.append({'exId': key, 'name': name})
     seen, thread, n = {}, None, 0
     with open(OUT, 'w') as f:
-        for turn_id, thread_id, at, text, messages in turns:
+        for turn_id, thread_id, at, text, messages, uid in turns:
             if thread_id != thread:
                 thread, seen, last_doc = thread_id, {}, None
             raw = json.dumps(messages or [])
@@ -62,9 +74,12 @@ def main():
             else:
                 label = {'kind': 'other', 'tools': sorted({name for name, _, _ in mine})}
             target = label.get('doc_id') or doc_id
+            ex, src = seen.get(target) or (seen[last_doc] if last_doc in seen else []), 'chat'
+            if not ex:
+                ex, src = db.get((uid, target)) or db.get((uid, at.astimezone(TZ).date())) or [], 'db'
             f.write(json.dumps({'id': turn_id, 'at': at.isoformat(), 'text': text, 'doc_id': target,
-                                'exercises': seen.get(target) or (seen[last_doc] if last_doc in seen else []),
-                                'label': label}, ensure_ascii=False, default=str) + '\n')
+                                'exercises': ex, 'ex_from': src, 'label': label},
+                               ensure_ascii=False, default=str) + '\n')
             n += 1
             for name, a, result in mine:   # what the coach saw this turn is known before the next one
                 d, ex = exercises_from(result)
