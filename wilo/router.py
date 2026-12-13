@@ -671,3 +671,41 @@ def route_top(text, workout, today, classify, k=3):
         return candidates(classify(t, workout, today), workout, today, t, k)
     except Exception:   # the router must never block a message
         return []
+
+
+# ---- a referee for unsure chips: Haiku picks one, or none (the message goes to Claude) ----
+
+REFEREE_PROMPT = """A lifter typed or dictated this message mid-workout. A cheap router guessed which edit they want
+and made these chips. Pick the chip that does exactly what the message asks, or 0 if none does (a question, a
+report, chat, advice, several edits, or every chip is off). Don't pick a chip that only roughly fits."""
+REFEREE_SCHEMA = {'type': 'object', 'properties': {'chip': {'type': 'integer'}}, 'required': ['chip'],
+                  'additionalProperties': False}
+
+
+def haiku_referee(client):
+    """referee(text, workout, chips) → the chip Haiku picks, or None (~0.01¢ a call)."""
+    def referee(text, workout, chips):
+        listed = '\n'.join(f"{i + 1}. {e['name']}" for i, e in enumerate(workout['exercises']))
+        options = '\n'.join(f"{i + 1}. {c['say']}" for i, c in enumerate(chips))
+        r = client.messages.create(
+            model=HAIKU, max_tokens=256, system=REFEREE_PROMPT,
+            output_config={'effort': 'low', 'format': {'type': 'json_schema', 'schema': REFEREE_SCHEMA}},
+            messages=[{'role': 'user', 'content': f"Workout:\n{listed}\n\nMessage: {text}\n\nChips:\n{options}"}])
+        n = json.loads(next(b.text for b in r.content if b.type == 'text'))['chip']
+        referee.usage = r.usage
+        return chips[n - 1] if 1 <= n <= len(chips) else None
+    return referee
+
+
+def route_refereed(text, workout, today, classify, referee, k=3, sure=0.8):
+    """One chip: Jev's first when it's sure (score ≥ sure) and alone, else Haiku picks among the top k."""
+    chips = route_top(text, workout, today, classify, k)
+    if not chips:
+        return None
+    if len(chips) == 1 and chips[0].get('score', 1) >= sure:
+        return chips[0]
+    try:
+        pick = referee(' '.join(text.split()), workout, chips)
+    except Exception:
+        return None
+    return {**pick, 'rule': pick['rule'] + '+haiku'} if pick else None

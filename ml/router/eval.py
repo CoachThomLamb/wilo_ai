@@ -72,6 +72,7 @@ def verdict(prop, label):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--classifier', choices=['jev', 'haiku'], help='after the rules (default: rules only)')
+    ap.add_argument('--referee', choices=['haiku'], help='Haiku picks among the top 3 chips when Jev is unsure')
     ap.add_argument('--top', type=int, default=0, help='score up to N chips per message (route_top)')
     ap.add_argument('--show', type=int, default=40, help='how many misses/wrongs to print')
     a = ap.parse_args()
@@ -85,6 +86,20 @@ def main():
             import anthropic
             key = os.environ.get('ANTHROPIC_API_KEY') or (Path.home() / '.config/wilo/anthropic_key').read_text().strip()
             classify = router.haiku_classifier(anthropic.Anthropic(api_key=key))
+    referee = None
+    if a.referee:
+        import anthropic
+        key = os.environ.get('ANTHROPIC_API_KEY') or (Path.home() / '.config/wilo/anthropic_key').read_text().strip()
+        referee = router.haiku_referee(anthropic.Anthropic(api_key=key))
+        ref_tokens = Counter()
+        inner = referee
+
+        def referee(text, workout, chips):
+            out = inner(text, workout, chips)
+            tally['haiku asked'] += 1
+            ref_tokens['in'] += inner.usage.input_tokens
+            ref_tokens['out'] += inner.usage.output_tokens
+            return out
     cases = [json.loads(l) for l in open(HERE / 'cases.jsonl')]
     tally, rows, cost_tokens = Counter(), [], Counter()
     t0 = time.time()
@@ -114,7 +129,9 @@ def main():
             return out
         if classify and len(' '.join(c['text'].split())) > 300:
             tally['over 300 characters: Claude without asking Jev'] += 1
-        if a.top:
+        if referee:
+            prop = router.route_refereed(c['text'], w, today, counted, referee)
+        elif a.top:
             chips = router.route_top(c['text'], w, today, counted, a.top)
             best = [(verdict(p, c['label']), p) for p in chips]
             rank = {'right': 0, 'partial': 1, 'wrong': 2, 'false alarm': 3}
@@ -133,6 +150,8 @@ def main():
     out.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows))
     for k in sorted(tally):
         print(f'{tally[k]:5}  {k}')
+    if referee:
+        print('haiku tokens:', dict(ref_tokens), f"≈ ${(ref_tokens['in'] * 0.10 + ref_tokens['out'] * 0.50) / 1e6:.3f}")
     if cost_tokens:
         print('classifier tokens:', dict(cost_tokens), f'({time.time() - t0:.0f}s)')
     shown = 0

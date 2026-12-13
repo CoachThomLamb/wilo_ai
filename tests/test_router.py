@@ -188,3 +188,14 @@ class Jev(unittest.TestCase):
         down = router.jev_classifier('k', httpx.Client(transport=httpx.MockTransport(
             lambda r: httpx.Response(529, json={'detail': 'overloaded'}))))
         self.assertIsNone(ops('get rid of the meadows rose', down))
+
+
+class Referee(unittest.TestCase):
+    def test_haiku_picks_or_passes(self):
+        jev = Jev()
+        jev.setUp = None
+        classify = jev.client(intent=('remove', 0.5), exercise=('Meadows rows', 0.5))
+        picked = router.route_refereed('get rid of the meadows rose', W, TODAY, classify, lambda t, w, chips: chips[0])
+        self.assertEqual(picked['ops'], [{'op': 'remove', 'exId': 'x3'}])
+        self.assertTrue(picked['rule'].endswith('+haiku'))
+        self.assertIsNone(router.route_refereed('get rid of the meadows rose', W, TODAY, classify, lambda *a: None))
