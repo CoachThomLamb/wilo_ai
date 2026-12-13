@@ -27,6 +27,13 @@
     offer_choices) shows them as buttons under Wilo's message; a tap sends
     the option as your message.
 
+  - A tap runs the tool (#254): a reply with a chip (Wilo's turn ended on a
+    dry run of a change, or the router answered the message itself) shows
+    it as a button; the tap saves it through POST /chat/apply, with no
+    second coach turn. With Wilo's own Yes/No buttons, Yes does the saving.
+    A router chip comes with "Ask Wilo", which sends the message on to the
+    coach instead.
+
   Needs the page's #chatBtn, #chatSheet, #chatLog, #chatForm, #chatInput,
   #chatNew, #chatClose, and window.__auth from auth.js.
 */
@@ -135,8 +142,64 @@ function pick(m, c) {
   m.picked = c;
   save();
   closeChoices(c);
+  if (m.chip && c === m.apply) return run(() => tap(m, c));
+  if (m.asked && c === ASK) return run(() => send(m.asked, { ask: true, show: c, turnId: m.turnId }));
   input.value = c;
   form.requestSubmit();
+}
+
+// ---- a tap runs the tool (#254) ---------------------------------------
+// The server's chip {tool, args, say, rule}: kept on Wilo's message with the button that applies it (m.apply).
+const ASK = "Ask Wilo";
+const YES = /^(yes|yeah|yep|ya|ok|okay|sure|save|do it|go ahead|sounds good)\b/i;
+
+function withChip(said, body, asked) {
+  if (!body.chip || typeof body.chip !== "object") return said;
+  said.chip = body.chip;
+  if (body.ask) {   // the router answered: Yes saves it, Ask Wilo sends the message to the coach
+    said.choices = ["Yes", ASK];
+    said.apply = "Yes";
+    said.asked = asked;
+    if (body.turnId) said.turnId = body.turnId;
+  } else if (said.choices) {   // Wilo asked with buttons: its yes saves the dry run it just made
+    said.apply = said.choices.find(c => YES.test(c));
+    if (!said.apply) delete said.chip;
+  } else {
+    said.choices = [String(body.chip.say || "Yes, save it")];
+    said.apply = said.choices[0];
+  }
+  return said;
+}
+
+async function tap(m, label) {
+  const user = window.__auth && window.__auth.currentUser();
+  if (!user) { bubble("err", "Sign in first."); return; }
+  chat.messages.push({ role: "me", text: label });
+  chat.lastAt = Date.now();
+  bubble("me", label);
+  save();
+  const wait = bubble("coach pending", "Saving…");
+  try {
+    const res = await fetch(SERVER + "/chat/apply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer " + await user.getIdToken() },
+      body: JSON.stringify({ chatId: chat.chatId, chip: m.chip, message: m.asked || label, screen: m.asked ? screen() : null,
+                             turnId: m.turnId }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || "HTTP " + res.status);
+    chat.chatId = body.chatId;
+    chat.messages.push({ role: "coach", text: body.reply });
+    wait.className = "msg coach";
+    wait.textContent = body.reply;
+    window.dispatchEvent(new CustomEvent("wilo-chat-reply", { detail: { tools: body.tools || [] } }));
+  } catch (err) {
+    wait.className = "msg err";
+    wait.textContent = "Couldn't save that: " + (err.message || err);
+  } finally {
+    save();
+    log.scrollTop = log.scrollHeight;
+  }
 }
 
 // Grey out the open buttons: answered (picked is the label tapped) or passed by (the user typed instead).
@@ -235,15 +298,17 @@ function screen() {
   try { return window.__screen ? window.__screen() : null; } catch { return null; }
 }
 
-async function send(text) {
+// opts.ask: skip the router (the user tapped Ask Wilo; opts.show is what their bubble says, opts.turnId the router's).
+async function send(text, opts = {}) {
   const user = window.__auth && window.__auth.currentUser();
   if (!user) { bubble("err", "Sign in first."); return; }
   if (greet && !chat.messages.length) chat.messages.push({ role: "coach", text: GREETING });   // keep what Wilo opened with
-  chat.messages.push({ role: "me", text });
+  const shown = opts.show || text;
+  chat.messages.push({ role: "me", text: shown });
   chat.lastAt = Date.now();
   log.querySelectorAll(".hint, .chips").forEach(el => el.remove());
   closeChoices(null);   // typed instead of tapping (after a tap they're already closed)
-  bubble("me", text);
+  bubble("me", shown);
   save();
   const wait = bubble("coach pending", "Thinking…");
   const slow = setTimeout(() => { wait.textContent = "Still thinking (the server may be waking up)…"; }, 12000);
@@ -251,7 +316,8 @@ async function send(text) {
     const res = await fetch(SERVER + "/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + await user.getIdToken() },
-      body: JSON.stringify({ message: text, chatId: chat.chatId, screen: screen() }),
+      body: JSON.stringify({ message: text, chatId: chat.chatId, screen: screen(),
+                             ...(opts.ask ? { ask: true, turnId: opts.turnId } : {}) }),
     });
     const body = await res.json().catch(() => ({}));
     if (res.status === 404) chat.chatId = null;   // chat gone: the next message starts a new one
@@ -263,6 +329,7 @@ async function send(text) {
     const reply = body.reply || "(no reply)";
     const said = { role: "coach", text: reply };
     if (Array.isArray(body.choices) && body.choices.length) said.choices = body.choices.map(String);
+    withChip(said, body, text);
     chat.messages.push(said);
     wait.className = "msg coach";
     wait.textContent = reply;
@@ -432,16 +499,21 @@ $("chatNew").addEventListener("click", () => {
 });
 
 let busy = false;
+// One request at a time: the send button is off while the coach (or a tap) is working.
+async function run(fn) {
+  if (busy) return;
+  busy = true;
+  form.querySelector("button").disabled = true;
+  try { await fn(); }
+  finally { busy = false; form.querySelector("button").disabled = false; }
+}
 form.addEventListener("submit", async ev => {
   ev.preventDefault();
   const text = input.value.trim();
   if (!text || busy) return;
   if (!current(chat)) { chat = load(); draw(); }   // idle: the server starts a fresh chat too
-  busy = true;
   input.value = "";
-  form.querySelector("button").disabled = true;
-  try { await send(text); }
-  finally { busy = false; form.querySelector("button").disabled = false; }
+  await run(() => send(text));
 });
 // Enter sends; Shift+Enter is a new line.
 input.addEventListener("keydown", ev => {
