@@ -26,7 +26,7 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
         f.dateFormat = "yyyy-MM-dd"
         f.locale = Locale(identifier: "en_US_POSIX")
         let plan: [[String: Any]] = [
-            ["exId": "x1", "name": "Squat", "cue": "Brace hard, sit between your heels, drive up fast", "sets": [["lbs": 185, "reps": 5], ["lbs": 205, "reps": 5], ["lbs": 225, "reps": 5]]],
+            ["exId": "x1", "name": "Squat", "cue": "Brace hard, sit between your heels, drive up fast", "custom_name": "RPE", "sets": [["lbs": 185, "reps": 5, "custom": "7"], ["lbs": 205, "reps": 5, "custom": "8"], ["lbs": 225, "reps": 5]]],
             ["exId": "x2", "name": "Romanian deadlift", "sets": [["lbs": 135, "reps": 8], ["lbs": 135, "reps": 8]]],
             ["exId": "x3", "name": "Plank", "timed": true, "sets": [["lbs": "", "reps": 45], ["lbs": "", "reps": 45]]],
         ]

@@ -26,7 +26,9 @@ final class TrackerModel {
     private(set) var loaded = false
     private(set) var status = ""
     /// Resting until then: checking a set starts the rest timer (#274), shown in the app and on the lock screen.
-    private(set) var restUntil: Date?
+    private(set) var restUntil: Date? {
+        didSet { if restUntil == nil { RestAlert.cancel() } }
+    }
     /// The rest between sets, in seconds; 0 is off. Kept on the phone. The web's steps: off, 1:00, 1:30, 2:00, 3:00.
     var restSeconds: Int = UserDefaults.standard.object(forKey: "restSeconds") as? Int ?? 90 {
         didSet { UserDefaults.standard.set(restSeconds, forKey: "restSeconds") }
@@ -146,6 +148,7 @@ final class TrackerModel {
             if c.exercises[e].sets[s].done && c.startedAt == nil { c.startedAt = Date() }
         }
         if nextSet(current?.exercises ?? []) == nil { restUntil = nil; LiveActivity.sync(current) }
+        RestAlert.schedule(until: restUntil, next: current)
     }
 
     /// − or + on the lock screen (AdjustSetIntent): weight by 5 lbs, reps by 1 (seconds by 5), never below 0.
@@ -237,6 +240,7 @@ final class TrackerModel {
     /// Done on the Finish card: status done, the time it finished, and the rating (bad, good or great), in one save.
     /// On failure the draft keeps everything and Done can be tapped again.
     func finish(rating: String?) async -> Bool {
+        RestAlert.cancel()
         guard var c = current else { return false }
         saveTask?.cancel()
         c.finishedAt = c.finishedAt ?? Date()
@@ -270,6 +274,7 @@ final class TrackerModel {
     }
 
     func signedOut() {
+        restUntil = nil
         saveTask?.cancel()
         loaded = false
     }
@@ -297,6 +302,10 @@ final class TrackerModel {
     }
 
     private static func readDraft() -> Current? {
+        #if DEBUG
+        // -demoReset: start the demo from the plan again, without what an earlier run logged.
+        if DemoServer.enabled && ProcessInfo.processInfo.arguments.contains("-demoReset") { return nil }
+        #endif
         guard let data = try? Data(contentsOf: draftURL) else { return nil }
         return try? JSONDecoder().decode(Current.self, from: data)
     }

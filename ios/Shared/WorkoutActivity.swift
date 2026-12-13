@@ -28,6 +28,9 @@ struct WorkoutActivity: ActivityAttributes {
         var amountUnit: String = "reps"
         /// The coach's cue and note for this exercise, joined; empty when there's none.
         var cue: String = ""
+        /// The exercise's own field (e.g. "RPE") and this set's value; empty when the exercise has none.
+        var customName: String = ""
+        var customValue: String = ""
         /// Resting until then (the rest timer, started by Done); nil when not resting.
         var restUntil: Date?
 

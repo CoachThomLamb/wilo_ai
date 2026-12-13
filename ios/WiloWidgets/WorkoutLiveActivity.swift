@@ -80,10 +80,15 @@ private struct LockScreenView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(state.allDone ? name : "\(name) · \(state.setLabel)")
-                    .font(.caption).foregroundStyle(Theme.bark).lineLimit(1)
-                Spacer()
+            // One line on top: the exercise and set (the workout's name only once it's all done), then the clock.
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                if state.allDone {
+                    Text(name).font(.headline).lineLimit(1)
+                } else {
+                    Text(state.exercise).font(.headline).lineLimit(1)
+                    Text(state.setLabel).font(.caption).foregroundStyle(Theme.bark).lineLimit(1).layoutPriority(1)
+                }
+                Spacer(minLength: 4)
                 if let until = resting {
                     HStack(spacing: 4) {
                         Image(systemName: "timer")
@@ -92,21 +97,31 @@ private struct LockScreenView: View {
                     .font(.title3.weight(.bold).monospacedDigit())
                     .foregroundStyle(Theme.moss)
                 } else {
-                    Text("\(state.done)/\(state.total) sets").font(.caption.monospacedDigit()).foregroundStyle(Theme.bark)
+                    Text("\(state.done)/\(state.total)").font(.caption.monospacedDigit()).foregroundStyle(Theme.bark)
                 }
             }
             if state.allDone {
-                Text("All sets done").font(.headline)
-                Text("Open Wilo to finish").font(.subheadline).foregroundStyle(.secondary)
+                Text("All sets done. Open Wilo to finish.").font(.subheadline).foregroundStyle(.secondary)
             } else {
-                Text(state.exercise).font(.headline).lineLimit(1)
                 HStack(spacing: 8) {
                     Amounts(state: state)
                     Spacer(minLength: 0)
                     DoneButton(state: state)
                 }
-                if !state.cue.isEmpty {
-                    Text(state.cue).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                // The exercise's own field and the cue, each only when there is one.
+                if !state.customName.isEmpty || !state.cue.isEmpty {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        if !state.customName.isEmpty {
+                            (Text(state.customName + " ").foregroundStyle(Theme.bark)
+                             + Text(state.customValue.isEmpty ? "–" : state.customValue).fontWeight(.semibold))
+                                .font(.caption)
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
+                        if !state.cue.isEmpty {
+                            Text(state.cue).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        }
+                    }
                 }
             }
             ProgressView(value: Double(state.done), total: Double(max(state.total, 1)))

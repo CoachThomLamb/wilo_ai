@@ -1,6 +1,7 @@
 import SwiftUI
 import FirebaseCore
 import GoogleSignIn
+import UserNotifications
 
 /// The Wilo iPhone app (#279, docs/ios-app-plan.md). M1: Google sign-in, today's workout, check sets, save as you go,
 /// a draft on the phone, coach changes merged in live, Finish and the rating.
@@ -21,6 +22,7 @@ struct WiloApp: App {
         AdjustSetIntent.handler = { exId, set, field, steps in
             await tracker.adjustFromLockScreen(exId: exId, set: set, field: field, steps: steps)
         }
+        UNUserNotificationCenter.current().delegate = NotificationPresenter.shared
         WhatsNextIntent.handler = { Spoken.next(tracker) }
         LogSetIntent.handler = { await Spoken.logged(tracker) }
     }

@@ -51,6 +51,7 @@ enum LiveActivity {
                      weight: weighted ? (s.lbs == .blank ? "0" : "\(s.lbs)") : nil,
                      amount: s.reps == .blank ? "0" : "\(s.reps)", amountUnit: x.timed ? "s" : "reps",
                      cue: [x.cue, x.note].filter { !$0.isEmpty }.joined(separator: " · "),
+                     customName: x.custom_name ?? "", customValue: s.custom ?? "",
                      restUntil: restUntil.flatMap { $0 > Date() ? $0 : nil })
     }
 
