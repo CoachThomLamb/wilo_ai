@@ -74,11 +74,12 @@ def main():
     ap.add_argument('--classifier', choices=['jev', 'haiku'], help='after the rules (default: rules only)')
     ap.add_argument('--referee', choices=['haiku'], help='Haiku picks among the top 3 chips when Jev is unsure')
     ap.add_argument('--top', type=int, default=0, help='score up to N chips per message (route_top)')
+    ap.add_argument('--workers', type=int, default=10, help='calls at once')
     ap.add_argument('--show', type=int, default=40, help='how many misses/wrongs to print')
     a = ap.parse_args()
+    import os
     classify = None
     if a.classifier:
-        import os
         if a.classifier == 'jev':
             key = os.environ.get('TYPESAFE_API_KEY') or (Path.home() / '.config/wilo/typesafe_key').read_text().strip()
             classify = router.jev_classifier(key)
@@ -91,60 +92,77 @@ def main():
         import anthropic
         key = os.environ.get('ANTHROPIC_API_KEY') or (Path.home() / '.config/wilo/anthropic_key').read_text().strip()
         referee = router.haiku_referee(anthropic.Anthropic(api_key=key))
-        ref_tokens = Counter()
-        inner = referee
-
-        def referee(text, workout, chips):
-            out = inner(text, workout, chips)
-            tally['haiku asked'] += 1
-            ref_tokens['in'] += inner.usage.input_tokens
-            ref_tokens['out'] += inner.usage.output_tokens
-            return out
     cases = [json.loads(l) for l in open(HERE / 'cases.jsonl')]
-    tally, rows, cost_tokens = Counter(), [], Counter()
+    tally, rows, cost_tokens, ref_tokens = Counter(), [], Counter(), Counter()
     t0 = time.time()
-    for c in cases:
+
+    def one(c):
+        """One case → (row or None, tally, classifier tokens, haiku tokens). Runs in a thread."""
+        t, tok, ref = Counter(), Counter(), Counter()
         change = c['label']['kind'] == 'change'
         if not c['exercises']:
-            tally['change, workout unknown' if change else 'other, workout unknown'] += 1
-            continue
+            t['change, workout unknown' if change else 'other, workout unknown'] += 1
+            return None, t, tok, ref
         if change and c['text'].strip().lower().rstrip('.!') in CONFIRM:
-            tally['change by a typed yes (#254, not the router)'] += 1
-            continue
+            t['change by a typed yes (#254, not the router)'] += 1
+            return None, t, tok, ref
         w = {'docId': c['doc_id'], 'name': '', 'exercises': [{**e, 'sets': 3} for e in c['exercises']]}
         today = datetime.fromisoformat(c['at']).astimezone(ZoneInfo('America/Toronto')).date()
-        meta = {}
+        meta, chips = {}, []
 
         def counted(text, workout, day):
             try:
                 out = classify(text, workout, day)
             except Exception as err:
-                tally[f'classifier error: {type(err).__name__}'] += 1
+                t[f'classifier error: {type(err).__name__}'] += 1
                 raise
             meta.update(out)
-            meta['_jev'] = out.get('_jev')
             for k, v in (out.get('_usage') or {}).items():
                 if isinstance(v, int):
-                    cost_tokens[k] += v
+                    tok[k] += v
             return out
+
+        def refereed(text, workout, ch):
+            usage = []
+            try:
+                return referee(text, workout, ch, usage)
+            except Exception as err:
+                t[f'haiku error: {type(err).__name__}'] += 1
+                raise
+            finally:
+                t['haiku asked'] += 1
+                for u in usage:
+                    ref['in'] += u.input_tokens
+                    ref['out'] += u.output_tokens
         if classify and len(' '.join(c['text'].split())) > 300:
-            tally['over 300 characters: Claude without asking Jev'] += 1
+            t['over 300 characters: Claude without asking Jev'] += 1
         if referee:
-            prop = router.route_refereed(c['text'], w, today, counted, referee)
+            prop = router.route_refereed(c['text'], w, today, counted, refereed)
         elif a.top:
             chips = router.route_top(c['text'], w, today, counted, a.top)
-            best = [(verdict(p, c['label']), p) for p in chips]
             rank = {'right': 0, 'partial': 1, 'wrong': 2, 'false alarm': 3}
-            best = sorted(best, key=lambda vp: rank[vp[0]])
+            best = sorted(((verdict(p, c['label']), p) for p in chips), key=lambda vp: rank[vp[0]])
             prop = best[0][1] if best else None
-            tally[f'chips shown: {len(chips)}'] += 1
+            t[f'chips shown: {len(chips)}'] += 1
         else:
             prop = router.route(c['text'], w, today, counted if classify else None)
         v = verdict(prop, c['label']) if prop else ('missed' if change else 'passed to Claude')
-        tally[('change: ' if change else 'other: ') + v] += 1
-        rows.append({'id': c['id'], 'text': c['text'], 'verdict': v, 'proposal': prop, 'label': c['label'],
-                     'classifier': {k: x for k, x in meta.items() if k not in ('_usage', '_raw')} or None,
-                     **({'chips': [p['say'] for p in chips]} if a.top else {})})
+        t[('change: ' if change else 'other: ') + v] += 1
+        row = {'id': c['id'], 'text': c['text'], 'verdict': v, 'proposal': prop, 'label': c['label'],
+               'classifier': {k: x for k, x in meta.items() if k not in ('_usage', '_raw')} or None,
+               **({'chips': [p['say'] for p in chips]} if a.top else {})}
+        return row, t, tok, ref
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(a.workers) as pool:
+        for i, (row, t, tok, ref) in enumerate(pool.map(one, cases), 1):
+            if row:
+                rows.append(row)
+            tally.update(t)
+            cost_tokens.update(tok)
+            ref_tokens.update(ref)
+            if i % 50 == 0 or i == len(cases):
+                print(f'  {i}/{len(cases)} messages ({time.time() - t0:.0f}s)', flush=True)
     out = HERE / 'results' / f"{a.classifier or 'rules'}-{datetime.now():%Y%m%d-%H%M}.jsonl"
     out.parent.mkdir(exist_ok=True)
     out.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows))

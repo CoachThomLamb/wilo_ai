@@ -684,7 +684,7 @@ REFEREE_SCHEMA = {'type': 'object', 'properties': {'chip': {'type': 'integer'}},
 
 def haiku_referee(client):
     """referee(text, workout, chips) → the chip Haiku picks, or None (~0.01¢ a call)."""
-    def referee(text, workout, chips):
+    def referee(text, workout, chips, usage=None):
         listed = '\n'.join(f"{i + 1}. {e['name']}" for i, e in enumerate(workout['exercises']))
         options = '\n'.join(f"{i + 1}. {c['say']}" for i, c in enumerate(chips))
         r = client.messages.create(
@@ -692,7 +692,8 @@ def haiku_referee(client):
             output_config={'effort': 'low', 'format': {'type': 'json_schema', 'schema': REFEREE_SCHEMA}},
             messages=[{'role': 'user', 'content': f"Workout:\n{listed}\n\nMessage: {text}\n\nChips:\n{options}"}])
         n = json.loads(next(b.text for b in r.content if b.type == 'text'))['chip']
-        referee.usage = r.usage
+        if usage is not None:
+            usage.append(r.usage)
         return chips[n - 1] if 1 <= n <= len(chips) else None
     return referee
 
