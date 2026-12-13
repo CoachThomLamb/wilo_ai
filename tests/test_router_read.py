@@ -1,7 +1,7 @@
 """Tests for wilo/router_read.py (#255): lookups answered from the data, no LLM. Made-up workouts in a fake store;
 the classifier is a stub (no network).
 
-    .venv/bin/python -m unittest tests.test_router_read
+    .venv/bin/python -m unittest discover -s tests -p test_router_read.py
 """
 import json
 import unittest
