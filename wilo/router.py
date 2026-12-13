@@ -86,7 +86,7 @@ def remove(w, ex):
 
 NOT_A_NAME = re.compile(r"\b(i|im|i’m|it|its|that|this|those|them|all|me|my|you|we|what|which|so|then|did|do|was|"
                         r"were|is|are|reflect|update|like|just|instead|each|side|reps?|sets?|lbs?|pounds|seconds|"
-                        r"exercise|workout|one|ones)\b|\d", re.I)
+                        r"exercise|workout|ones)\b|\d|^one$|^one (?:of|more|for|with)\b", re.I)
 
 
 def _plausible(name):
@@ -653,6 +653,49 @@ def from_intent(c, workout, today, text=''):
     return None
 
 
+# ---- shapes Jev has no label for, read by Python ----
+
+SWAP_PAIR = re.compile(
+    rf"(?:(?:let'?s|can you|please|ok|okay)\s+)*(?:drop|remove|lose|ditch|cut|skip|get rid of|take)\s+(?:the\s+)?"
+    rf"(?P<ex>[\w’'\- ]+?)(?:\s+out)?,?\s+(?:and|but)\s+(?:just\s+|instead\s+)?(?:do|put in|put|use|go with|add)\s+"
+    rf"(?:the\s+|some\s+|an?\s+)?(?P<new>[a-z][\w’'\- ]+?){STOP}", re.I)
+
+
+def swap_pair(text, w):
+    """"drop punch laterals and just do incline raises": one swapped for another, in its place."""
+    m = SWAP_PAIR.match(text)
+    ex = m and len(text) <= 150 and match(m['ex'], w['exercises'])
+    new = m and re.sub(r'\s+(?:in|instead)$', '', m['new'].strip(), flags=re.I)
+    if not ex or not new or _already(new, w['exercises']):
+        return None
+    out = replace(w, ex, new)
+    if out:
+        sc = scheme_of(text[m.end('new'):])
+        if sc:
+            out['ops'][0]['exercise']['sets'] = _build_sets(out['ops'][0]['exercise']['sets'], sc)
+    return {**out, 'rule': 'swap_pair'} if out else None
+
+
+CUSTOM = re.compile(r"custom (?:field|column)s?\s*(?:for |called |named |of )?[“\"'‘]?(?P<n>[a-z][\w ]{0,20}?)[”\"'’]?"
+                    r"(?=\s*(?:$|[.,!?]|\b(?:to|for|on|in|and)\b))", re.I)
+
+
+def custom_field(text, w, last=None):
+    """"add a custom field “arm” to one arm seated row": a column to log per set (#196). The exercise is the one
+    named, or the one the message changed just before ("change bench to 135 and add a custom field for grip")."""
+    m = CUSTOM.search(text)
+    if not m or not re.search(r'\b(add|put|make|create|new)\b', text, re.I):
+        return None
+    rest = text[:m.start()] + ' ' + text[m.end():]
+    ex = named(rest, w['exercises']) or next((e for e in w['exercises'] if e['exId'] == last), None)
+    name = m['n'].strip()
+    if not ex or not name or len(name.split()) > 3:
+        return None
+    name = name[0].upper() + name[1:]
+    return {'ops': [{'op': 'set', 'exId': ex['exId'], 'fields': {'custom_name': name}}],
+            'say': f"Add a “{name}” field to {ex['name']}?", 'rule': 'custom_field'}
+
+
 # ---- several changes in one message: split, route each part on the workout as the parts before left it ----
 
 SENTENCES = re.compile(r'(?:[.;!?]+\s+|\n+)')
@@ -684,8 +727,11 @@ def parts_of(t):
             v = _asks(p)
             if v:
                 verb = v[1].lower()
-            elif verb and not re.match(r'(?:i|it|its|it’s|that|this|we|you|ok|okay|yes|ya|no|make|so|but)\b', p, re.I):
+            elif verb and not re.match(r'(?:i|it|its|it’s|that|this|we|you|ok|okay|yes|ya|no|make|so|but|do|for)\b',
+                                       p, re.I):
                 p = f'{verb} {p}'
+            else:
+                verb = None   # talk in between: the next part doesn't take the verb from before it
             out.append(p)
     return out
 
@@ -710,8 +756,8 @@ def _apply(w, ops):
     return w
 
 
-def _one(text, workout, today, classify):
-    out = rules(text, workout, today)
+def _one(text, workout, today, classify, last=None):
+    out = rules(text, workout, today) or swap_pair(text, workout) or custom_field(text, workout, last)
     if out or classify is None:
         return out
     c = classify(text, workout, today)
@@ -727,14 +773,14 @@ def _several(parts, workout, today, classify, text=None):
     """Each part with a verb routed on the workout as the parts before left it; all must work. Parts with no verb
     ("ok", "they are shit", "legs aren't ready yet") are talk and skipped, unless one backs off a change made
     before it ("drop X. Or keep it")."""
-    ops, says, metas, cur, done = [], [], [], workout, False
+    ops, says, metas, cur, done, last = [], [], [], workout, False, None
     for p in parts:
         if not _asks(p):
             if done and BACK_OFF.search(p):
                 return None
             continue
         done = True
-        one = _one(p, cur, today, classify)
+        one = _one(p, cur, today, classify, last)
         if (not one or one.get('read') or not one['ops']
                 or any(str(o.get('exId', '')).startswith('new') for o in one['ops'])):
             return None
@@ -742,6 +788,7 @@ def _several(parts, workout, today, classify, text=None):
         says.append(one['say'].rstrip('?'))
         metas.append(one.get('meta'))
         cur = _apply(cur, one['ops'])
+        last = one['ops'][-1].get('exId') or last
     if not ops:
         return None
     if len(says) == 1:   # one change and some talk: the whole message may say more about it ("Add: X. 3x10 @ 40")

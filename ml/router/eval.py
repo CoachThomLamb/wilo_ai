@@ -42,6 +42,8 @@ def same(p, op):
         return p['to'] == op['to']
     if p['op'] == 'workout':
         return p.get('assignedFor') == op.get('assignedFor')
+    if p['op'] == 'set' and 'sets' not in p['fields']:   # name, cue, custom field: the same value
+        return all(str(v).lower() == str(op['fields'].get(k, '')).lower() for k, v in p['fields'].items())
     if p['op'] == 'set':
         mine, theirs = p['fields'].get('sets'), op['fields'].get('sets')
         if not isinstance(theirs, list) or not mine:
