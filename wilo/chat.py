@@ -10,7 +10,15 @@ handed to the tools through mcp_server.CHAT_UID.
                  {"message": "...", "chatId": "<from an earlier reply, or omitted for a new chat>",
                   "screen": <optional: the workout on the tracker's screen, see screen_line>}
               →  {"chatId": "...", "reply": "...", "tools": ["recent_workouts", ...],
-                  "choices": ["Yes", "No"] (only when the coach called offer_choices: the tracker shows buttons, #246)}
+                  "choices": ["Yes", "No"] (only when the coach called offer_choices: the tracker shows buttons, #246),
+                  "chip": {tool, args, say, rule} (only when the turn ended on a passing dry run: a tap saves it, #254)}
+    POST /chat/apply  {"chatId", "chip", "message"?, "screen"?, "turnId"?} → {"chatId", "reply", "ok", "tools"}: runs
+                 the chip's tool with write=True, no Claude call (wilo/chips.py). Stored as a turn with route='rules'.
+
+The router (#255, WILO_ROUTER=off|rules|jev, default off): with a workout on screen, a message that asks for one
+clear change is answered by wilo/router.py, no Claude call: {"chatId", "reply": "Drop Seated rows?", "chip",
+"ask": true, "turnId"}. The tracker shows Yes (POST /chat/apply) and Ask Wilo (the message again with "ask": true,
+which skips the router). jev needs TYPESAFE_API_KEY.
 
 Who may use it: WILO_CHAT_UIDS (comma-separated), default the uid in config/wilo.json. It spends our API key,
 so it is not open to every Google account that can sign in. Each user also has a daily cap (WILO_CHAT_DAILY_LIMIT).
@@ -54,7 +62,7 @@ from zoneinfo import ZoneInfo
 import anthropic
 
 from wilo import data as wilo_data
-from wilo import token_cost, traces, training
+from wilo import chips, router, token_cost, traces, training
 
 _pg = wilo_data._pg  # True for a Postgres connection (srv.store() with WILO_DATABASE_URL set)
 
@@ -166,7 +174,7 @@ async def tools():
     global _tools
     if _tools is None:
         listed = await srv.server.list_tools()
-        _tools = [{'name': t.name, 'description': t.description or '',
+        _tools = [{'name': t.name, 'description': (t.description or '') + (chips.NOTE if t.name in chips.WRITE_TOOLS else ''),
                    'input_schema': getattr(t, 'input_schema', None) or getattr(t, 'inputSchema', None)} for t in listed]
         _tools.append(CHOICES_TOOL)  # last, so the connector tools' order (and the cache) stays the same
     return _tools
@@ -327,6 +335,80 @@ def screen_line(screen):
     return '[Tracker app, not typed by the user: ' + '; '.join(parts) + ']'
 
 
+def router_mode():
+    """WILO_ROUTER: off (default), rules (wilo/router.py's patterns only, free) or jev (+ the Jev classifier)."""
+    mode = os.environ.get('WILO_ROUTER', 'off').strip().lower()
+    return mode if mode in ('rules', 'jev') else 'off'
+
+
+_jev = None
+
+
+def classifier(mode):
+    global _jev
+    if mode != 'jev' or not os.environ.get('TYPESAFE_API_KEY'):
+        return None
+    _jev = _jev or router.jev_classifier(os.environ['TYPESAFE_API_KEY'])
+    return _jev
+
+
+def route_message(db, uid, screen, message, now, mode):
+    """The router's chip for this message, or None (then Claude answers). Needs the workout on screen; the chip
+    is a dry run that passed, so a tap can't fail on a stale name. Never raises: the router must not block a
+    message. Runs in a worker thread (Jev is a blocking HTTP call)."""
+    try:
+        doc_id = screen.get('docId') if isinstance(screen, dict) else None
+        if not isinstance(doc_id, str) or not doc_id:
+            return None, None
+        doc = wilo_data._read(db, uid, doc_id)
+        if not doc or doc.get('status') == 'done' or not doc.get('exercises'):
+            return None, None
+        workout = {'docId': doc_id, 'name': doc.get('name') or '', 'assignedFor': doc.get('assignedFor'),
+                   'exercises': [{'exId': e.get('exId'), 'name': e.get('name') or '', 'sets': e.get('sets') or []}
+                                 for e in doc['exercises']]}
+        prop = router.route(message, workout, now.astimezone(TZ).date(), classifier(mode))
+        chip = chips.from_proposal(prop, doc_id)
+        if chip is None or not wilo_data.change(db, uid, doc_id, chip['args']['ops'], False, now).get('ok'):
+            return None, None
+        meta = {k: v for k, v in (prop.get('meta') or {}).items() if k != '_raw'}
+        return chip, meta
+    except Exception as err:
+        print(f'chat: router failed {err!r}', flush=True)
+        return None, None
+
+
+def start_rules_turn(db, uid, chat_id, now, said, rule, meta):
+    """Postgres: a turn answered without Claude (route='rules'). None on Firestore."""
+    if not _pg(db):
+        return None
+    from psycopg.types.json import Jsonb
+    return db.execute('INSERT INTO traces.turns (uid, thread_id, at, user_text, route, route_rule, route_meta) '
+                      "VALUES (%s, %s, %s, %s, 'rules', %s, %s) RETURNING id",
+                      [uid, chat_id, now, said, rule, Jsonb(meta) if meta else None]).fetchone()[0]
+
+
+def rules_turn(db, uid, chat_id, turn_id):
+    """The router's turn a tap completes: this user's, in this chat, answered by rules, not yet completed."""
+    if not _pg(db) or not isinstance(turn_id, int):
+        return None
+    row = db.execute("SELECT id FROM traces.turns WHERE id = %s AND uid = %s AND thread_id = %s AND route = 'rules' "
+                     'AND messages IS NULL AND error IS NULL', [turn_id, uid, chat_id]).fetchone()
+    return row[0] if row else None
+
+
+def save_tap(db, uid, ref, turn_id, now, new, latency_ms, error=None):
+    """Store a tap: its messages (none when it failed) in the chat. No model calls, so no llm_calls rows."""
+    if not _pg(db):
+        if new:
+            n = len(list(ref.collection('turns').stream())) + 1
+            ref.collection('turns').document(f'{n:04d}').set({'messages': json.dumps(new), 'at': now.isoformat(),
+                                                              'route': 'rules'})
+        return
+    from psycopg.types.json import Jsonb
+    db.execute('UPDATE traces.turns SET messages = %s, latency_ms = %s, error = %s WHERE id = %s AND uid = %s',
+               [Jsonb(new) if new else None, latency_ms, error, turn_id, uid])
+
+
 def reply_text(content):
     return '\n\n'.join(b['text'] for b in content if b.get('type') == 'text' and b.get('text')).strip()
 
@@ -479,6 +561,20 @@ def add_chat_routes(s):
         chat_id, ref, ctx, history = thread
         line = screen_line(body.get('screen'))
         text = f'{line}\n{message.strip()}' if line else message.strip()
+        mode = router_mode()
+        if body.get('ask') is True and _pg(db) and rules_turn(db, uid, chat_id, body.get('turnId')):
+            # "Ask Wilo" instead of the router's chip: kept on the router's turn, to count its misses
+            db.execute("""UPDATE traces.turns SET route_meta = coalesce(route_meta, '{}') || '{"asked": true}' """
+                       'WHERE id = %s AND uid = %s', [body['turnId'], uid])
+        if mode != 'off' and body.get('ask') is not True:
+            import anyio
+            chip, meta = await anyio.to_thread.run_sync(
+                lambda: route_message(srv.store(), uid, body.get('screen'), message.strip(), now, mode))
+            if chip:
+                turn_id = start_rules_turn(db, uid, chat_id, now, message.strip(), chip['rule'],
+                                           {'say': chip['say'], 'ops': chip['args']['ops'], **(meta or {})})
+                return JSONResponse({'chatId': chat_id, 'reply': chip['say'], 'tools': [], 'chip': chip, 'ask': True,
+                                     **({'turnId': turn_id} if turn_id else {})}, headers=headers)
         turn_id, started = start_turn(db, uid, chat_id, now, text), time.monotonic()
         reset, linked = srv.CHAT_UID.set(uid), training.CHAT_TURN.set((chat_id, turn_id))
         try:
@@ -495,7 +591,62 @@ def add_chat_routes(s):
         out = {'chatId': chat_id, 'reply': reply, 'tools': used}
         if choices:
             out['choices'] = choices
+        chip = chips.offer(new)
+        if chip:
+            out['chip'] = chip
         return JSONResponse(out, headers=headers)
+
+    @s.custom_route('/chat/apply', methods=['POST', 'OPTIONS'])
+    async def apply(request):
+        """A tap on a chip (#254): run its tool with write=True as this user, no Claude call. {"chatId", "chip":
+        {tool, args, say, rule}, "message"?: the user's line (the typed message the router answered, or the button's
+        label), "screen"?, "turnId"?: the router's turn this tap completes}. Shorthand: {"docId", "ops", "say"?}."""
+        headers = cors(request)
+        if request.method == 'OPTIONS':
+            return Response(status_code=204, headers=headers)
+
+        def fail(status, error):
+            return JSONResponse({'error': error}, status_code=status, headers=headers)
+
+        uid = verified_uid(request)
+        if uid is None:
+            return fail(401, 'sign in again')
+        if uid not in allowed_uids():
+            return fail(403, WAITLIST_REPLY)
+        try:
+            body = await request.json()
+            chip = body.get('chip') or {'tool': 'change_workout', 'say': body.get('say') or 'Yes, save it',
+                                        'args': {'doc_id': body.get('docId'), 'ops': body.get('ops')}}
+            tool, args, say, rule = chips.clean(chip)
+            chat_id, message = body.get('chatId'), body.get('message')
+            assert chat_id is None or isinstance(chat_id, str)
+            assert message is None or (isinstance(message, str) and 0 < len(message.strip()) <= MAX_MESSAGE)
+        except Exception:
+            return fail(400, 'send {"chatId", "chip": {"tool", "args", "say"}, "message"?} or {"docId", "ops"}')
+        db, now, started = srv.store(), datetime.now(timezone.utc), time.monotonic()
+        thread = load_thread(db, uid, chat_id, now)
+        if thread is None:
+            return fail(404, 'chat not found; start a new one')
+        chat_id, ref, _, history = thread
+        said = (message or say).strip()
+        line = screen_line(body.get('screen'))
+        text = f'{line}\n{said}' if line else said
+        turn_id = rules_turn(db, uid, chat_id, body.get('turnId')) or start_rules_turn(
+            db, uid, chat_id, now, said, rule, {'say': say, 'tool': tool})
+        reset, linked = srv.CHAT_UID.set(uid), training.CHAT_TURN.set((chat_id, turn_id))
+        try:
+            result, failed = await run_tool(tool, {**args, 'write': True})
+        finally:
+            srv.CHAT_UID.reset(reset)
+            training.CHAT_TURN.reset(linked)
+        ok = not failed and chips.saved(result)
+        reply = chips.done_text(say, ok)
+        new = chips.tap_messages(pending_results(history), text, tool, args, result, reply) if ok else []
+        save_tap(db, uid, ref, turn_id, now, new, int((time.monotonic() - started) * 1000),
+                 None if ok else 'tap failed')
+        if not ok:
+            print(f'chat: tap failed {result[:300]}', flush=True)
+        return JSONResponse({'chatId': chat_id, 'reply': reply, 'ok': ok, 'tools': [tool]}, headers=headers)
 
 
 # Last: mcp_server imports this module while it builds its server, so it must find add_chat_routes defined.

@@ -349,6 +349,84 @@ class ChatOnPostgresTest(ServerTestCase):
             chat.SPEND_LIMIT, chat.DAILY_LIMIT, chat.uncapped_uids = saved
 
 
+class TapOnPostgresTest(ServerTestCase):
+    """A tap runs the tool (#254): the router's turn and a tap are traces.turns rows with route='rules', no model
+    calls, and the edit names the turn."""
+
+    def setUp(self):
+        super().setUp()
+        self.saved_router = os.environ.pop('WILO_ROUTER', None)
+        self.doc = self.plan()
+        self.screen = {'docId': self.doc, 'name': 'legs', 'exercises': 3, 'sets': 7, 'done': 0, 'at': None}
+
+    def tearDown(self):
+        os.environ.pop('WILO_ROUTER', None)
+        if self.saved_router is not None:
+            os.environ['WILO_ROUTER'] = self.saved_router
+        super().tearDown()
+
+    def post(self, path, body, token='my-token'):
+        return self.http.post(path, json=body, headers=self.h(token)).json()
+
+    def turns(self):
+        return self.conn.execute('SELECT id, route, route_rule, user_text, messages IS NOT NULL, error, route_meta '
+                                 'FROM traces.turns ORDER BY id').fetchall()
+
+    def test_router_turn_then_tap_is_one_rules_turn(self):
+        os.environ['WILO_ROUTER'] = 'rules'
+        chat._client = FakeClaude()
+        r = self.post('/chat', {'message': 'drop calf raise', 'screen': self.screen})
+        self.assertEqual((r['reply'], r['chip']['rule']), ('Drop calf raise?', 'remove'))
+        [(turn_id, route, rule, said, stored, error, meta)] = self.turns()
+        self.assertEqual((r['turnId'], route, rule, said, stored, error), (turn_id, 'rules', 'remove', 'drop calf raise',
+                                                                          False, None))
+        self.assertEqual(meta['say'], 'Drop calf raise?')
+        tap = self.post('/chat/apply', {'chatId': r['chatId'], 'chip': r['chip'], 'message': 'drop calf raise',
+                                        'turnId': r['turnId'], 'screen': self.screen})
+        self.assertTrue(tap['ok'])
+        self.assertEqual([t[:6] for t in self.turns()], [(turn_id, 'rules', 'remove', 'drop calf raise', True, None)])
+        self.assertEqual(self.conn.execute('SELECT count(*) FROM traces.llm_calls').fetchone()[0], 0)
+        self.assertEqual(self.conn.execute("SELECT DISTINCT chat_thread_id, chat_turn FROM training.edits "
+                                           "WHERE reason = 'change_workout'").fetchall(), [(r['chatId'], turn_id)])
+        self.assertEqual([e['name'] for e in self.workouts()[self.doc]['exercises']], ['squat', 'leg curl'])
+        self.assertEqual(chat._client.requests, [])
+        # The turn's messages replay to Claude next time; a tap on the same turn again makes a new one.
+        nxt = FakeClaude(message('end_turn', text('ok')))
+        chat._client = nxt
+        self.post('/chat', {'message': 'thanks', 'chatId': r['chatId']})
+        self.assertIn('the app saved it', nxt.requests[0]['messages'][0]['content'])
+
+    def test_ask_wilo_is_noted_on_the_router_turn(self):
+        os.environ['WILO_ROUTER'] = 'rules'
+        chat._client = FakeClaude(message('end_turn', text('Sure?')))
+        r = self.post('/chat', {'message': 'drop calf raise', 'screen': self.screen})
+        self.post('/chat', {'message': 'drop calf raise', 'screen': self.screen, 'chatId': r['chatId'], 'ask': True,
+                            'turnId': r['turnId']})
+        routes = [(t[1], t[6]) for t in self.turns()]
+        self.assertEqual(routes[0][0], 'rules')
+        self.assertTrue(routes[0][1]['asked'])
+        self.assertEqual(routes[1], ('claude', None))
+
+    def test_a_tap_on_claudes_offer_is_its_own_rules_turn(self):
+        ops = [{'op': 'remove', 'exId': 'x3'}]
+        chat._client = FakeClaude(message('tool_use', tool_use('change_workout', {'doc_id': self.doc, 'ops': ops})),
+                                  message('end_turn', text('Drop calf raises?')))
+        r = self.post('/chat', {'message': 'calves are fried'})
+        self.assertEqual(r['chip']['rule'], 'offer:change_workout')
+        self.assertTrue(self.post('/chat/apply', {'chatId': r['chatId'], 'chip': r['chip'], 'message': 'Yes'})['ok'])
+        turns = self.turns()
+        self.assertEqual([t[1:6] for t in turns], [('claude', None, 'calves are fried', True, None),
+                                                   ('rules', 'offer:change_workout', 'Yes', True, None)])
+        self.assertEqual(self.conn.execute('SELECT count(*) FROM traces.llm_calls').fetchone()[0], 2)
+        self.assertEqual(self.conn.execute("SELECT chat_turn FROM training.edits WHERE reason = 'change_workout' "
+                                           'LIMIT 1').fetchone()[0], turns[1][0])
+
+    def test_a_failed_tap_is_a_rules_turn_with_an_error(self):
+        r = self.post('/chat/apply', {'docId': self.doc, 'ops': [{'op': 'remove', 'exId': 'nope'}]})
+        self.assertFalse(r['ok'])
+        self.assertEqual([t[1:6] for t in self.turns()], [('rules', 'tap', 'Yes, save it', False, 'tap failed')])
+
+
 class ShortcutTest(ServerTestCase):
     """The iPhone Shortcut (#276): a long-lived key, then POST /shortcut/next-set checks today's next set."""
 
