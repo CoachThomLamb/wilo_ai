@@ -53,6 +53,7 @@ from zoneinfo import ZoneInfo
 
 import anthropic
 
+from wilo import choices as offer_mod
 from wilo import data as wilo_data
 from wilo import token_cost, traces, training
 
@@ -94,26 +95,10 @@ _client = None
 _tools = None
 
 # Chat-only tool (#246): not on the connector, since it drives this chat's UI. Its description says what it does,
-# never when to use it: that is coach.md's business. Calling it ends the turn (see turn()).
-CHOICES = 'offer_choices'
-MAX_CHOICES, MAX_CHOICE = 6, 60
-CHOICES_TOOL = {
-    'name': CHOICES,
-    'description': ('Shows short options as tap buttons under your message in the tracker chat. A tap sends that '
-                    "option's text as the user's next message; the user can still type instead. Calling it ends "
-                    'your turn: their answer comes back as their next message.'),
-    'input_schema': {
-        'type': 'object',
-        'properties': {
-            'options': {'type': 'array', 'items': {'type': 'string', 'maxLength': MAX_CHOICE},
-                        'minItems': 2, 'maxItems': MAX_CHOICES,
-                        'description': 'The button labels, in order, e.g. ["Yes", "No"].'},
-            'question': {'type': 'string', 'description': 'Shown as your message if you wrote no text with it.'},
-        },
-        'required': ['options'],
-    },
-}
-CHOICES_SHOWN = 'Shown to the user as buttons. Their answer is their next message.'
+# never when to use it: that is coach.md's business. Calling it ends the turn (see turn()). Its options can carry
+# their action, run on tap without a model call (#255): wilo/choices.py.
+CHOICES, CHOICES_TOOL, CHOICES_SHOWN = offer_mod.CHOICES, offer_mod.TOOL, offer_mod.SHOWN
+MAX_CHOICES, MAX_CHOICE = offer_mod.MAX_CHOICES, offer_mod.MAX_CHOICE
 
 
 def client():
@@ -173,14 +158,8 @@ async def tools():
 
 
 def clean_choices(args):
-    """offer_choices' input → the option labels, or None if they aren't 2-6 short, distinct strings."""
-    opts = args.get('options') if isinstance(args, dict) else None
-    if not isinstance(opts, list) or not all(isinstance(o, str) for o in opts):
-        return None
-    opts = [' '.join(o.split()) for o in opts]
-    if not MAX_CHOICES >= len(opts) >= 2 or not all(0 < len(o) <= MAX_CHOICE for o in opts) or len(set(opts)) < len(opts):
-        return None
-    return opts
+    """offer_choices' input → the button labels, or None if they aren't 2-6 short, distinct labels (wilo/choices.py)."""
+    return offer_mod.clean(args)
 
 
 def pending_results(history):
@@ -299,6 +278,7 @@ def save_turn(db, uid, ref, turn_id, now, history, new, calls, capped, latency_m
         return
     from psycopg.types.json import Jsonb
     turn, rows = traces.turn_rows(new or None, {'calls': calls}, traces.tool_results(history + new), Counter())
+    rows = rows if calls else []  # a tapped choice that ran its action (wilo/choices.py) made no model call
     with db.transaction():
         db.execute('UPDATE traces.turns SET messages = %s, latency_ms = %s, error = %s WHERE id = %s AND uid = %s',
                    [Jsonb(new) if new else None, latency_ms, error or turn['error'], turn_id, uid])
@@ -482,7 +462,10 @@ def add_chat_routes(s):
         turn_id, started = start_turn(db, uid, chat_id, now, text), time.monotonic()
         reset, linked = srv.CHAT_UID.set(uid), training.CHAT_TURN.set((chat_id, turn_id))
         try:
-            new, reply, used, calls, choices = await turn(ctx, history, text)
+            tap = await offer_mod.tap_turn(history, message.strip(), text)  # a tapped choice that carries its action
+            if tap and _pg(db):
+                offer_mod.mark_route(db, uid, turn_id)
+            new, reply, used, calls, choices = tap or await turn(ctx, history, text)
         except anthropic.APIError as err:
             print(f'chat: API error {err!r}', flush=True)
             if turn_id is not None:
