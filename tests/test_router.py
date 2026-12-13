@@ -63,9 +63,11 @@ class Rules(unittest.TestCase):
         self.assertEqual(ops('drop meadow row'), [{'op': 'remove', 'exId': 'x3'}])
 
     def test_to_claude(self):
-        for text in ('drop seated rows and add a set to bench', 'should I drop seated rows?', 'yes',
-                     'I did 3 sets of curls at 25', 'bench felt heavy. drop seated rows'):
+        for text in ('should I drop seated rows?', 'yes', 'I did 3 sets of curls at 25',
+                     'drop seated rows. should I add a set to bench?'):
             self.assertIsNone(ops(text), text)
+        self.assertEqual(len(ops('drop seated rows and add a set to bench')), 2, 'two changes, each a rule')
+        self.assertEqual(ops('bench felt heavy. drop seated rows'), [{'op': 'remove', 'exId': 'x2'}], 'talk skipped')
 
     def test_say(self):
         self.assertEqual(router.route('drop seated rows', W, TODAY)['say'], 'Drop Seated rows?')
@@ -97,10 +99,6 @@ class Classifier(unittest.TestCase):
         p = router.route('ditch the meadow rose thing', W, TODAY,
                          self.stub(intent='remove', exercise='Meadows rows'))
         self.assertEqual(p['rule'], 'classifier:remove')
-
-
-if __name__ == '__main__':
-    unittest.main()
 
 
 class Jev(unittest.TestCase):
@@ -205,3 +203,125 @@ class Referee(unittest.TestCase):
         self.assertEqual(picked['ops'], [{'op': 'remove', 'exId': 'x3'}])
         self.assertTrue(picked['rule'].endswith('+haiku'))
         self.assertIsNone(router.route_refereed('id rather skip the meadows rose thing', W, TODAY, classify, lambda *a: None))
+
+
+class Parsing(unittest.TestCase):
+    """Names, numbers and parts read by Python (#255, feat/255-parsing). Examples are made up, not logged messages."""
+
+    def stub(self, **answer):
+        base = {'intent': 'none', 'exercise': '', 'other': '', 'number': 0, 'day': ''}
+        return lambda text, workout, today: {**base, **answer}
+
+    def test_mentioned(self):
+        self.assertTrue(router._mentioned('Bench press', 'change benchpress to 145'), 'run together')
+        self.assertTrue(router._mentioned('Pushdowns', 'the push downs felt easy'), 'pulled apart')
+        self.assertTrue(router._mentioned('One arm seated row', 'drop the seated rows'), 'only generic words')
+        self.assertFalse(router._mentioned('Shoulder press', 'rest 30 seconds'), '"rest" is not "press"')
+        self.assertFalse(router._mentioned('One arm incline raises', 'I did incline curls', every=True))
+        self.assertTrue(router._mentioned('Face pulls', 'face pull at 30', every=True))
+
+    def test_named(self):
+        self.assertEqual(router.named('lose the meadows rose thing', W['exercises'])['exId'], 'x3')
+        self.assertIsNone(router.named('lose the rows', W['exercises']), 'two rows')
+
+    def test_jev_pick_not_named_python_reads_it(self):
+        self.assertEqual(ops('id rather skip the face pull thing', self.stub(intent='remove', exercise='Bench press')),
+                         [{'op': 'remove', 'exId': 'x4'}])
+
+    def test_real_swap(self):
+        w = {**W, 'exercises': [{'exId': 'd1', 'name': 'Dumbbell bench press', 'sets': 3}]}
+        got = router.route('swap the dumbbell bench press for barbell bench press', w, TODAY)
+        self.assertEqual(got['ops'][0]['exercise']['name'], 'Barbell bench press')
+        self.assertIsNone(router.route('swap barbell curls for curls', W, TODAY), 'nothing new')
+
+    def test_plausible_names(self):
+        for bad in ('like si', 'all that in', 'movement and then I did the shrug', 'after deadlift', 'one'):
+            self.assertFalse(router._plausible(bad), bad)
+        for good in ('Hammer curls', 'One arm push-up airplane', 'Lean away laterals'):
+            self.assertTrue(router._plausible(good), good)
+
+    def test_add_between_and_scheme_first(self):
+        add = self.stub(intent='add')
+        got = ops('add lateral raises between the meadows rows and face pulls', add)
+        self.assertEqual((got[0]['at'], got[0]['exercise']['name']), (3, 'Lateral raises'))
+        got = ops('add 4x8 zercher squats with 95', add)
+        self.assertEqual(got[0]['exercise']['name'], 'Zercher squats')
+        self.assertEqual([(s['lbs'], s['reps']) for s in got[0]['exercise']['sets']], [(95, 8)] * 4)
+        self.assertEqual(ops('can you add any hammer curls?', add)[0]['exercise']['name'], 'Hammer curls')
+        self.assertIsNone(ops('add 3x10 after bench', add), 'no name')
+        self.assertIsNone(ops('add face pull', add), 'already there')
+        w = {**W, 'exercises': [{'exId': 'c1', 'name': 'Seated calf raise', 'sets': 3}]}
+        self.assertEqual(router.route('add lateral raises', w, TODAY, add)['ops'][0]['op'], 'add',
+                         'lateral raises are not the calf raise')
+
+    def test_drop_one_set(self):
+        got = ops('remove set 2 from bench press')
+        self.assertEqual(got, [{'op': 'set', 'exId': 'x1', 'fields': {'sets': SETS[:2]}}])
+        self.assertEqual(len(ops('delete the last set of face pulls')[0]['fields']['sets']), 1)
+        self.assertIsNone(ops('remove step number four from bench press'), 'bench has 3 sets')
+        self.assertIsNone(ops('remove step number four from bench press', self.stub(intent='remove',
+                                                                                     exercise='Bench press')),
+                          'a set, not the exercise')
+
+    def test_move_to_where(self):
+        self.assertEqual(ops('move curls to where the seated rows are'), [{'op': 'move', 'exId': 'x5', 'to': 1}])
+        self.assertEqual(ops('get rid of the face pulls'), [{'op': 'remove', 'exId': 'x4'}])
+
+    def test_parts(self):
+        self.assertEqual(router.parts_of('can you remove the meadows rows and face pulls, please'),
+                         ['can you remove the meadows rows', 'remove face pulls'])
+        self.assertEqual(router.parts_of('drop curls. face pulls are fine'), ['drop curls', 'face pulls are fine'],
+                         'a verb stays in its sentence')
+        self.assertEqual(router.parts_of('drop curls and I did bench and rows'), ['drop curls', 'I did bench', 'rows'],
+                         'talk in between stops the carry')
+
+    def test_several(self):
+        self.assertEqual(ops('remove the meadows rows and face pulls, please', self.stub()),
+                         [{'op': 'remove', 'exId': 'x3'}, {'op': 'remove', 'exId': 'x4'}])
+        self.assertEqual(ops('ok drop the curls. they hurt my elbow', self.stub()),
+                         [{'op': 'remove', 'exId': 'x5'}], 'talk is skipped')
+        self.assertIsNone(ops('drop the curls. or keep them, not sure', self.stub()), 'backed off')
+        self.assertIsNone(ops('drop seated rows and add zercher squats to the end',
+                              self.stub(intent='remove', exercise='Seated rows')),
+                          'two changes, one fails: no guess at the whole')
+
+    def test_reports_are_not_requests(self):
+        self.assertIsNone(ops('I removed a set of face pulls cause they hurt',
+                              self.stub(intent='drop_sets', exercise='Face pulls')))
+        self.assertIsNone(ops('I did 3 sets of cable rows at 20', self.stub(intent='log', exercise='Meadows rows')),
+                          'not the rows in the workout')
+
+    def test_swap_pair(self):
+        got = ops('drop face pulls and just do band pull aparts')
+        self.assertEqual((got[0]['op'], got[0]['exId'], got[0]['exercise']['name']), ('replace', 'x4', 'Band pull aparts'))
+
+    def test_custom_field(self):
+        self.assertEqual(ops('add a custom field “grip” to bench press'),
+                         [{'op': 'set', 'exId': 'x1', 'fields': {'custom_name': 'Grip'}}])
+        got = ops('change bench to 145 and add a custom field for grip', self.stub())
+        self.assertEqual([o['exId'] for o in got], ['x1', 'x1'])
+        self.assertEqual(got[1]['fields'], {'custom_name': 'Grip'})
+
+
+class JevParsing(Jev):
+    """Jev's labels with Python reading the rest of the text."""
+
+    def test_move_next_to_the_one_named(self):
+        got = ops('can we have the bench go after face pulls', self.client(intent=('move_after', 0.9),
+                                                                           exercise=('Bench press', 0.9),
+                                                                           other=('Seated rows', 0.9)))
+        self.assertEqual(got, [{'op': 'move', 'exId': 'x1', 'to': 3}])
+        self.assertIsNone(ops('can we have the curls go after', self.client(intent=('move_after', 0.9),
+                                                                             exercise=('Barbell curls', 0.9))))
+
+    def test_day_from_the_text(self):
+        self.assertEqual(ops('lets shift it all over to tomorrow', self.client(intent=('reschedule', 0.9),
+                                                                               day=('Monday', 0.9))),
+                         [{'op': 'workout', 'assignedFor': '2026-12-13'}])
+        self.assertIsNone(ops('could the face pulls go to tomorrow', self.client(intent=('reschedule', 0.9))),
+                          'one exercise, not the workout')
+        self.assertIsNone(ops('for today move all', self.client(intent=('reschedule', 0.9), day=('Today', 0.9))))
+
+
+if __name__ == '__main__':
+    unittest.main()

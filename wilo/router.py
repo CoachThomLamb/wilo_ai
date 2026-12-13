@@ -184,9 +184,9 @@ EX = r'(?:the )?(?P<ex>[\w’\'\- ]+?)'
 SET_N = r'\d|one|two|three|four|five|six|first|second|third|fourth|fifth|sixth|last|1st|2nd|3rd|4th|5th|6th'
 POLITE = r'(?:,?\s*(?:please|pls|for me|today|instead))*[.!]*'
 RULES = [
-    ('remove', rf'(?:let\'?s |can you |please )?(?:drop|remove|delete|skip|lose|cut|ditch|nix|scrap|get rid of) {EX}{POLITE}',
+    ('remove', rf'(?:drop|remove|delete|skip|lose|cut|ditch|nix|scrap|get rid of) {EX}{POLITE}',
      lambda w, m, t: _with(m, w, lambda ex: remove(w, ex))),
-    ('remove', rf'(?:let\'?s |can you |please )?take {EX} out{POLITE}',
+    ('remove', rf'take {EX} out{POLITE}',
      lambda w, m, t: _with(m, w, lambda ex: remove(w, ex))),
     ('weight', rf'(?:change|set|make|put|bump|drop|up|lower|raise) {EX}(?: weight)? to (?P<n>\d+(?:\.\d+)?)(?: ?(?:lbs?|pounds))?{POLITE}',
      lambda w, m, t: _with(m, w, lambda ex: weight(w, ex, float(m['n'])))),
@@ -203,14 +203,15 @@ RULES = [
                                                   lambda o: move_next_to(w, ex, o, m['rel'] == 'after')))),
     ('move', rf'(?:move|put|do) {EX} (?:to )?where (?:the )?(?P<other>[\w’\'\- ]+?) (?:is|are|was|were|used to be){POLITE}',
      lambda w, m, t: _with(m, w, lambda ex: _with({'ex': m['other']}, w, lambda o: _to_where(w, ex, o)))),
-    ('drop_set', rf'(?:let\'?s |can you |please )?(?:drop|remove|delete|take off|get rid of|lose|cut) (?:the )?(?:(?:set|step) (?:number |#)?(?P<k>{SET_N})|(?P<k2>{SET_N}) (?:set|step)) (?:from|of|on|in|off) {EX}{POLITE}',
+    ('drop_set', rf'(?:drop|remove|delete|take off|get rid of|lose|cut) (?:the )?(?:(?:set|step) (?:number |#)?(?P<k>{SET_N})|(?P<k2>{SET_N}) (?:set|step)) (?:from|of|on|in|off) {EX}{POLITE}',
      lambda w, m, t: _with(m, w, lambda ex: drop_set(w, ex, m['k'] or m['k2']))),
     ('move', rf'(?:move|put|do) {EX} (?:to )?(?:the )?(?P<pos>first|second|third|fourth|1st|2nd|3rd|4th|last|end|next)(?: one)?{POLITE}',
      lambda w, m, t: _with(m, w, lambda ex: _position(w, ex, m['pos']))),
     ('reschedule', rf'(?:move|push|switch|change|bump) (?:this|it|the workout|this workout|today\'?s workout|today|the session)(?: workout)? to (?P<day>today|tomorrow|(?:next |this )?\w+day|\d{{4}}-\d{{2}}-\d{{2}}){POLITE}',
      lambda w, m, t: reschedule(w, _day(m['day'], t))),
 ]
-RULES = [(name, re.compile(rx, re.I), build) for name, rx, build in RULES]
+PRE = r"(?:(?:ok|okay|ya|yeah|yes|so|and|also|then|actually|let'?s|can you|could you|please|pls|just|now),?\s+)*"
+RULES = [(name, re.compile(PRE + rx, re.I), build) for name, rx, build in RULES]
 
 
 def _to_where(w, ex, other):
@@ -297,7 +298,8 @@ def haiku_classifier(client):
 
 JEV = os.environ.get('WILO_JEV_MODEL', 'jev-1.14.0')   # pinned: thresholds are tuned to a version
 JEV_URL = 'https://api.typesafe.ai/v1/systemone'
-SURE = float(os.environ.get('WILO_JEV_SURE', 0.3))   # below this a Jev answer goes to Claude (low: we're experimenting)
+SURE = float(os.environ.get('WILO_JEV_SURE', 0.4))   # below this a Jev answer goes to Claude (0.3-0.6 swept on the real
+# messages, 2026-12-13: 0.4 drops 3 false alarms for no loss; Python's checks do the rest)
 INTENT_CRITERIA = {
     'remove': 'Take one exercise out of the workout',
     'replace': 'Swap one exercise for a different exercise',
@@ -317,7 +319,7 @@ INTENT_CRITERIA = {
 WORD_NUMBERS = {'one': 1, 'a': 1, 'another': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5, 'six': 6}
 NUM = r'\d+(?:\.\d+)?'
 NUMBER = re.compile(rf'({NUM})')
-STOP = r'(?=\s*(?:\d|(?<![a-z])x\b|@|\b(?:with|at|for|after|before|between|in between|into|put|on each|each|please)\b|[,.:;!?]|$))'
+STOP = r'(?=\s*(?:\d|(?<![a-z])x\b|@|\b(?:with|at|for|after|before|between|in between|into|to|put|on each|each|please)\b|[,.:;!?]|$))'
 SWAP_TO = re.compile(rf"\b(?:to|for|with|into)\s+(?:an?\s+|the\s+|some\s+)?(?P<n>[a-z][\w’'\- ]{{2,40}}?){STOP}", re.I)
 ADD_NAME = re.compile(rf"\badd(?:ing)?:?\s+(?:in\s+)?(?:(?:an?|any|some|the|a couple(?: of)?|\d+|one|two|three|four|five"
                       rf"|\d+\s*[x×]\s*\d+)\s+)?(?:(?:more|extra|new)\s+)?(?:sets?\s+of\s+)?(?:planned\s+)?"
@@ -657,7 +659,7 @@ def from_intent(c, workout, today, text=''):
 
 SWAP_PAIR = re.compile(
     rf"(?:(?:let'?s|can you|please|ok|okay)\s+)*(?:drop|remove|lose|ditch|cut|skip|get rid of|take)\s+(?:the\s+)?"
-    rf"(?P<ex>[\w’'\- ]+?)(?:\s+out)?,?\s+(?:and|but)\s+(?:just\s+|instead\s+)?(?:do|put in|put|use|go with|add)\s+"
+    rf"(?P<ex>[\w’'\- ]+?)(?:\s+out)?,?\s+(?:and|but)\s+(?:just\s+|instead\s+)?(?:do|put in|put|use|go with)\s+"
     rf"(?:the\s+|some\s+|an?\s+)?(?P<new>[a-z][\w’'\- ]+?){STOP}", re.I)
 
 
@@ -806,10 +808,8 @@ def route(text, workout, today, classify=None):
         return None
     t = ' '.join(text.split())
     out = rules(t, workout, today)
-    if out or classify is None:
+    if out or len(t) > 300:
         return out
-    if len(t) > 300:
-        return None
     try:
         parts = parts_of(t)
         if 1 < len(parts) <= 5:
