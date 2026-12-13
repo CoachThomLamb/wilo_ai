@@ -500,11 +500,14 @@ def _fill(out, a, text, workout, today):
     if kind == 'other':
         out['intent'] = 'none'
     if kind in ('move_after', 'move_before'):
-        out['other'] = sure('other')
-        rel = NEXT_TO.search(text)   # the text says which one, Jev only guesses
-        if rel and match(rel['o'], workout['exercises']):
+        rel = NEXT_TO.search(text)   # the text says which one; Jev's guess is only a guess
+        other = rel and match(rel['o'], workout['exercises'])
+        guess = a['other']['choice']
+        if rel and not other and guess and _mentioned(rel['o'], guess, every=True):   # two close: Jev's, if it fits
+            other = match(guess, workout['exercises'])
+        out['other'] = other['name'] if other else ''
+        if other:
             out['intent'] = 'move_before' if rel[1].lower() in ('before', 'in front of') else 'move_after'
-            out['other'] = match(rel['o'], workout['exercises'])['name']
     if kind == 'replace':
         m = SWAP_TO.search(text)
         out['other'] = m['n'] if m else ''
@@ -629,6 +632,8 @@ def from_intent(c, workout, today, text=''):
         sc = scheme_of(text)
         return set_scheme(w, ex, {'lbs': sc['lbs']}) if sc.get('lbs') else None
     if kind == 'scheme':
+        if re.search(r'\badd\b', text, re.I):
+            return None   # "change add seated back to 3x10": a new exercise, not this one's sets
         return set_scheme(w, ex, scheme_of(text))
     if kind == 'log':
         # a report names what was done; it's often not in the workout ("one set of incline curls" isn't "One arm
@@ -714,7 +719,8 @@ def _one(text, workout, today, classify):
     return {**one, 'rule': 'classifier:' + c['intent'], 'meta': c} if one else None
 
 
-BACK_OFF = re.compile(r"\b(keep|never ?mind|nvm|cancel|scratch|wait|instead|or|rather|unless|maybe)\b", re.I)
+BACK_OFF = re.compile(r"\b(keep|never ?mind|nvm|cancel|scratch that|wait|instead|rather|unless|maybe|or (?:keep|put|"
+                      r"move|leave|just|do))\b", re.I)
 
 
 def _several(parts, workout, today, classify, text=None):
