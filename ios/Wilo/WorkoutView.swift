@@ -15,7 +15,7 @@ struct WorkoutView: View {
     var body: some View {
         NavigationStack {
             content
-                .navigationTitle(tracker.current?.name ?? "Wilo")
+                .navigationTitle(tracker.current == nil ? "Wilo" : "")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { toolbar }
                 .safeAreaInset(edge: .bottom) { VStack(spacing: 0) { statusBar; chatBar } }
@@ -53,15 +53,32 @@ struct WorkoutView: View {
     @ViewBuilder private var content: some View {
         if let c = tracker.current {
             let next = nextSet(c.exercises)
-            List {
-                ForEach(Array(c.exercises.enumerated()), id: \.element.id) { e, x in
-                    if !x.removed {
-                        ExerciseSection(exercise: x, index: e, next: next?.exercise == e ? next?.set : nil, typing: $typing)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    titleBlock(c)
+                    ForEach(Array(c.exercises.enumerated()), id: \.element.id) { e, x in
+                        if !x.removed {
+                            ExerciseSection(exercise: x, index: e, next: next?.exercise == e ? next?.set : nil,
+                                            typing: $typing)
+                        }
+                    }
+                    if !c.finished {
+                        Button { typing = false; finishing = true } label: {
+                            Text("Finish")
+                                .font(.system(size: 18, weight: .medium))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(Theme.moss, in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+                        .padding(.bottom, 24)
                     }
                 }
             }
-            .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
             .background(Theme.stone)
         } else if tracker.loaded {
             ContentUnavailableView {
@@ -161,8 +178,24 @@ struct WorkoutView: View {
             if let until = tracker.restUntil {
                 RestBar(until: until)
             }
-            status
+            if tracker.current == nil { status }
         }
+    }
+
+    /// The workout's name, big, with the save status under it (the web's header).
+    private func titleBlock(_ c: TrackerModel.Current) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(c.name.isEmpty ? "Workout" : c.name)
+                .font(.system(size: 28, weight: .bold))
+            if !tracker.status.isEmpty {
+                Text(tracker.status)
+                    .font(.system(size: 12))
+                    .foregroundStyle(tracker.statusIsError ? Theme.clay : Theme.bark)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 2)
+        .padding(.bottom, 6)
     }
 
     @ViewBuilder private var status: some View {
@@ -177,6 +210,8 @@ struct WorkoutView: View {
     }
 }
 
+/// One exercise, laid out like the web tracker (fe/index.html): name, note, coach cue, then a compact set table.
+/// Flat on the page with a hairline under it; the note and cue take no room when there's none.
 private struct ExerciseSection: View {
     @Environment(TrackerModel.self) private var tracker
     let exercise: Exercise
@@ -185,36 +220,60 @@ private struct ExerciseSection: View {
     let next: Int?
     var typing: FocusState<Bool>.Binding
 
-    var body: some View {
-        Section {
-            header.listRowBackground(Theme.card)
-            ForEach(exercise.sets.indices, id: \.self) { s in
-                SetRow(exercise: exercise, e: index, s: s, isNext: next == s, typing: typing)
-            }
-            Button("+ Add Set") { tracker.addSet(index) }.font(.subheadline).listRowBackground(Theme.card)
-        } header: {
-            Text(exercise.name).font(.headline).foregroundStyle(.primary).textCase(nil)
-        } footer: {
-            let lines = [exercise.cue, exercise.note].filter { !$0.isEmpty }
-            if !lines.isEmpty { Text(lines.joined(separator: "\n")) }
-        }
-    }
+    private var custom: String? { exercise.custom_name.flatMap { $0.isEmpty ? nil : $0 } }
 
-    private var header: some View {
-        HStack {
-            Text("Set").frame(width: 32, alignment: .leading)
-            if !exercise.timed { Text("lbs").frame(maxWidth: .infinity) }
-            Text(exercise.timed ? "secs" : "reps").frame(maxWidth: .infinity)
-            if let f = exercise.custom_name, !f.isEmpty { Text(f).lineLimit(1).frame(maxWidth: .infinity) }
-            Text("✓").frame(width: 36)
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(exercise.name)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(Theme.moss)
+                .padding(.bottom, 4)
+            if !exercise.note.isEmpty {
+                Text(exercise.note).font(.system(size: 16)).foregroundStyle(Theme.bark).padding(.bottom, 8)
+            }
+            if !exercise.cue.isEmpty {
+                (Text("Coach  ").foregroundStyle(Theme.moss).fontWeight(.medium) + Text(exercise.cue))
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.bark)
+                    .padding(.bottom, 6)
+            }
+            Grid(horizontalSpacing: 10, verticalSpacing: 6) {
+                GridRow {
+                    Text("Set").frame(width: 28)
+                    if !exercise.timed { Text("lbs") }
+                    Text(exercise.timed ? "secs" : "reps")
+                    if let custom { Text(custom).lineLimit(1) }
+                    Text("✓").frame(width: 40)
+                }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.bark)
+                ForEach(exercise.sets.indices, id: \.self) { s in
+                    SetRow(exercise: exercise, custom: custom, e: index, s: s, isNext: next == s, typing: typing)
+                }
+            }
+            .padding(.top, 2)
+            Button { tracker.addSet(index) } label: {
+                Text("+ Add Set")
+                    .font(.system(size: 16))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+                    .background(Theme.field, in: RoundedRectangle(cornerRadius: 10))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.primary)
+            .padding(.top, 14)
         }
-        .font(.caption).foregroundStyle(.secondary)
+        .padding(.horizontal, 16)
+        .padding(.top, 14)
+        .padding(.bottom, 10)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.bark.opacity(0.2)).frame(height: 1) }
     }
 }
 
 private struct SetRow: View {
     @Environment(TrackerModel.self) private var tracker
     let exercise: Exercise
+    let custom: String?
     let e: Int
     let s: Int
     let isNext: Bool
@@ -222,36 +281,55 @@ private struct SetRow: View {
 
     var body: some View {
         let set = exercise.sets[s]
-        HStack {
-            Text("\(s + 1)").frame(width: 32, alignment: .leading).foregroundStyle(.secondary)
+        let done = set.done
+        GridRow {
+            Text("\(s + 1)")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(isNext ? Theme.moss : .primary)
+                .frame(width: 28)
             if !exercise.timed {
-                AmountField(value: set.lbs) { tracker.setLbs(e, s, $0) }.focused(typing)
+                AmountField(value: set.lbs, done: done) { tracker.setLbs(e, s, $0) }.focused(typing)
             }
-            AmountField(value: set.reps) { tracker.setReps(e, s, $0) }.focused(typing)
-            if let f = exercise.custom_name, !f.isEmpty {
-                TextField(f, text: Binding(get: { set.custom ?? "" }, set: { tracker.setCustom(e, s, $0) }))
+            AmountField(value: set.reps, done: done) { tracker.setReps(e, s, $0) }.focused(typing)
+            if let custom {
+                TextField(custom, text: Binding(get: { set.custom ?? "" }, set: { tracker.setCustom(e, s, $0) }))
                     .multilineTextAlignment(.center)
-                    .modifier(FieldStyle())
+                    .modifier(CellStyle(done: done))
                     .focused(typing)
             }
-            Button {
-                tracker.toggle(e, s)
-            } label: {
-                Image(systemName: set.done ? "checkmark.circle.fill" : "circle")
-                    .font(.title2)
-                    .foregroundStyle(set.done ? Theme.moss : Theme.bark)
+            Button { tracker.toggle(e, s) } label: {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(done ? Color.white : Theme.bark.opacity(0.6))
+                    .frame(width: 36, height: 32)
+                    .background(done ? Theme.moss : Theme.field, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(done ? Theme.moss : Theme.bark.opacity(0.25)))
             }
-            .buttonStyle(.borderless)
-            .frame(width: 36)
-            .accessibilityLabel(set.done ? "Done, set \(s + 1)" : "Check set \(s + 1)")
+            .buttonStyle(.plain)
+            .frame(width: 40)
+            .accessibilityLabel(done ? "Done, set \(s + 1)" : "Check set \(s + 1)")
         }
-        .listRowBackground(isNext ? Theme.moss.opacity(0.14) : Theme.card)
+    }
+}
+
+/// A set's input box, as on the web: 32 high, filled, no border; green once the set is done.
+private struct CellStyle: ViewModifier {
+    let done: Bool
+    func body(content: Content) -> some View {
+        content
+            .font(.system(size: 16, weight: .medium).monospacedDigit())
+            .foregroundStyle(done ? Theme.moss : .primary)
+            .frame(maxWidth: .infinity)
+            .frame(height: 32)
+            .background(done ? Theme.moss.opacity(0.16) : Theme.field, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.bark.opacity(done ? 0 : 0.18)))
     }
 }
 
 /// A weight, reps or seconds: a number, or blank. Keeps what you type ("22.") until it's a number.
 private struct AmountField: View {
     let value: Amount
+    var done = false
     let onChange: (Amount) -> Void
     @State private var text = ""
 
@@ -259,8 +337,7 @@ private struct AmountField: View {
         TextField("", text: $text)
             .keyboardType(.decimalPad)
             .multilineTextAlignment(.center)
-            .modifier(FieldStyle())
-            .frame(maxWidth: .infinity)
+            .modifier(CellStyle(done: done))
             .onAppear { text = value.description }
             .onChange(of: text) { _, t in
                 let parsed = Self.parse(t)
