@@ -19,6 +19,8 @@ import os
 import re
 from datetime import date, timedelta
 
+from wilo import router_read
+
 HAIKU = os.environ.get('WILO_ROUTER_MODEL', 'claude-haiku-5-5')
 DAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
 ORDINALS = {'first': 0, 'second': 1, 'third': 2, 'fourth': 3, 'fifth': 4, '1st': 0, '2nd': 1, '3rd': 2, '4th': 3}
@@ -313,7 +315,7 @@ INTENT_CRITERIA = {
     'move_to': 'Move one exercise to a numbered position (first, second, last ...)',
     'reschedule': 'Move the whole workout to another day',
     'log': 'Report sets already done (weights, reps) so they get recorded',
-    'lookup': 'Ask what they did before on an exercise: the weight, sets or reps last time',
+    **router_read.CRITERIA,   # lookups: lookup, last_workout, day_workout, workout_count
     'other': 'Anything else: advice, planning a workout, a question that needs judgement, a yes/no reply, chat',
 }
 WORD_NUMBERS = {'one': 1, 'a': 1, 'another': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5, 'six': 6}
@@ -324,8 +326,6 @@ SWAP_TO = re.compile(rf"\b(?:to|for|with|into)\s+(?:an?\s+|the\s+|some\s+)?(?P<n
 ADD_NAME = re.compile(rf"\badd(?:ing)?:?\s+(?:in\s+)?(?:(?:an?|any|some|the|a couple(?: of)?|\d+|one|two|three|four|five"
                       rf"|\d+\s*[x×]\s*\d+)\s+)?(?:(?:more|extra|new)\s+)?(?:sets?\s+of\s+)?(?:planned\s+)?"
                       rf"(?P<n>[a-z][a-z’'\- ]{{2,50}}?){STOP}", re.I)
-LOOKUP_NAME = re.compile(rf"\b(?:for|on|did|of|my last|last)\s+(?:the\s+|my\s+)?(?P<n>[a-z][\w’'\- ]{{2,30}}?)"
-                         rf"(?=\s*(?:\?|,|\.|$|\b(?:weights?|last|in|how|did|and|sets?|was)\b))", re.I)
 
 
 def _n(x):
@@ -443,17 +443,6 @@ def add(w, text):
             'say': f"Add {name} {_desc(sets)}" + (f" at number {at + 1}?" if at < len(exercises) else '?')}
 
 
-def lookup(w, c, text):
-    m = LOOKUP_NAME.search(text)
-    ex = match(m['n'], w['exercises']) if m else None
-    if not ex and c.get('exercise'):
-        ex = match(c['exercise'], w['exercises'])
-    name = ex['name'] if ex else (m['n'].strip() if m else '')
-    if not name:
-        return None
-    return {'ops': [], 'read': {'tool': 'exercise_history', 'name': name}, 'say': f"What you did last time on {name}"}
-
-
 def jev_classifier(key, http=None):
     """A classify(text, workout, today) → intent dict from one Jev call (TypeSafe, ~0.002¢). Jev only picks
     labels: which change, which listed exercise, which day. Numbers and new names come from the text in Python
@@ -463,7 +452,7 @@ def jev_classifier(key, http=None):
 
     def classify(text, workout, today):
         names = {}
-        for e in workout['exercises']:
+        for e in workout.get('exercises') or []:
             names.setdefault(e['name'], e)   # option keys must be unique
         listed = list(names)
         days = {d.capitalize(): d for d in DAYS}
@@ -476,13 +465,15 @@ def jev_classifier(key, http=None):
             'day': {'type': 'choice', 'instructions': f'If the workout moves to another day, which day? '
                     f'Today is {today:%A}.', 'criteria': {'Today': None, 'Tomorrow': None, **{d: None for d in days}}},
         }
+        if not listed:   # no workout on screen: only a lookup can come of it
+            questions = {k: q for k, q in questions.items() if k not in ('exercise', 'other')}
         state = {'message': text, 'workout': [f"{i + 1}. {n}" for i, n in enumerate(listed)]}
         r = http.post(JEV_URL, headers={'Authorization': f'Bearer {key}'},
                       json={'model': JEV, 'state': state, 'questions': questions})
         r.raise_for_status()
         body = r.json()
         a = body['answers']
-        sure = lambda q: a[q]['choice'] if a[q]['confidence'] >= SURE else ''
+        sure = lambda q: a[q]['choice'] if q in a and a[q]['confidence'] >= SURE else ''
         out = {'intent': sure('intent') or 'none', 'exercise': sure('exercise'), 'other': '', 'number': 0, 'day': '',
                '_jev': {k: {x: v for x, v in ans.items() if x != 'probabilities'} for k, ans in a.items()},
                '_usage': body.get('usage', {})}
@@ -497,7 +488,7 @@ NEXT_TO = re.compile(rf"\b(after|before|in front of|behind)\s+(?:the\s+|my\s+)?(
 
 def _fill(out, a, text, workout, today):
     """Jev's labels for one intent → the numbers, names and day it needs, read from the text."""
-    sure = lambda q: a[q]['choice'] if a[q]['confidence'] >= SURE else ''
+    sure = lambda q: a[q]['choice'] if q in a and a[q]['confidence'] >= SURE else ''
     kind = out['intent']
     if kind == 'other':
         out['intent'] = 'none'
@@ -607,8 +598,8 @@ def from_intent(c, workout, today, text=''):
         return reschedule(w, day) if today <= day <= today + timedelta(days=14) else None
     if kind == 'add':
         return add(w, text)
-    if kind == 'lookup':
-        return lookup(w, c, text)
+    if kind in router_read.KINDS:
+        return router_read.propose(kind, w, c, text, today)
     ex = match(c.get('exercise', ''), w['exercises'])
     if not ex or not _mentioned(ex['name'], text):
         # Jev picked one the message doesn't name: Python reads it, except for a report of sets done ("log"),
@@ -808,9 +799,19 @@ def _several(parts, workout, today, classify, text=None):
 def route(text, workout, today, classify=None):
     """One message → a proposal, or None for Claude. Rules first (free), then the classifier if given; a message
     with several changes is split and every part must work."""
-    if not workout or not workout.get('exercises') or not text or not text.strip():
+    if not text or not text.strip():
         return None
     t = ' '.join(text.split())
+    if not workout or not workout.get('exercises'):   # no workout on screen: a lookup or Claude
+        if classify is None or len(t) > 300:
+            return None
+        bare = {**(workout or {}), 'exercises': []}
+        try:
+            c = classify(t, bare, today)
+            one = from_intent(c, bare, today, t)
+        except Exception:
+            return None
+        return {**one, 'rule': 'classifier:' + c['intent'], 'meta': c} if one and one.get('read') else None
     out = rules(t, workout, today)
     if out or len(t) > 300:
         return out
@@ -854,7 +855,7 @@ def candidates(c, workout, today, text, k=3):
     for kind, p1 in sorted(pi.items(), key=lambda kv: -kv[1])[:5]:
         if kind == 'other':
             continue
-        exs = [('', 1.0)] if kind in ('reschedule', 'add', 'lookup') else sorted(pe.items(), key=lambda kv: -kv[1])[:3]
+        exs = [('', 1.0)] if kind in ('reschedule', 'add', *router_read.KINDS) else sorted(pe.items(), key=lambda kv: -kv[1])[:3]
         combos += [(p1 * p2, kind, ex) for ex, p2 in exs]
     out, seen = [], set()
     for score, kind, ex in sorted(combos, key=lambda t: -t[0]):
