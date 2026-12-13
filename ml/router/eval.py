@@ -42,15 +42,74 @@ def same(p, op):
         return p['to'] == op['to']
     if p['op'] == 'workout':
         return p.get('assignedFor') == op.get('assignedFor')
+    if p['op'] == 'set' and 'sets' not in p['fields']:   # name, cue, custom field: the same value
+        return all(str(v).lower() == str(op['fields'].get(k, '')).lower() for k, v in p['fields'].items())
     if p['op'] == 'set':
         mine, theirs = p['fields'].get('sets'), op['fields'].get('sets')
         if not isinstance(theirs, list) or not mine:
             return False
         # every field my sets set (lbs, reps, done) agrees with Claude's on at least half the sets
+        theirs = [{**t, 'lbs': t.get('lbs', t.get('weight'))} for t in theirs]   # Claude sometimes wrote "weight"
         hits = sum(all(str(m.get(k)) == str(t.get(k)) for k in ('lbs', 'reps') if m.get(k) not in ('', None))
                    for m, t in zip(mine, theirs))
-        return hits >= max(1, len(theirs) // 2) and abs(len(mine) - len(theirs)) <= 1
+        # the cases don't know how many sets an exercise had: a weight-only change (no reps in my sets) keeps
+        # whatever count it had, so only a change that sets reps or a count is held to Claude's count
+        counted = any(m.get('reps') not in ('', None) for m in mine)
+        return hits >= max(1, min(len(mine), len(theirs)) // 2) and (not counted or abs(len(mine) - len(theirs)) <= 1)
     return False
+
+
+class CachedHttp:
+    """An httpx.Client stand-in for jev_classifier: same request body → the answer from last time."""
+    FILE = HERE / 'results' / 'jev_cache.jsonl'
+
+    def __init__(self):
+        import threading
+        import httpx
+        self.http, self.lock, self.hits, self.misses = httpx.Client(timeout=20), threading.Lock(), 0, 0
+        self.FILE.parent.mkdir(exist_ok=True)
+        self.seen = {}
+        if self.FILE.exists():
+            for line in open(self.FILE):
+                k, v = json.loads(line)
+                self.seen[k] = v
+
+    def post(self, url, headers=None, json=None):
+        import json as js
+        key = js.dumps(json, sort_keys=True)
+        if key in self.seen:
+            self.hits += 1
+            return _Reply(self.seen[key])
+        r = self.http.post(url, headers=headers, json=json)
+        r.raise_for_status()
+        body = r.json()
+        with self.lock:
+            self.misses += 1
+            self.seen[key] = body
+            with open(self.FILE, 'a') as f:
+                f.write(js.dumps([key, body]) + '\n')
+        return _Reply(body)
+
+
+class _Reply:
+    def __init__(self, body):
+        self.body = body
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self.body
+
+
+def workout_of(c):
+    """The case's workout before the turn. Exercises read from training.* (ex_from "db") are today's plan, after
+    the turn: an exercise Claude added in this turn is taken back out, or "add X" would look like X was there."""
+    ex = c['exercises']
+    if c.get('ex_from') == 'db' and c['label']['kind'] == 'change':
+        added = {router._norm(op['exercise'].get('name', '')) for op in c['label']['ops'] if op['op'] == 'add'}
+        ex = [e for e in ex if router._norm(e['name']) not in added]
+    return {'docId': c['doc_id'], 'name': '', 'exercises': [{**e, 'sets': 3} for e in ex]}
 
 
 def verdict(prop, label):
@@ -75,6 +134,8 @@ def main():
     ap.add_argument('--referee', choices=['haiku'], help='Haiku picks among the top 3 chips when Jev is unsure')
     ap.add_argument('--top', type=int, default=0, help='score up to N chips per message (route_top)')
     ap.add_argument('--workers', type=int, default=10, help='calls at once')
+    ap.add_argument('--cache', action='store_true', help='reuse Jev answers for the same request '
+                    '(results/jev_cache.jsonl): reruns after a Python-only change cost nothing')
     ap.add_argument('--show', type=int, default=40, help='how many misses/wrongs to print')
     a = ap.parse_args()
     import os
@@ -82,7 +143,7 @@ def main():
     if a.classifier:
         if a.classifier == 'jev':
             key = os.environ.get('TYPESAFE_API_KEY') or (Path.home() / '.config/wilo/typesafe_key').read_text().strip()
-            classify = router.jev_classifier(key)
+            classify = router.jev_classifier(key, http=CachedHttp() if a.cache else None)
         else:
             import anthropic
             key = os.environ.get('ANTHROPIC_API_KEY') or (Path.home() / '.config/wilo/anthropic_key').read_text().strip()
@@ -106,7 +167,7 @@ def main():
         if change and c['text'].strip().lower().rstrip('.!') in CONFIRM:
             t['change by a typed yes (#254, not the router)'] += 1
             return None, t, tok, ref
-        w = {'docId': c['doc_id'], 'name': '', 'exercises': [{**e, 'sets': 3} for e in c['exercises']]}
+        w = workout_of(c)
         today = datetime.fromisoformat(c['at']).astimezone(ZoneInfo('America/Toronto')).date()
         meta, chips = {}, []
 
@@ -163,7 +224,7 @@ def main():
             ref_tokens.update(ref)
             if i % 50 == 0 or i == len(cases):
                 print(f'  {i}/{len(cases)} messages ({time.time() - t0:.0f}s)', flush=True)
-    out = HERE / 'results' / f"{a.classifier or 'rules'}-{datetime.now():%Y%m%d-%H%M}.jsonl"
+    out = HERE / 'results' / f"{a.classifier or 'rules'}-{datetime.now():%Y%m%d-%H%M%S}.jsonl"
     out.parent.mkdir(exist_ok=True)
     out.write_text(''.join(json.dumps(r, ensure_ascii=False) + '\n' for r in rows))
     for k in sorted(tally):
