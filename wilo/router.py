@@ -84,6 +84,18 @@ def remove(w, ex):
     return {'ops': [{'op': 'remove', 'exId': ex['exId']}], 'say': f"Drop {ex['name']}?"}
 
 
+NOT_A_NAME = re.compile(r"\b(i|im|i’m|it|its|that|this|those|them|all|me|my|you|we|what|which|so|then|did|do|was|"
+                        r"were|is|are|reflect|update|like|just|instead|each|side|reps?|sets?|lbs?|pounds|seconds|"
+                        r"exercise|workout|one|ones)\b|\d", re.I)
+
+
+def _plausible(name):
+    """Could this be an exercise's name ("hammer curls"), not a stretch of talk ("all that in", "like si")?"""
+    words = name.split()
+    return (0 < len(words) <= 6 and len(name) <= 60 and len(words[-1]) >= 3 and not NOT_A_NAME.search(name)
+            and not re.match(r'(?:after|before|between|with|at|for|to|in|and|or|but)\b', name, re.I))
+
+
 def _same_name(a, b):
     """"curls" for "Barbell curls": the new name says nothing the old one doesn't. "Barbell bench press" for
     "Dumbbell bench press" is a real swap."""
@@ -93,9 +105,7 @@ def _same_name(a, b):
 
 def replace(w, ex, new_name):
     new_name = new_name.strip().rstrip('.!')
-    if (not new_name or _same_name(new_name, ex['name']) or len(new_name) > 60
-            or re.search(r'\d|\b(reps?|sets?|lbs?|pounds|seconds|each|side|like|just|those|them|it|instead)\b',
-                         new_name, re.I) or len(new_name.split()[-1]) < 3):
+    if not new_name or _same_name(new_name, ex['name']) or not _plausible(new_name):
         return None
     sets = [{'lbs': '', 'reps': s.get('reps', 10), **({'custom': s['custom']} if s.get('custom') else {})}
             for s in _sets(ex)] or [{'lbs': '', 'reps': 10}] * 3
@@ -406,9 +416,7 @@ def add(w, text):
     if not m:
         return None
     name = m['n'].strip()
-    if (not name or _already(name, w['exercises'])
-            or re.search(r'\b(sets?|reps?|exercise|it|one|them|workout)\b|^(?:after|before|between|with|at|for|to|in)\b',
-                         name, re.I)):
+    if not name or _already(name, w['exercises']) or not _plausible(name):
         return None
     sc = scheme_of(text)
     exercises = w['exercises']
@@ -540,18 +548,23 @@ def _words(s):
     return w + [a + b for a, b in zip(w, w[1:])]
 
 
-def _mentioned(name, text):
+def _mentioned(name, text, every=False):
     """Is the exercise named in the message (allowing typos and dictation)? Jev always picks one; this checks it.
     A word counts when it's 4+ letters and says something ("seated" alone doesn't); a name of only such words
-    ("Seated row") falls back to all of its words of 3+ letters."""
+    ("Seated row") falls back to all of its words of 3+ letters. every: all of those words, not just one ("incline
+    curls" doesn't name "One arm incline raises")."""
     if not text:
         return True
     said = _words(text)
-    words = [w for w in _words(name) if len(w) >= 4 and w not in GENERIC]
-    if not words:
-        words = [w for w in _norm(name).split() if len(w) >= 3]
-    return any(w == x or (len(w) >= 4 and w[0] == x[0] and difflib.SequenceMatcher(None, w, x).ratio() >= 0.75)
-               for w in words for x in said)
+    norm = _norm(name).split()
+    single = [w for w in norm if len(w) >= 4 and w not in GENERIC] or [w for w in norm if len(w) >= 3]
+    pairs = [a + b for a, b in zip(norm, norm[1:])]
+    heard = lambda w, r=0.75: any(w == x or (len(w) >= 4 and w[0] == x[0] and difflib.SequenceMatcher(
+        None, w, x).ratio() >= r) for x in said)
+    pair = any(heard(p, 0.9) for p in pairs)   # a run-together pair ("pushdown" for "push downs")
+    if every:
+        return bool(single) and (all(heard(w) for w in single) or pair)
+    return pair or any(heard(w) for w in single)
 
 
 def named(text, exercises):
@@ -618,6 +631,11 @@ def from_intent(c, workout, today, text=''):
     if kind == 'scheme':
         return set_scheme(w, ex, scheme_of(text))
     if kind == 'log':
+        # a report names what was done; it's often not in the workout ("one set of incline curls" isn't "One arm
+        # incline raises"), or several things at once: only a short report that names all of the exercise
+        if text and (len(text) > 120 or not _mentioned(ex['name'], text, every=True)
+                     or re.search(r'super ?set|followed|\bthen\b', text, re.I)):
+            return None
         return log(w, ex, scheme_of(text))
     if kind in ('add_sets', 'drop_sets'):
         n = int(n) if float(n).is_integer() and n >= 1 else 1
@@ -632,24 +650,38 @@ def from_intent(c, workout, today, text=''):
 
 # ---- several changes in one message: split, route each part on the workout as the parts before left it ----
 
-SPLIT = re.compile(r'\s*(?:[.;!]\s+|\n+|,?\s+\b(?:and then|and also|then|also|and|plus)\b\s+|,\s+(?=[a-z]))\s*', re.I)
+SENTENCES = re.compile(r'(?:[.;!?]+\s+|\n+)')
+SPLIT = re.compile(r'\s*(?:,?\s+\b(?:and then|and also|then|also|and|plus)\b\s+|,\s+(?=[a-z]))\s*', re.I)
 VERB = re.compile(r'\b(drop|remove|delete|skip|lose|cut|ditch|get rid of|add|move|put|swap|change|replace|switch|'
                   r'set|take|sub)\b', re.I)
+REPORT = re.compile(r"(?:so |and |but |then |actually,? |ok,? )*(?:i|we)(?:’m|'m| am| just| also| then)?\s+"
+                    r"(?:did|do|was|were|used|replaced|switched|swapped|added|removed|dropped|finished|tried|got|had)\b",
+                    re.I)
+FILLER = re.compile(r'(?:please|pls|thanks|thank you|ok|okay|cool|great|ty)[.!]*', re.I)
+
+
+def _asks(p):
+    """The verb a part asks for a change with ("drop", "add" ...), or None: no verb, or a report ("I just did ...
+    to switch those up")."""
+    return None if REPORT.match(p) else VERB.search(p)
 
 
 def parts_of(t):
-    """A message → its parts, one change each. A part with no verb of its own takes the last part's: "can you drop
-    meadows rows and cable rows" → ["can you drop meadows rows", "drop cable rows"]."""
-    out, verb = [], None
-    for p in (p.strip(' ,') for p in SPLIT.split(t)):
-        if not p:
-            continue
-        v = VERB.search(p)
-        if v:
-            verb = v[1].lower()
-        elif verb and out and not re.match(r'(?:i|it|its|it’s|that|this|we|you|ok|okay|yes|ya|no)\b', p, re.I):
-            p = f'{verb} {p}'
-        out.append(p)
+    """A message → its parts, one change each: sentences, then "and" / "then" / commas inside one. A part with no
+    verb of its own takes the last verb of its sentence: "can you drop meadows rows and cable rows" →
+    ["can you drop meadows rows", "drop cable rows"]. "please" and "thanks" alone aren't parts."""
+    out = []
+    for sentence in SENTENCES.split(t):
+        verb = None
+        for p in (p.strip(' ,') for p in SPLIT.split(sentence)):
+            if not p or FILLER.fullmatch(p):
+                continue
+            v = _asks(p)
+            if v:
+                verb = v[1].lower()
+            elif verb and not re.match(r'(?:i|it|its|it’s|that|this|we|you|ok|okay|yes|ya|no|make|so|but)\b', p, re.I):
+                p = f'{verb} {p}'
+            out.append(p)
     return out
 
 
@@ -682,9 +714,20 @@ def _one(text, workout, today, classify):
     return {**one, 'rule': 'classifier:' + c['intent'], 'meta': c} if one else None
 
 
-def _several(parts, workout, today, classify):
-    ops, says, metas, cur = [], [], [], workout
+BACK_OFF = re.compile(r"\b(keep|never ?mind|nvm|cancel|scratch|wait|instead|or|rather|unless|maybe)\b", re.I)
+
+
+def _several(parts, workout, today, classify, text=None):
+    """Each part with a verb routed on the workout as the parts before left it; all must work. Parts with no verb
+    ("ok", "they are shit", "legs aren't ready yet") are talk and skipped, unless one backs off a change made
+    before it ("drop X. Or keep it")."""
+    ops, says, metas, cur, done = [], [], [], workout, False
     for p in parts:
+        if not _asks(p):
+            if done and BACK_OFF.search(p):
+                return None
+            continue
+        done = True
         one = _one(p, cur, today, classify)
         if (not one or one.get('read') or not one['ops']
                 or any(str(o.get('exId', '')).startswith('new') for o in one['ops'])):
@@ -693,6 +736,13 @@ def _several(parts, workout, today, classify):
         says.append(one['say'].rstrip('?'))
         metas.append(one.get('meta'))
         cur = _apply(cur, one['ops'])
+    if not ops:
+        return None
+    if len(says) == 1:   # one change and some talk: the whole message may say more about it ("Add: X. 3x10 @ 40")
+        whole = _one(text or ' '.join(parts), workout, today, classify)
+        if whole and whole['ops'] and not whole.get('read'):
+            return whole
+        return {'ops': ops, 'say': says[0] + '?', 'rule': 'part:' + one['rule'], 'meta': metas[0]}
     return {'ops': ops, 'say': '; '.join(says) + '?', 'rule': 'several', 'meta': {'parts': metas}}
 
 
@@ -710,10 +760,17 @@ def route(text, workout, today, classify=None):
     try:
         parts = parts_of(t)
         if 1 < len(parts) <= 5:
-            out = _several(parts, workout, today, classify)
+            out = _several(parts, workout, today, classify, t)
             if out:
                 return out
-        return _one(t, workout, today, classify)
+            if sum(bool(_asks(p)) for x in SENTENCES.split(t) for p in SPLIT.split(x) if p) > 1:
+                return None   # several changes and one didn't work: a guess at the whole would be one of them
+        out = _one(t, workout, today, classify)
+        pieces = [p for x in SENTENCES.split(t) for p in SPLIT.split(x) if p]
+        if out and not out['rule'].endswith('log') and any(REPORT.match(p) for p in pieces) \
+                and not any(_asks(p) for p in pieces):
+            return None   # "I removed a set of chest flies": what they did, not what to do
+        return out
     except Exception:   # the router must never block a message
         return None
 
