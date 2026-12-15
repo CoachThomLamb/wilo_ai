@@ -23,7 +23,7 @@ CHAT_TURN = ContextVar('chat_turn', default=(None, None))
 KINDS = {'workout': 'workouts', 'workout_exercise': 'workout_exercises', 'set': 'sets'}
 FIELDS = {  # what write() may change, per kind
     'workout': {'name', 'date', 'status', 'planned_by', 'started_at', 'updated_at', 'finished_at', 'rating', 'note'},
-    'workout_exercise': {'position', 'typed_name', 'lift_id', 'cue', 'note', 'timed', 'tags', 'tag_keys', 'media',
+    'workout_exercise': {'position', 'typed_name', 'lift_id', 'cue', 'note', 'timed', 'rest_seconds', 'tags', 'tag_keys', 'media',
                          'status', 'replaced_by'},
     'set': {'position', 'planned', 'planned_lbs', 'planned_reps', 'planned_seconds', 'planned_tags', 'lbs', 'reps', 'seconds',
             'tags', 'done', 'done_at'},

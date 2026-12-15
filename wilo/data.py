@@ -315,6 +315,12 @@ def _tag_key(x):
     return (x.get('custom_name') or '').strip() or None
 
 
+def _rest(x):
+    """An exercise's rest between sets, in whole seconds, or None."""
+    r = x.get('rest_seconds')
+    return None if r in (None, '') else int(r)
+
+
 def _planned(s, timed, key):
     """A plan's set as a row's planned columns."""
     n = None if s.get('reps') in (None, '') else s['reps']
@@ -327,7 +333,7 @@ def _pg_add_exercise(conn, who, workout_id, x, position):
     key = _tag_key(x)
     ex_id = training.write(conn, who, 'workout_exercise', workout_id=workout_id, ex_key=x['exId'], position=position,
                            typed_name=x['name'], cue=x.get('cue') or None, timed=bool(x.get('timed')),
-                           tag_keys=[key] if key else [], origin='plan')
+                           rest_seconds=_rest(x), tag_keys=[key] if key else [], origin='plan')
     for i, s in enumerate(x.get('sets', [])):
         training.write(conn, who, 'set', workout_exercise_id=ex_id, position=i, **_planned(s, x.get('timed'), key))
     return ex_id
@@ -337,7 +343,8 @@ def _pg_update_exercise(conn, who, ex_id, x, position):
     """Bring an exercise's row and its planned sets to x. Logged values are left as they are."""
     key = _tag_key(x)
     training.write(conn, who, 'workout_exercise', ex_id, position=position, typed_name=x['name'],
-                   cue=x.get('cue') or None, timed=bool(x.get('timed')), tag_keys=[key] if key else [])
+                   cue=x.get('cue') or None, timed=bool(x.get('timed')), rest_seconds=_rest(x),
+                   tag_keys=[key] if key else [])
     rows = [r[0] for r in conn.execute(
         'SELECT id FROM training.sets WHERE workout_exercise_id = %s ORDER BY position, id', [ex_id])]
     sets = x.get('sets', [])
@@ -413,6 +420,8 @@ def _pg_exercise(x, sets, plan):
     key = x['tag_keys'][0] if x['tag_keys'] else None
     out = {'exId': x['ex_key'], 'name': x['typed_name']}
     out.update({k: v for k, v in (('timed', x['timed']), ('cue', x['cue']), ('custom_name', key)) if v})
+    if x.get('rest_seconds') is not None:
+        out['rest_seconds'] = x['rest_seconds']
     if plan:
         out['sets'] = [_pg_set(s['planned_lbs'], s['planned_reps'], s['planned_seconds'], s['planned_tags'], key, False)
                        for s in sets if s['planned']]

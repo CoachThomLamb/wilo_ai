@@ -46,6 +46,7 @@
         "cue": { "type": "string", "description": "Advice from the coach." },
         "note": { "type": "string", "description": "Feedback from the client." },
         "custom_name": { "type": ["string", "null"], "description": "Header for one free-text column per set (e.g. Risers, Side)." },
+        "rest_seconds": { "type": ["integer", "null"], "minimum": 0, "description": "Rest between sets, in seconds." },
         "removed": { "type": "boolean", "description": "log only: the user deleted it, or the coach removed it after sets were logged on it." },
         "sets": { "type": "array", "items": { "$ref": "#/$defs/set" } }
       }
@@ -82,9 +83,9 @@
           "properties": { "op": { "const": "replace" }, "exId": { "type": "string" }, "exercise": { "$ref": "#/$defs/exercise" } } },
         { "type": "object", "required": ["op", "exId", "to"], "additionalProperties": false, "description": "Move an exercise to a position (0 = first).",
           "properties": { "op": { "const": "move" }, "exId": { "type": "string" }, "to": { "type": "integer", "minimum": 0 } } },
-        { "type": "object", "required": ["op", "exId", "fields"], "additionalProperties": false, "description": "Change fields of the same exercise: name, cue, timed, custom_name, or sets (the full new list of planned sets).",
+        { "type": "object", "required": ["op", "exId", "fields"], "additionalProperties": false, "description": "Change fields of the same exercise: name, cue, timed, custom_name, rest_seconds, or sets (the full new list of planned sets).",
           "properties": { "op": { "const": "set" }, "exId": { "type": "string" },
-                          "fields": { "type": "object", "minProperties": 1, "propertyNames": { "enum": ["name", "cue", "timed", "custom_name", "sets"] } } } },
+                          "fields": { "type": "object", "minProperties": 1, "propertyNames": { "enum": ["name", "cue", "timed", "custom_name", "rest_seconds", "sets"] } } } },
         { "type": "object", "required": ["op"], "additionalProperties": false, "description": "Rename the workout or move it to another date.",
           "properties": { "op": { "const": "workout" }, "name": { "type": "string" }, "assignedFor": { "type": "string" } } }
       ]
