@@ -31,6 +31,13 @@ enum RestAlert {
         }
     }
 
+    /// Asks for notifications once, when the app opens, so Wilo shows up in Settings → Notifications from the start.
+    static func askOnce() {
+        guard !asked else { return }
+        asked = true
+        Task { _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) }
+    }
+
     static func cancel() {
         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [id])
     }

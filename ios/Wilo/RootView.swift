@@ -16,6 +16,7 @@ struct RootView: View {
                     await tracker.live()
                 }
                 .task(id: session.email) { await chat.checkAccess() }
+                .task { RestAlert.askOnce() }
         } else {
             SignInView()
         }

@@ -34,6 +34,28 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
                 "assignedFor": f.string(from: Date()), "changes": 1, "exercises": plan, "log": []]
     }
 
+    /// Two finished workouts on earlier days, for ‹ day ›.
+    nonisolated(unsafe) private static var past: [[String: Any]] = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd"
+        f.locale = Locale(identifier: "en_US_POSIX")
+        func day(_ n: Int) -> String { f.string(from: Date().addingTimeInterval(TimeInterval(-86_400 * n))) }
+        let push: [[String: Any]] = [
+            ["exId": "p1", "name": "Bench press", "sets": [["lbs": 155, "reps": 8, "done": true], ["lbs": 165, "reps": 6, "done": true]]],
+            ["exId": "p2", "name": "Cable fly", "sets": [["lbs": 30, "reps": 12, "done": true], ["lbs": 30, "reps": 12, "done": true]]],
+        ]
+        let pull: [[String: Any]] = [
+            ["exId": "q1", "name": "Lat pulldown", "sets": [["lbs": 120, "reps": 10, "done": true], ["lbs": 130, "reps": 8, "done": true]]],
+            ["exId": "q2", "name": "Dead hang", "timed": true, "sets": [["lbs": "", "reps": 40, "done": true]]],
+        ]
+        return [
+            ["docId": "demo-pull", "name": "Pull (demo)", "status": "done", "assignedFor": day(3), "exercises": pull, "log": pull,
+             "finishedAt": day(3) + "T18:00:00Z"],
+            ["docId": "demo-push", "name": "Push (demo)", "status": "done", "assignedFor": day(1), "exercises": push, "log": push,
+             "rating": "good", "finishedAt": day(1) + "T18:00:00Z"],
+        ]
+    }()
+
     /// The coach adds an exercise and lowers the last squat set, and every open live stream hears about it.
     static func coachChange() {
         lock.lock()
@@ -69,14 +91,19 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
         case "/tracker/workouts":
             let w = Self.latest
             Self.lock.lock(); let none = Self.empty; Self.lock.unlock()
-            reply(200, try! JSONSerialization.data(withJSONObject: ["workouts": none ? [] : [w]]))
+            reply(200, try! JSONSerialization.data(withJSONObject: ["workouts": Self.past + (none ? [] : [w])]))
         case "/tracker/save":
             let body = request.httpBody ?? request.httpBodyStream.map(Self.read) ?? Data()
             guard let s = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
                 return reply(400, Data(#"{"error":"bad body"}"#.utf8))
             }
             Self.lock.lock()
-            for k in ["log", "logBase", "status", "updatedAt", "finishedAt", "rating"] { Self.doc[k] = s[k] }
+            let keys = ["log", "logBase", "status", "updatedAt", "finishedAt", "rating"]
+            if let i = Self.past.firstIndex(where: { $0["docId"] as? String == s["docId"] as? String }) {
+                for k in keys { Self.past[i][k] = s[k] }   // an earlier day, edited from ‹ day ›
+            } else {
+                for k in keys { Self.doc[k] = s[k] }
+            }
             Self.saves.append(s)
             let open = Self.streams
             Self.lock.unlock()

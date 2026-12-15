@@ -22,13 +22,30 @@ final class TrackerModel {
     }
 
     private(set) var current: Current?
+    /// Every workout from the server, for ‹ day › (the web's timeline).
+    private(set) var workouts: [Workout] = []
+    /// You stepped to another day with ‹ ›: stay on it (no jumping back to today) and leave the lock screen card,
+    /// which follows today's workout, alone.
+    private(set) var browsing = false
     /// Loaded once: false until the first fetch answers, so the screen can say "Loading…" instead of "No workout".
     private(set) var loaded = false
     private(set) var status = ""
     /// Resting until then: checking a set starts the rest timer (#274), shown in the app and on the lock screen.
     private(set) var restUntil: Date? {
-        didSet { if restUntil == nil { RestAlert.cancel() } }
+        didSet {
+            if restUntil == nil { RestAlert.cancel() }
+            restEnd?.cancel()
+            guard let until = restUntil else { return }
+            // When the rest runs out, put the card back to the set at once: iOS's own redraw at the stale date can
+            // lag a minute, leaving the clock on 0:00. Runs while the app is awake (open, or just sent away).
+            restEnd = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(max(0, until.timeIntervalSinceNow) + 0.3))
+                guard !Task.isCancelled, let self, !self.browsing else { return }
+                LiveActivity.sync(self.current, restUntil: self.restUntil)
+            }
+        }
     }
+    private var restEnd: Task<Void, Never>?
     /// The rest between sets, in seconds; 0 is off. Kept on the phone. The web's steps: off, 1:00, 1:30, 2:00, 3:00.
     var restSeconds: Int = UserDefaults.standard.object(forKey: "restSeconds") as? Int ?? 90 {
         didSet { UserDefaults.standard.set(restSeconds, forKey: "restSeconds") }
@@ -45,6 +62,66 @@ final class TrackerModel {
         self.session = session
         current = Self.readDraft()
         LiveActivity.sync(current)   // bring the lock screen card back after a restart or an update
+    }
+
+    // MARK: Other days (‹ day ›)
+
+    /// The workout one step earlier (-1) or later (+1) on the timeline; nil at either end. On a day with nothing
+    /// (no workout today), the nearest one before or after it.
+    func neighbour(_ delta: Int) -> Workout? {
+        let t = timeline(workouts)
+        if let c = current, let i = t.firstIndex(where: { $0.docId == c.docId }) {
+            return t.indices.contains(i + delta) ? t[i + delta] : nil
+        }
+        let key = dayShown
+        return delta < 0 ? t.last { dayKey($0) < key } : t.first { dayKey($0) > key }
+    }
+
+    /// Steps to another day's workout, saving what you logged here first (as the web does).
+    func go(_ delta: Int) async {
+        guard let w = neighbour(delta) else { return }
+        await open(w)
+    }
+
+    /// Back to today's workout (or today's empty day).
+    func goToday() async {
+        if let w = todaysWorkout(workouts, today: Self.today()) {
+            await open(w)
+        } else if current != nil {
+            await leave()
+            browsing = false
+            load(nil)
+        }
+    }
+
+    private func open(_ w: Workout) async {
+        guard w.docId != current?.docId else { return }
+        await leave()
+        browsing = w.docId != todaysWorkout(workouts, today: Self.today())?.docId
+        load(w)
+        if !browsing { LiveActivity.sync(current, restUntil: restUntil) }
+    }
+
+    private func leave() async {
+        saveTask?.cancel()
+        await saveQuietly()
+        restUntil = nil
+        setStatus("")
+    }
+
+    /// The day on screen, YYYY-MM-DD: the workout's day, or today when there's none.
+    var dayShown: String {
+        guard let c = current else { return Self.today() }
+        if let a = c.assignedFor, a.count >= 10 { return String(a.prefix(10)) }
+        if let f = c.finishedAt { return localDay(f) }
+        return Self.today()
+    }
+
+    /// "Done", "In progress", "Planned", or nothing (a day with no workout).
+    var dayState: String {
+        guard let c = current else { return "" }
+        if c.finished { return "Done" }
+        return c.exercises.contains { $0.sets.contains(where: \.done) } ? "In progress" : "Planned"
     }
 
     // MARK: Loading and live updates
@@ -83,6 +160,7 @@ final class TrackerModel {
     }
 
     func apply(_ workouts: [Workout]) {
+        self.workouts = workouts
         let today = todaysWorkout(workouts, today: Self.today())
         guard var c = current else { load(today); return }
         guard let w = workouts.first(where: { $0.docId == c.docId }) else {
@@ -93,7 +171,7 @@ final class TrackerModel {
         let anyDone = c.exercises.contains { $0.sets.contains(where: \.done) }
         let earlier = (c.assignedFor ?? "").prefix(10) < Self.today()
         // A new day, or this one is finished and today has another: open today's.
-        if let today, today.docId != c.docId, c.finished || (earlier && !anyDone) || w.status == "done" {
+        if !browsing, let today, today.docId != c.docId, c.finished || (earlier && !anyDone) || w.status == "done" {
             load(today)
             return
         }
@@ -113,7 +191,7 @@ final class TrackerModel {
             return
         }
         c.plan = w.exercises
-        if c != current { current = c; writeDraft() } else { LiveActivity.sync(c, restUntil: restUntil) }
+        if c != current { current = c; writeDraft() } else if !browsing { LiveActivity.sync(c, restUntil: restUntil) }
     }
 
     private func load(_ w: Workout?) {
@@ -275,6 +353,8 @@ final class TrackerModel {
 
     func signedOut() {
         restUntil = nil
+        browsing = false
+        workouts = []
         saveTask?.cancel()
         loaded = false
     }
@@ -298,7 +378,7 @@ final class TrackerModel {
         } else {
             try? FileManager.default.removeItem(at: Self.draftURL)
         }
-        LiveActivity.sync(current, restUntil: restUntil)   // the lock screen follows every change (M2)
+        if !browsing { LiveActivity.sync(current, restUntil: restUntil) }   // the lock screen follows every change (M2)
     }
 
     private static func readDraft() -> Current? {

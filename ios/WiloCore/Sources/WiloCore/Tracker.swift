@@ -82,3 +82,54 @@ public func todaysWorkout(_ workouts: [Workout], today: String) -> Workout? {
 public func exercises(of w: Workout) -> [Exercise] {
     (w.log.isEmpty ? w.exercises : w.log).map { makeExercise($0) }
 }
+
+// MARK: Timeline (‹ day ›), like the web's buildTimeline (fe/index.html)
+
+/// A workout's day, YYYY-MM-DD: its assignedFor, or the day it was finished if it has none. Empty when neither.
+public func dayKey(_ w: Workout) -> String {
+    if let a = w.assignedFor, a.count >= 10 { return String(a.prefix(10)) }
+    if let f = w.finishedAt, let d = parseISODate(f) { return localDay(d) }
+    return ""
+}
+
+/// Every workout, oldest first. On the same day: done first (in the order finished), then in progress, then planned.
+public func timeline(_ workouts: [Workout]) -> [Workout] {
+    let rank = ["done": 0, "in progress": 1, "planned": 2]
+    return workouts.sorted {
+        let a = (dayKey($0), rank[$0.status] ?? 3, $0.finishedAt ?? "", $0.docId)
+        let b = (dayKey($1), rank[$1.status] ?? 3, $1.finishedAt ?? "", $1.docId)
+        return a < b
+    }
+}
+
+/// YYYY-MM-DD in the phone's time zone.
+public func localDay(_ d: Date, calendar: Calendar = .current) -> String {
+    let c = calendar.dateComponents([.year, .month, .day], from: d)
+    return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+}
+
+/// "Today · Tue, Dec 15", "Yesterday · Mon, Dec 14", "Wed, Dec 9"; "No date" for an empty key.
+public func dayLabel(_ key: String, today: String, calendar: Calendar = .current) -> String {
+    let f = DateFormatter()
+    f.calendar = calendar
+    f.timeZone = calendar.timeZone
+    f.dateFormat = "yyyy-MM-dd"
+    guard let d = f.date(from: key), let t = f.date(from: today) else { return "No date" }
+    let diff = calendar.dateComponents([.day], from: t, to: d).day ?? 0
+    f.setLocalizedDateFormatFromTemplate("EEEMMMd")
+    let date = f.string(from: d)
+    switch diff {
+    case -1: return "Yesterday · " + date
+    case 0: return "Today · " + date
+    case 1: return "Tomorrow · " + date
+    default: return date
+    }
+}
+
+private func parseISODate(_ s: String) -> Date? {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let d = f.date(from: s) { return d }
+    f.formatOptions = [.withInternetDateTime]
+    return f.date(from: s)
+}

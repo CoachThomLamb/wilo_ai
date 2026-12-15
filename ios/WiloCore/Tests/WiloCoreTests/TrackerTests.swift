@@ -46,6 +46,18 @@ final class TrackerTests: XCTestCase {
         XCTAssertNil(todaysWorkout(ws, today: "2026-12-13"))
     }
 
+    func testTimelineIsByDayThenDoneFirst() throws {
+        let ws = try workouts()
+        let t = timeline(ws)
+        XCTAssertEqual(t.map(dayKey), t.map(dayKey).sorted(), "oldest first")
+        let gmt = Calendar(identifier: .gregorian)
+        var c = gmt; c.timeZone = TimeZone(identifier: "UTC")!
+        XCTAssertEqual(dayLabel("2026-12-15", today: "2026-12-15", calendar: c).prefix(8), "Today · ")
+        XCTAssertTrue(dayLabel("2026-12-14", today: "2026-12-15", calendar: c).hasPrefix("Yesterday · "))
+        XCTAssertFalse(dayLabel("2026-12-09", today: "2026-12-15", calendar: c).contains("·"))
+        XCTAssertEqual(dayLabel("", today: "2026-12-15"), "No date")
+    }
+
     func testNextSetSkipsDoneSetsAndRemovedExercises() throws {
         var ex = exercises(of: try workouts()[0])
         XCTAssertEqual(nextSet(ex)?.exercise, 0)

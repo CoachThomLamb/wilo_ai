@@ -18,6 +18,7 @@ struct WorkoutView: View {
                 .navigationTitle(tracker.current == nil ? "Wilo" : "")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { toolbar }
+                .safeAreaInset(edge: .top, spacing: 0) { if tracker.loaded { DayBar() } }
                 .safeAreaInset(edge: .bottom) { VStack(spacing: 0) { statusBar; chatBar } }
                 .refreshable { await tracker.refresh() }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -207,6 +208,61 @@ struct WorkoutView: View {
                 .padding(.vertical, 8)
                 .background(Theme.stone.opacity(0.95))
         }
+    }
+}
+
+/// ‹ day ›: step through other days' workouts, like the web's timeline bar. Tap the day to come back to today.
+private struct DayBar: View {
+    @Environment(TrackerModel.self) private var tracker
+    @State private var moving = false
+
+    var body: some View {
+        let today = TrackerModel.today()
+        HStack(spacing: 8) {
+            step(-1, "chevron.left", "Earlier workout")
+            Button { move { await tracker.goToday() } } label: {
+                VStack(spacing: 2) {
+                    Text(dayLabel(tracker.dayShown, today: today))
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    if !tracker.dayState.isEmpty || tracker.dayShown != today {
+                        Text(tracker.dayShown != today && tracker.dayState.isEmpty ? "Tap for today" : tracker.dayState)
+                            .font(.system(size: 12))
+                            .foregroundStyle(tracker.dayState == "Done" ? Theme.moss : Theme.bark)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 40)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(tracker.dayShown == today ? "" : "Goes back to today")
+            step(1, "chevron.right", "Later workout")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Theme.stone)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.bark.opacity(0.2)).frame(height: 1) }
+    }
+
+    private func step(_ delta: Int, _ symbol: String, _ label: String) -> some View {
+        Button { move { await tracker.go(delta) } } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 18, weight: .semibold))
+                .frame(width: 48, height: 40)
+                .background(Theme.field, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.bark.opacity(0.25)))
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.primary)
+        .disabled(moving || tracker.neighbour(delta) == nil)
+        .opacity(tracker.neighbour(delta) == nil ? 0.25 : 1)
+        .accessibilityLabel(label)
+    }
+
+    private func move(_ action: @escaping () async -> Void) {
+        guard !moving else { return }
+        moving = true
+        Task { await action(); moving = false }
     }
 }
 
