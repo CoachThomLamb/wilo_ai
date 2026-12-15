@@ -165,7 +165,7 @@ def assign_workout(workout: dict[str, Any], write: bool = False) -> dict[str, An
 def change_workout(doc_id: str, ops: list[dict[str, Any]], write: bool = False) -> dict[str, Any]:
     """Change a planned or in-progress workout's plan with one diff: a list of ops, naming exercises by exId.
     Ops: add (exercise, optional at), remove (exId), replace (exId, exercise), move (exId, to),
-    set (exId, fields: name/cue/timed/custom_name/sets), workout (name and/or assignedFor).
+    set (exId, fields: name/cue/timed/custom_name/rest_seconds/sets), workout (name and/or assignedFor).
     The user's logged sets are never touched; the tracker shows the change right away. Returns the plan's
     exercises (exId, name, number of sets) after the diff. Dry run unless write=True."""
     return wilo_data.change(store(), current_uid(), doc_id, ops, write, datetime.now(timezone.utc))

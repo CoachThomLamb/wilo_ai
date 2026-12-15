@@ -41,6 +41,21 @@ class AssignTest(PgTestCase):
         who = self.conn.execute('SELECT DISTINCT by, source, reason FROM training.edits').fetchall()
         self.assertEqual(who, [('wilo', 'chat', 'assign_workout')])
 
+    def test_rest_seconds_is_planned_changed_and_cleared(self):
+        out = wilo_data.assign(self.conn, UID, {**MINIMAL, 'exercises': [
+            {'name': 'squats', 'rest_seconds': 120, 'sets': [{'reps': 5, 'done': False}]},
+            {'name': 'curls', 'sets': [{'reps': 10, 'done': False}]}]}, write=True, now=NOW)
+        doc_id = out['docId']
+        ex = wilo_data.get(self.conn, UID, doc_id)['exercises']
+        self.assertEqual((ex[0]['rest_seconds'], 'rest_seconds' in ex[1]), (120, False))
+        self.assertFalse(wilo_data.assign(self.conn, UID, {**MINIMAL, 'exercises': [
+            {'name': 'x', 'rest_seconds': -5, 'sets': []}]}, write=False, now=NOW)['ok'])  # no negative rest
+        for value, want in ((90, 90), (None, None)):
+            self.assertTrue(wilo_data.change(self.conn, UID, doc_id, [
+                {'op': 'set', 'exId': 'x1', 'fields': {'rest_seconds': value}}], True, NOW)['ok'])
+            ex = wilo_data.get(self.conn, UID, doc_id)['exercises'][0]
+            self.assertEqual(ex.get('rest_seconds'), want)
+
     def test_invalid_workout_bad_date_and_taken_id_are_refused(self):
         self.assertFalse(wilo_data.assign(self.conn, UID, {'name': 'x', 'exercises': [{'sets': []}]}, True, NOW)['ok'])
         out = wilo_data.assign(self.conn, UID, {**MINIMAL, 'assignedFor': 'tomorrow'}, True, NOW)
