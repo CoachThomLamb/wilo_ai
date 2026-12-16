@@ -1,4 +1,6 @@
 import SwiftUI
+import AuthenticationServices
+import CryptoKit
 import FirebaseAuth
 import GoogleSignIn
 import WiloCore
@@ -78,5 +80,58 @@ final class Session {
     func signOut() {
         GIDSignIn.sharedInstance.signOut()
         try? Auth.auth().signOut()
+    }
+
+    // MARK: Sign in with Apple (App Store 4.8: an app with Google sign-in offers it too)
+
+    /// The nonce for the Apple request in flight: Apple gets its SHA-256, Firebase the nonce itself.
+    private var nonce: String?
+
+    func prepareApple(_ request: ASAuthorizationAppleIDRequest) {
+        let n = Self.randomNonce()
+        nonce = n
+        request.requestedScopes = [.email, .fullName]
+        request.nonce = SHA256.hash(data: Data(n.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// The Sign in with Apple button's answer: on to Firebase, like the Google sign-in.
+    func finishApple(_ result: Result<ASAuthorization, Error>) async {
+        error = nil
+        switch result {
+        case .failure(let e as ASAuthorizationError) where e.code == .canceled:
+            return
+        case .failure(let e):
+            error = e.localizedDescription
+        case .success(let auth):
+            guard let apple = auth.credential as? ASAuthorizationAppleIDCredential,
+                  let token = apple.identityToken.flatMap({ String(data: $0, encoding: .utf8) }), let nonce else {
+                error = "Apple didn't return a sign-in token."
+                return
+            }
+            let credential = OAuthProvider.appleCredential(withIDToken: token, rawNonce: nonce, fullName: apple.fullName)
+            do { try await Auth.auth().signIn(with: credential) } catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private static func randomNonce() -> String {
+        let chars = Array("0123456789ABCDEFGHIJKLMNOPQRSTUVXYZabcdefghijklmnopqrstuvwxyz-._")
+        var g = SystemRandomNumberGenerator()
+        return String((0..<32).map { _ in chars.randomElement(using: &g)! })
+    }
+
+    // MARK: Delete account (App Store 5.1.1(v))
+
+    /// Deletes the account on the server (every workout, chat and note, then the sign-in), then signs out here.
+    /// Returns an error to show, or nil when it's gone.
+    func deleteAccount() async -> String? {
+        do {
+            try await api.deleteAccount()
+        } catch let f as WiloAPI.Failure where f.status == 403 {
+            return "This account can't be deleted from the app."
+        } catch {
+            return "Couldn't delete the account (\(error.localizedDescription)). Nothing was deleted; try again."
+        }
+        signOut()
+        return nil
     }
 }

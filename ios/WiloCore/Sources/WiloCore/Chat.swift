@@ -161,6 +161,11 @@ extension WiloAPI {
         return out.open ? nil : (out.message ?? "")
     }
 
+    /// Deletes the account and everything stored for it (POST /account/delete), the sign-in included.
+    public func deleteAccount() async throws {
+        _ = try await send(try await request("account/delete", method: "POST"))
+    }
+
     /// "How's Wilo doing?" (POST /chat/feedback): bad, good or great, and an optional note.
     public func chatFeedback(chatId: String, rating: String, note: String? = nil) async throws {
         struct Body: Encodable { var chatId: String; var rating: String; var note: String? }

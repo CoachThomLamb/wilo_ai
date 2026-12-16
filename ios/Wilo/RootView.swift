@@ -1,4 +1,5 @@
 import SwiftUI
+import AuthenticationServices
 
 /// Signed out: the sign-in screen. Signed in: the workout, with live updates while the app is open.
 struct RootView: View {
@@ -47,6 +48,14 @@ struct SignInView: View {
                 .padding(.vertical, 6)
             }
             .buttonStyle(.borderedProminent)
+            .disabled(busy || !session.configured)
+            SignInWithAppleButton(.signIn) { session.prepareApple($0) } onCompletion: { result in
+                busy = true
+                Task { await session.finishApple(result); busy = false }
+            }
+            .signInWithAppleButtonStyle(.black)
+            .frame(height: 50)
+            .clipShape(Capsule())
             .disabled(busy || !session.configured)
             if !session.configured {
                 Text("Missing GoogleService-Info.plist: add it from the Firebase console.").font(.footnote).foregroundStyle(Theme.clay)

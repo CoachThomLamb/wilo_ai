@@ -11,6 +11,8 @@ struct WorkoutView: View {
     @State private var chatting = false
     @State private var chatSize: PresentationDetent = .medium
     @State private var confirmReopen = false
+    @State private var confirmDelete = false
+    @State private var deleteError: String?
     @FocusState private var typing: Bool
 
     var body: some View {
@@ -48,6 +50,23 @@ struct WorkoutView: View {
             if chatting && old == nil && new != nil { chatSize = .medium }
         }
         .sheet(isPresented: $finishing) { FinishSheet().presentationDetents([.medium]).presentationBackground(Theme.stone) }
+        // App Store 5.1.1(v): the account and everything in it can be deleted from the app.
+        .alert("Delete your account?", isPresented: $confirmDelete) {
+            Button("Delete everything", role: .destructive) {
+                Task {
+                    deleteError = await session.deleteAccount()
+                    if deleteError == nil { tracker.signedOut(); chat.signedOut() }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This deletes your workouts, your chats with Wilo and your coaching notes, then your sign-in. It can't be undone.")
+        }
+        .alert("Account not deleted", isPresented: Binding(get: { deleteError != nil }, set: { if !$0 { deleteError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(deleteError ?? "")
+        }
         .confirmationDialog("Reopen this workout?", isPresented: $confirmReopen, titleVisibility: .visible) {
             Button("Reopen") { Task { await tracker.reopen() } }
         } message: {
@@ -121,11 +140,12 @@ struct WorkoutView: View {
                     let steps = TrackerModel.restSteps
                     tracker.restSeconds = steps[((steps.firstIndex(of: tracker.restSeconds) ?? 0) + 1) % steps.count]
                 }
-                Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
+                Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right") {
                     tracker.signedOut()
                     chat.signedOut()
                     session.signOut()
                 }
+                Button("Delete account…", systemImage: "trash", role: .destructive) { confirmDelete = true }
             } label: {
                 Image(systemName: "person.crop.circle")
             }
