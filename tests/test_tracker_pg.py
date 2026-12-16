@@ -302,11 +302,11 @@ class ChatOnPostgresTest(ServerTestCase):
         # Someone else's chat is not found; the owner can rate it, once, and add a note later.
         self.assertEqual(self.post({'message': 'hi', 'chatId': chat_id}, token='other-token').status_code, 404)
         rate = lambda body, token='my-token': self.http.post('/chat/feedback', json=body, headers=self.h(token))
-        self.assertEqual(rate({'chatId': chat_id, 'rating': 'good', 'note': ' knew my week '}).status_code, 200)
-        self.assertEqual(rate({'chatId': chat_id, 'rating': 'great'}).status_code, 200)
+        self.assertEqual(rate({'chatId': chat_id, 'rating': 'fine', 'note': ' knew my week '}).status_code, 200)
+        self.assertEqual(rate({'chatId': chat_id, 'rating': 'good'}).status_code, 200)
         self.assertEqual(rate({'chatId': chat_id, 'rating': 'bad'}, token='other-token').status_code, 404)
         self.assertEqual(self.conn.execute('SELECT uid, rating, note FROM traces.feedback').fetchall(),
-                         [(UID, 'great', 'knew my week')])
+                         [(UID, 'good', 'knew my week')])
 
     def test_an_edit_in_a_chat_names_its_thread_and_turn(self):
         doc_id = self.plan()
