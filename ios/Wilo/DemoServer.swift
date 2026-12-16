@@ -31,7 +31,7 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
             ["exId": "x2", "name": "Romanian deadlift", "sets": [["lbs": 135, "reps": 8], ["lbs": 135, "reps": 8]]],
             ["exId": "x3", "name": "Plank", "timed": true, "sets": [["lbs": "", "reps": 45], ["lbs": "", "reps": 45]]],
         ]
-        return ["docId": "demo-legs", "id": "demo-legs", "name": "Legs (demo)", "status": "planned",
+        return ["docId": "demo-legs", "id": "demo-legs", "name": "Legs", "status": "planned",
                 "assignedFor": f.string(from: Date()), "changes": 1, "exercises": plan, "log": []]
     }
 
@@ -54,11 +54,11 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
             ["exId": "l2", "name": "Romanian deadlift", "sets": [["lbs": 135, "reps": 8, "done": true]]],
         ]
         return [
-            ["docId": "demo-legs-old", "name": "Legs (demo)", "status": "done", "assignedFor": day(7), "exercises": legs, "log": legs,
+            ["docId": "demo-legs-old", "name": "Legs", "status": "done", "assignedFor": day(7), "exercises": legs, "log": legs,
              "finishedAt": day(7) + "T18:00:00Z"],
-            ["docId": "demo-pull", "name": "Pull (demo)", "status": "done", "assignedFor": day(3), "exercises": pull, "log": pull,
+            ["docId": "demo-pull", "name": "Pull", "status": "done", "assignedFor": day(3), "exercises": pull, "log": pull,
              "finishedAt": day(3) + "T18:00:00Z"],
-            ["docId": "demo-push", "name": "Push (demo)", "status": "done", "assignedFor": day(1), "exercises": push, "log": push,
+            ["docId": "demo-push", "name": "Push", "status": "done", "assignedFor": day(1), "exercises": push, "log": push,
              "rating": "good", "finishedAt": day(1) + "T18:00:00Z"],
         ]
     }()
