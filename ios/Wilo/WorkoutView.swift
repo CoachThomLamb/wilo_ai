@@ -18,9 +18,10 @@ struct WorkoutView: View {
                 .navigationTitle(tracker.current == nil ? "Wilo" : "")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { toolbar }
-                .safeAreaInset(edge: .top, spacing: 0) { if tracker.loaded { DayBar() } }
-                .safeAreaInset(edge: .bottom) { VStack(spacing: 0) { statusBar; chatBar } }
+                // Under the day bar and rest countdown, so the PR banner never hides them.
                 .overlay(alignment: .top) { PRBanner() }
+                .safeAreaInset(edge: .top, spacing: 0) { topBar }
+                .safeAreaInset(edge: .bottom) { VStack(spacing: 0) { statusBar; chatBar } }
                 .refreshable { await tracker.refresh() }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Theme.stone)
@@ -175,13 +176,16 @@ struct WorkoutView: View {
         chatting = true
     }
 
-    @ViewBuilder private var statusBar: some View {
+    /// ‹ day › and, while resting, the rest countdown right under it: readable at a glance.
+    private var topBar: some View {
         VStack(spacing: 0) {
-            if let until = tracker.restUntil {
-                RestBar(until: until)
-            }
-            if tracker.current == nil { status }
+            if tracker.loaded { DayBar() }
+            if let until = tracker.restUntil { RestBar(until: until) }
         }
+    }
+
+    @ViewBuilder private var statusBar: some View {
+        if tracker.current == nil { status }
     }
 
     /// The workout's name, big, with the save status under it (the web's header).
@@ -441,11 +445,13 @@ private struct RestBar: View {
         TimelineView(.periodic(from: .now, by: 1)) { ctx in
             let left = Int(until.timeIntervalSince(ctx.date).rounded(.up))
             Text(left > 0 ? "Rest \(Self.clock(left))" : "Rest done: next set")
-                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .font(.system(size: 26, weight: .bold).monospacedDigit())
                 .foregroundStyle(left > 0 ? Theme.moss : Theme.clay)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
-                .background(Theme.moss.opacity(0.12))
+                .padding(.vertical, 10)
+                .background((left > 0 ? Theme.moss : Theme.clay).opacity(0.14))
+                .background(Theme.stone)
+                .overlay(alignment: .bottom) { Rectangle().fill(Theme.bark.opacity(0.2)).frame(height: 1) }
         }
     }
 
