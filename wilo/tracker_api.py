@@ -161,10 +161,12 @@ def add_tracker_routes(s):
 
     @route('/account/delete', 'POST')
     async def delete_account(request, uid, headers):
-        """Delete the account and everything stored for it (App Store guideline 5.1.1(v)): Postgres, then
-        Firestore, then the Firebase sign-in itself. The owner's account is refused (403)."""
+        """Delete the account and everything stored for it (App Store guideline 5.1.1(v)): Postgres, their files
+        on B2, Firestore, then the Firebase sign-in itself. The owner's account is refused (403)."""
         try:
             await in_thread(wilo_data.delete_account, uid)
+            from wilo import media
+            await anyio.to_thread.run_sync(media.delete_user_files, uid)
             db = srv.db()
             if db is not None:
                 await anyio.to_thread.run_sync(wilo_data.delete_account_firestore, db, uid)

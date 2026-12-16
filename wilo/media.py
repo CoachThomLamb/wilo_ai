@@ -63,6 +63,21 @@ def bucket():
     return os.environ['B2_BUCKET']
 
 
+def delete_user_files(uid):
+    """Delete every file under users/{uid}/ (their form videos and photos), every version, for account deletion.
+    Nothing to do without B2 configured. Returns how many file versions went."""
+    if not os.environ.get('B2_BUCKET') or not uid or '/' in uid:
+        return 0
+    gone = 0
+    for page in s3().get_paginator('list_object_versions').paginate(Bucket=bucket(), Prefix=f'users/{uid}/'):
+        versions = [{'Key': v['Key'], 'VersionId': v['VersionId']}
+                    for v in page.get('Versions', []) + page.get('DeleteMarkers', [])]
+        if versions:
+            s3().delete_objects(Bucket=bucket(), Delete={'Objects': versions, 'Quiet': True})
+            gone += len(versions)
+    return gone
+
+
 def coach_uids():
     return {u.strip() for u in os.environ.get('WILO_COACH_UIDS', wilo_data.CONFIG['uid']).split(',') if u.strip()}
 
