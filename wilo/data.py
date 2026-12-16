@@ -167,8 +167,45 @@ def _outline(exercises):
     return [{'exId': x['exId'], 'name': x['name'], 'sets': len(x.get('sets', []))} for x in exercises]
 
 
+def _loose_sets(sets):
+    """Planned sets as Claude often sends them, made valid (#287): `done` left out (a planned set is never done), or
+    a timed set given as `seconds` instead of `reps`. Anything else is left for validation to refuse."""
+    if not isinstance(sets, list):
+        return sets
+    out = []
+    for s in sets:
+        if isinstance(s, dict):
+            s = dict(s)
+            if 'reps' not in s and 'seconds' in s:
+                s['reps'] = s.pop('seconds')
+            s.setdefault('done', False)
+        out.append(s)
+    return out
+
+
+def _loose_exercise(x):
+    return {**x, 'sets': _loose_sets(x['sets'])} if isinstance(x, dict) and 'sets' in x else x
+
+
+def _loose_op(op):
+    """One change op, forgiving the shapes Claude gets wrong first time (#287): {"workout": {"assignedFor": ...}}
+    for {"op": "workout", "assignedFor": ...}, and loose sets in an added, replaced or set exercise."""
+    if not isinstance(op, dict):
+        return op
+    if 'op' not in op and set(op) == {'workout'} and isinstance(op['workout'], dict):
+        op = {'op': 'workout', **op['workout']}
+    op = dict(op)
+    if 'exercise' in op:
+        op['exercise'] = _loose_exercise(op['exercise'])
+    if op.get('op') == 'set' and isinstance(op.get('fields'), dict) and 'sets' in op['fields']:
+        op['fields'] = {**op['fields'], 'sets': _loose_sets(op['fields']['sets'])}
+    return op
+
+
 def assign(db, uid, workout, write, now):
     """Plan a new workout: status planned, every exercise gets an exId. Dry run unless write."""
+    if isinstance(workout, dict) and isinstance(workout.get('exercises'), list):
+        workout = {**workout, 'exercises': [_loose_exercise(x) for x in workout['exercises']]}
     errors = validate(workout, 'plannedWorkout')
     if errors:
         return {'ok': False, 'errors': errors}
@@ -186,15 +223,24 @@ def assign(db, uid, workout, write, now):
     out = {'docId': key, 'name': doc['name'], 'assignedFor': doc['assignedFor'], 'exercises': _outline(plan)}
     if not write:
         return {'ok': True, 'dryRun': True, 'path': path, **out}
-    if _pg(db):
-        if not _pg_assign(db, uid, key, doc, now):
-            return {'ok': False, 'errors': [f'{path} already exists']}
-        return {'ok': True, 'path': path, **out}
-    ref = collection(db, uid, WORKOUTS).document(key)
-    if ref.get().exists:
-        return {'ok': False, 'errors': [f'{path} already exists']}
-    ref.set(doc)
-    return {'ok': ref.get().to_dict() == doc, 'path': path, **out}
+    # The ID is made from the minute and the name, so the same workout planned for several days at once (#287)
+    # would clash: another day gets -2, and so on. The same workout for the same day again is a repeat: refused.
+    for n in range(1, 10):
+        k = key if n == 1 else f'{key}-{n}'
+        path = f'users/{uid}/{WORKOUTS}/{k}'
+        taken = _read(db, uid, k)
+        if taken is not None:
+            if str(taken.get('assignedFor') or '')[:10] == str(doc['assignedFor'])[:10]:
+                return {'ok': False, 'errors': [f'{path} already exists']}
+            continue
+        if _pg(db):
+            if not _pg_assign(db, uid, k, doc, now):
+                return {'ok': False, 'errors': [f'{path} already exists']}
+            return {'ok': True, 'path': path, **out, 'docId': k}
+        ref = collection(db, uid, WORKOUTS).document(k)
+        ref.set(doc)
+        return {'ok': ref.get().to_dict() == doc, 'path': path, **out, 'docId': k}
+    return {'ok': False, 'errors': [f'{path} already exists']}
 
 
 def _read(db, uid, doc_id):
@@ -216,6 +262,7 @@ def change(db, uid, doc_id, ops, write, now):
         return {'ok': False, 'errors': [f'{path} is done; its plan is history until reopened (reopen_workout)']}
     if not ops:
         return {'ok': False, 'errors': ['no ops']}
+    ops = [_loose_op(op) for op in ops]
     errors = [f'ops/{i}/{e}' for i, op in enumerate(ops) for e in validate(op, 'op')]
     if errors:
         return {'ok': False, 'errors': errors}
