@@ -19,6 +19,10 @@ final class TrackerModel {
         var finished: Bool
         var finishedAt: Date?
         var startedAt: Date?
+        /// Started with Start workout (or by checking a set): the lock screen card and rest timer run only then, so
+        /// opening Wilo just shows the day. Optional so drafts from before it still read.
+        var active: Bool?
+        var isActive: Bool { active == true && !finished }
     }
 
     private(set) var current: Current?
@@ -162,7 +166,7 @@ final class TrackerModel {
     var dayState: String {
         guard let c = current else { return "" }
         if c.finished { return "Done" }
-        return c.exercises.contains { $0.sets.contains(where: \.done) } ? "In progress" : "Planned"
+        return c.isActive || c.exercises.contains { $0.sets.contains(where: \.done) } ? "In progress" : "Planned"
     }
 
     // MARK: Loading and live updates
@@ -260,8 +264,18 @@ final class TrackerModel {
 
     // MARK: Editing
 
+    /// Start workout: the clock, the lock screen card and the rest timer start.
+    func start() {
+        guard let c = current, !c.finished, c.active != true else { return }
+        edit { c in
+            c.active = true
+            if c.startedAt == nil { c.startedAt = Date() }
+        }
+    }
+
     func toggle(_ e: Int, _ s: Int) {
         guard let was = current?.exercises[e].sets[s].done else { return }
+        if !was && !browsing { start() }   // checking a set starts the workout too
         // Rest after a set you check, unless it was the last one; unchecking stops it.
         restUntil = was ? nil : (restSeconds > 0 ? Date().addingTimeInterval(TimeInterval(restSeconds)) : nil)
         LiveActivity.justPR = ""
@@ -376,6 +390,7 @@ final class TrackerModel {
             return false
         }
         c.finished = true
+        c.active = false
         current = c
         writeDraft()
         setStatus("Saved ✓ " + Self.time(Date()) + " · your coach will see it")

@@ -2,8 +2,8 @@ import ActivityKit
 import Foundation
 import WiloCore
 
-/// Keeps the lock screen card (WorkoutActivity) in step with the workout on screen (M2): it starts when the first set
-/// is checked, follows every change, and ends at Finish or when the workout goes away.
+/// Keeps the lock screen card (WorkoutActivity) in step with the workout on screen (M2): it starts with Start workout (or
+/// the first set checked), follows every change, and ends at Finish or when the workout goes away.
 @MainActor
 enum LiveActivity {
     private static var last: WorkoutActivity.ContentState?
@@ -14,7 +14,7 @@ enum LiveActivity {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         let running = Activity<WorkoutActivity>.activities
         guard let c, !c.finished else { return endAll(running) }
-        let started = c.exercises.contains { !$0.removed && $0.sets.contains(where: \.done) }
+        let started = c.isActive
         let mine = running.first { $0.attributes.docId == c.docId }
         endAll(running.filter { $0.attributes.docId != c.docId })
         guard started else { return endAll(mine.map { [$0] } ?? []) }

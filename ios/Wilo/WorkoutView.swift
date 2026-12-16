@@ -1,7 +1,8 @@
 import SwiftUI
 import WiloCore
 
-/// Today's workout (or the one in progress): check sets, edit lbs / reps / secs, + Add Set, Finish.
+/// Today's workout (or the one in progress): Start workout, check sets, edit lbs / reps / secs,
+/// + Add Set, Finish.
 struct WorkoutView: View {
     @Environment(Session.self) private var session
     @Environment(TrackerModel.self) private var tracker
@@ -66,7 +67,7 @@ struct WorkoutView: View {
                                             typing: $typing)
                         }
                     }
-                    if !c.finished {
+                    if c.isActive {
                         Button { typing = false; finishing = true } label: {
                             Text("Finish")
                                 .font(.system(size: 18, weight: .medium))
@@ -131,11 +132,7 @@ struct WorkoutView: View {
         }
         if let c = tracker.current {
             ToolbarItem(placement: .topBarTrailing) {
-                if c.finished {
-                    Button("Done ✓") { confirmReopen = true }
-                } else {
-                    Button("Finish") { typing = false; finishing = true }.bold()
-                }
+                if c.finished { Button("Done ✓") { confirmReopen = true } }
             }
         }
         ToolbarItemGroup(placement: .keyboard) {
@@ -187,6 +184,22 @@ struct WorkoutView: View {
 
     @ViewBuilder private var statusBar: some View {
         if tracker.current == nil { status }
+        // Opening Wilo just shows the day: the workout (lock screen card, rest timer, clock) starts here,
+        // or when you check a set.
+        if let c = tracker.current, !c.finished, !c.isActive, !tracker.browsing {
+            Button { typing = false; tracker.start() } label: {
+                Label("Start workout", systemImage: "play.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .background(Theme.moss, in: Capsule())
+                    .foregroundStyle(.white)
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
+            .background(Theme.stone)
+        }
     }
 
     /// The workout's name, big, with the save status under it (the web's header).
