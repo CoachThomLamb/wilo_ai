@@ -380,8 +380,15 @@ async def turn(ctx, history, message):
             results.append({'type': 'tool_result', 'tool_use_id': block['id'], 'content': text, 'is_error': failed})
         new.append({'role': 'user', 'content': results})
     else:
-        replies.append('(I stopped there: that took more steps than I allow myself. Ask me to carry on.)')
-    return new, '\n\n'.join(r for r in replies if r), used, calls, choices
+        return new, '(I stopped there: that took more steps than I allow myself. Ask me to carry on.)', used, calls, choices
+    return new, final_reply(replies), used, calls, choices
+
+
+def final_reply(replies):
+    """What the user reads: the last response's text. Text written between tool calls is Claude talking to itself
+    ("Sets need reps and done.", "retrying", #287), so it stays in the stored messages but isn't shown. If the last
+    response has no text, the latest one that does."""
+    return next((r for r in reversed(replies) if r), '')
 
 
 def cors(request):

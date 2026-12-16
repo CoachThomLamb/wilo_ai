@@ -121,7 +121,18 @@ class ChatTest(unittest.TestCase):
         result = chat._client.requests[1]['messages'][-1]['content'][0]
         self.assertFalse(result['is_error'])
         self.assertEqual([h['sets'][0]['lbs'] for h in json.loads(result['content'])['history']], [135])
-        self.assertEqual(r.json()['reply'], 'Checking.\n\nLast bench: 135 x 10.')
+        self.assertEqual(r.json()['reply'], 'Last bench: 135 x 10.')  # text between tool calls isn't shown (#287)
+
+    def test_notes_between_tool_calls_are_not_shown(self):
+        self.claude(message('tool_use', text('Sets need reps and done.'), tool_use('exercise_names', {})),
+                    message('tool_use', text('Retrying.'), tool_use('exercise_names', {}, id='t2')),
+                    message('end_turn', text('Plank 3x30s is in your Tracker.')))
+        self.assertEqual(self.post({'message': 'add planks'}).json()['reply'], 'Plank 3x30s is in your Tracker.')
+
+    def test_no_text_at_the_end_falls_back_to_the_latest_text(self):
+        self.claude(message('tool_use', text('Moved legs to Sunday.'), tool_use('exercise_names', {})),
+                    message('end_turn'))
+        self.assertEqual(self.post({'message': 'move legs'}).json()['reply'], 'Moved legs to Sunday.')
 
     def test_writes_stay_dry_runs_unless_claude_passes_write(self):
         self.claude(message('tool_use', tool_use('assign_workout', {'workout': MINIMAL})), message('end_turn', text('Plan ready.')))

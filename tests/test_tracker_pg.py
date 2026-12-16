@@ -281,7 +281,7 @@ class ChatOnPostgresTest(ServerTestCase):
                                   message('end_turn', text('Nothing yet.')))
         r = self.post({'message': 'how am I doing?'}).json()
         chat_id = r['chatId']
-        self.assertEqual(r['reply'], 'Checking.\n\nNothing yet.')
+        self.assertEqual(r['reply'], 'Nothing yet.')
         thread_uid, ctx = self.conn.execute('SELECT uid, context FROM traces.threads WHERE id = %s', [chat_id]).fetchone()
         self.assertEqual(thread_uid, UID)
         self.assertIn('Today is', ctx)

@@ -155,6 +155,21 @@ class AssignTest(unittest.TestCase):
         self.assertIn('already exists', again['errors'][0])
 
 
+    def test_same_name_same_minute_for_another_day_gets_its_own_id(self):
+        db = FakeDB()  # three days planned at once (#287)
+        a = wilo_data.assign(db, UID, {**MINIMAL, 'assignedFor': '2026-10-08'}, write=True, now=NOW)
+        b = wilo_data.assign(db, UID, {**MINIMAL, 'assignedFor': '2026-10-10'}, write=True, now=NOW)
+        self.assertTrue(a['ok'] and b['ok'])
+        self.assertEqual(b['docId'], a['docId'] + '-2')
+        self.assertEqual(len(db.store), 2)
+
+    def test_loose_sets_are_accepted(self):
+        w = {'name': 'core', 'exercises': [{'name': 'plank', 'timed': True, 'sets': [{'seconds': 30}, {'reps': 30}]}]}
+        db = FakeDB()  # done left out, seconds for a timed set (#287)
+        self.assertTrue(wilo_data.assign(db, UID, w, write=True, now=NOW)['ok'])
+        (doc,) = db.store.values()
+        self.assertEqual(doc['plan'][0]['sets'], [{'reps': 30, 'done': False}] * 2)
+
 LEGS = {'name': 'legs', 'assignedFor': '2026-10-08', 'exercises': [
     {'name': 'squat', 'cue': 'deep', 'sets': [{'lbs': 135, 'reps': 5, 'done': False}] * 3},
     {'name': 'leg curl', 'sets': [{'lbs': 50, 'reps': 10, 'done': False}] * 2},
@@ -192,6 +207,14 @@ class DiffTest(unittest.TestCase):
         self.assertEqual(len(doc['diffs']), 3)
         self.assertEqual(len(doc['plan']), 3)  # the plan as first written never changes
         self.assertEqual(wilo_data.apply_diffs(doc['plan'], doc['diffs'])[0], doc['exercises'])  # replay gives the same
+
+    def test_loose_op_shapes_are_accepted(self):
+        out = self.change([{'workout': {'assignedFor': '2026-10-09'}},  # the shape Claude tries first (#287)
+                           {'op': 'add', 'exercise': {'name': 'plank', 'timed': True, 'sets': [{'seconds': 30}]}}])
+        self.assertTrue(out['ok'], out)
+        doc = self.db.store[self.path]
+        self.assertEqual(doc['assignedFor'], '2026-10-09')
+        self.assertEqual(doc['exercises'][-1]['sets'], [{'reps': 30, 'done': False}])
 
     def test_dry_run_returns_the_new_plan_and_writes_nothing(self):
         before = dict(self.db.store[self.path])
