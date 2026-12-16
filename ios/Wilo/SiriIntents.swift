@@ -1,4 +1,5 @@
 import AppIntents
+import WiloCore
 import Foundation
 
 /// Siri: "What's next in Wilo" reads out the next set; "Log my set in Wilo" checks it off and says what's after it.
@@ -75,10 +76,14 @@ enum Spoken {
         guard !s.allDone else { return next(tracker) }
         await tracker.checkFromLockScreen(exId: s.exId, set: s.set)
         let after = LiveActivity.state(tracker.current ?? c)
-        if after.allDone { return "Logged. That was the last set. Finish the workout in the app when you're ready." }
+        // A personal record? Say so first (#236).
+        let x = tracker.current?.exercises.first { $0.exId == s.exId }
+        let pr = x.map { x in s.set < x.sets.count && isPR(x, x.sets[s.set], in: tracker.prs) } == true
+        let logged = pr ? "Logged. New personal record!" : "Logged."
+        if after.allDone { return "\(logged) That was the last set. Finish the workout in the app when you're ready." }
         let rest = tracker.restUntil.map { Int($0.timeIntervalSinceNow.rounded()) }.flatMap { $0 > 0 ? $0 : nil }
         let restText = rest.map { " Rest \(duration($0))." } ?? ""
-        return "Logged.\(restText) Next: \(after.exercise), \(after.setLabel.lowercased()): \(amounts(after))."
+        return "\(logged)\(restText) Next: \(after.exercise), \(after.setLabel.lowercased()): \(amounts(after))."
     }
 
     /// "205 pounds for 5 reps", "45 seconds", "12 reps".

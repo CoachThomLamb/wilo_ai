@@ -20,6 +20,7 @@ struct WorkoutView: View {
                 .toolbar { toolbar }
                 .safeAreaInset(edge: .top, spacing: 0) { if tracker.loaded { DayBar() } }
                 .safeAreaInset(edge: .bottom) { VStack(spacing: 0) { statusBar; chatBar } }
+                .overlay(alignment: .top) { PRBanner() }
                 .refreshable { await tracker.refresh() }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Theme.stone)
@@ -338,11 +339,14 @@ private struct SetRow: View {
     var body: some View {
         let set = exercise.sets[s]
         let done = set.done
+        let pr = isPR(exercise, set, in: tracker.prs)
         GridRow {
-            Text("\(s + 1)")
+            // A personal record shows its trophy in place of the set number, the moment it's checked (#236).
+            Text(pr ? "🏆" : "\(s + 1)")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(isNext ? Theme.moss : .primary)
                 .frame(width: 28)
+                .accessibilityLabel(pr ? "Set \(s + 1), personal record" : "Set \(s + 1)")
             if !exercise.timed {
                 AmountField(value: set.lbs, done: done) { tracker.setLbs(e, s, $0) }.focused(typing)
             }
@@ -364,6 +368,26 @@ private struct SetRow: View {
             .buttonStyle(.plain)
             .frame(width: 40)
             .accessibilityLabel(done ? "Done, set \(s + 1)" : "Check set \(s + 1)")
+        }
+    }
+}
+
+/// "🏆 New PR · Squat: 205 × 5" for a few seconds after you check a record set.
+private struct PRBanner: View {
+    @Environment(TrackerModel.self) private var tracker
+
+    var body: some View {
+        if let pr = tracker.newPR {
+            Text("🏆 New PR · " + pr.line)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Theme.moss, in: Capsule())
+                .shadow(color: .black.opacity(0.15), radius: 6, y: 2)
+                .padding(.top, 6)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .accessibilityAddTraits(.isStaticText)
         }
     }
 }

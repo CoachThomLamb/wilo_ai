@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// The Finish card (#237, M1 part): sets done of planned, volume, time taken, and the rating faces. Done saves;
-/// Keep going just closes it, so a mis-tap costs nothing. PRs come in M4 (GET /tracker/prs).
+/// Keep going just closes it, so a mis-tap costs nothing. Lists this workout's PRs (#236), as the web's card does.
 struct FinishSheet: View {
     @Environment(TrackerModel.self) private var tracker
     @Environment(\.dismiss) private var dismiss
@@ -23,6 +23,13 @@ struct FinishSheet: View {
             }
             .font(.subheadline)
             .multilineTextAlignment(.center)
+            if !tracker.prs.isEmpty {
+                VStack(spacing: 4) {
+                    ForEach(Array(tracker.prs.enumerated()), id: \.offset) { _, pr in
+                        Text("🏆 " + pr.line).font(.body.weight(.semibold))
+                    }
+                }
+            }
             HStack(spacing: 28) {
                 ForEach(faces, id: \.0) { f in
                     let (key, face) = f

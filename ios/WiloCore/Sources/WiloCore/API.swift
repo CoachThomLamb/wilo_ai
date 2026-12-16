@@ -60,6 +60,15 @@ public struct WiloAPI: Sendable {
         try decodeWorkouts(try await send(try await request("tracker/workouts")))
     }
 
+    /// Personal records from every logged workout but `exclude` (GET /tracker/records?exclude=id, #236).
+    public func records(exclude: String) async throws -> Records {
+        var r = try await request("tracker/records")
+        var c = URLComponents(url: r.url!, resolvingAgainstBaseURL: false)!
+        c.queryItems = [URLQueryItem(name: "exclude", value: exclude)]
+        r.url = c.url
+        return try decodeRecords(try await send(r))
+    }
+
     /// What a save sends (POST /tracker/save): the whole log, as the web's saveWorkout does.
     public struct Save: Encodable, Sendable {
         public var docId: String

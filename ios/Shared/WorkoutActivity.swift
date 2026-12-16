@@ -33,6 +33,8 @@ struct WorkoutActivity: ActivityAttributes {
         var customValue: String = ""
         /// Resting until then (the rest timer, started by Done); nil when not resting.
         var restUntil: Date?
+        /// "🏆 New PR · Squat: 205 × 5" while resting after a PR set (#236); empty otherwise.
+        var pr: String = ""
 
         var allDone: Bool { exercise.isEmpty }
     }

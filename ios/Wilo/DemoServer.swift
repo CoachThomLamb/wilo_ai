@@ -1,5 +1,6 @@
 #if DEBUG
 import Foundation
+import WiloCore
 
 /// Debug only: a pretend server in the app, so the tracker can be tried with no Google sign-in. Launch with `-demo`.
 /// It answers the same calls the real one does (workouts, save, live events) from memory, starting from one workout
@@ -48,7 +49,13 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
             ["exId": "q1", "name": "Lat pulldown", "sets": [["lbs": 120, "reps": 10, "done": true], ["lbs": 130, "reps": 8, "done": true]]],
             ["exId": "q2", "name": "Dead hang", "timed": true, "sets": [["lbs": "", "reps": 40, "done": true]]],
         ]
+        let legs: [[String: Any]] = [
+            ["exId": "l1", "name": "Squat", "sets": [["lbs": 185, "reps": 5, "done": true], ["lbs": 195, "reps": 5, "done": true]]],
+            ["exId": "l2", "name": "Romanian deadlift", "sets": [["lbs": 135, "reps": 8, "done": true]]],
+        ]
         return [
+            ["docId": "demo-legs-old", "name": "Legs (demo)", "status": "done", "assignedFor": day(7), "exercises": legs, "log": legs,
+             "finishedAt": day(7) + "T18:00:00Z"],
             ["docId": "demo-pull", "name": "Pull (demo)", "status": "done", "assignedFor": day(3), "exercises": pull, "log": pull,
              "finishedAt": day(3) + "T18:00:00Z"],
             ["docId": "demo-push", "name": "Push (demo)", "status": "done", "assignedFor": day(1), "exercises": push, "log": push,
@@ -109,6 +116,15 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
             Self.lock.unlock()
             reply(200, Data(#"{"ok":true}"#.utf8))
             for o in open { o.client?.urlProtocol(o, didLoad: Data("data: changed\n\n".utf8)) }
+        case "/tracker/records":
+            // Worked out from the other workouts, as the server does (records_from_history): squat best 195 × 5.
+            let exclude = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
+                .queryItems?.first { $0.name == "exclude" }?.value
+            Self.lock.lock(); let all = Self.past + [Self.doc]; Self.lock.unlock()
+            let body = try! JSONSerialization.data(withJSONObject: ["workouts": all.filter { $0["docId"] as? String != exclude }])
+            var records: Records = [:]
+            for w in (try? decodeWorkouts(body)) ?? [] { records = mergeRecords(records, w.log.map { makeExercise($0) }).records }
+            reply(200, try! JSONEncoder().encode(["exercises": records]))
         case "/tracker/events":
             let r = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
                                     headerFields: ["Content-Type": "text/event-stream"])!

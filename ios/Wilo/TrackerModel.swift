@@ -33,7 +33,7 @@ final class TrackerModel {
     /// Resting until then: checking a set starts the rest timer (#274), shown in the app and on the lock screen.
     private(set) var restUntil: Date? {
         didSet {
-            if restUntil == nil { RestAlert.cancel() }
+            if restUntil == nil { RestAlert.cancel(); LiveActivity.justPR = "" }
             restEnd?.cancel()
             guard let until = restUntil else { return }
             // When the rest runs out, put the card back to the set at once: iOS's own redraw at the stale date can
@@ -52,6 +52,47 @@ final class TrackerModel {
     }
     static let restSteps = [0, 60, 90, 120, 180]
     private(set) var statusIsError = false
+
+    // MARK: Personal records (#236), flagged the moment a set is checked
+
+    /// The records from every other workout (GET /tracker/records?exclude=this one); nil until they load, or if they
+    /// couldn't: then nothing is flagged, as the web shows no PRs when the records can't be read.
+    private(set) var records: Records?
+    private var recordsFor: String?
+    /// This workout's PRs so far: the sets on screen that beat the records (the web's Finish card list).
+    var prs: [PR] {
+        guard let records, let c = current else { return [] }
+        return mergeRecords(records, c.exercises).prs
+    }
+    /// The PR you just set, for the banner; cleared after a few seconds.
+    private(set) var newPR: PR?
+    private var newPRClear: Task<Void, Never>?
+
+    private func loadRecords() {
+        guard let id = current?.docId, id != recordsFor else { return }
+        recordsFor = id
+        records = nil
+        Task {
+            let r = try? await session.api.records(exclude: id)
+            if current?.docId == id { records = r }
+        }
+    }
+
+    /// After checking set s of exercise e: a PR? Then the banner, a buzz, and a line on the lock screen card.
+    private func flagPR(_ e: Int, _ s: Int) {
+        guard let x = current?.exercises[e], x.sets[s].done, isPR(x, x.sets[s], in: prs) else { return }
+        let k = recordKey(x, x.sets[s])
+        let pr = prs.first { $0.key == k && $0.lbs == (x.sets[s].lbs.value ?? 0) && $0.reps == (x.sets[s].reps.value ?? 0) }
+        withAnimation(.spring(duration: 0.35)) { newPR = pr }
+        LiveActivity.justPR = pr.map { "🏆 New PR · " + $0.line } ?? ""
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        newPRClear?.cancel()
+        newPRClear = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            withAnimation { self?.newPR = nil }
+        }
+    }
 
     private let session: Session
     private var saveTask: Task<Void, Never>?
@@ -161,6 +202,7 @@ final class TrackerModel {
 
     func apply(_ workouts: [Workout]) {
         self.workouts = workouts
+        defer { loadRecords() }   // the workout from the draft, on the first fetch
         let today = todaysWorkout(workouts, today: Self.today())
         guard var c = current else { load(today); return }
         guard let w = workouts.first(where: { $0.docId == c.docId }) else {
@@ -213,6 +255,7 @@ final class TrackerModel {
                           finishedAt: Self.date(w.finishedAt), startedAt: Self.date(w.startedAt))
         synced = ex
         writeDraft()
+        loadRecords()
     }
 
     // MARK: Editing
@@ -221,10 +264,13 @@ final class TrackerModel {
         guard let was = current?.exercises[e].sets[s].done else { return }
         // Rest after a set you check, unless it was the last one; unchecking stops it.
         restUntil = was ? nil : (restSeconds > 0 ? Date().addingTimeInterval(TimeInterval(restSeconds)) : nil)
+        LiveActivity.justPR = ""
         edit { c in
             c.exercises[e].sets[s].done.toggle()
             if c.exercises[e].sets[s].done && c.startedAt == nil { c.startedAt = Date() }
         }
+        flagPR(e, s)
+        if !browsing { LiveActivity.sync(current, restUntil: restUntil) }
         if nextSet(current?.exercises ?? []) == nil { restUntil = nil; LiveActivity.sync(current) }
         RestAlert.schedule(until: restUntil, next: current)
     }
@@ -355,6 +401,8 @@ final class TrackerModel {
         restUntil = nil
         browsing = false
         workouts = []
+        records = nil
+        recordsFor = nil
         saveTask?.cancel()
         loaded = false
     }

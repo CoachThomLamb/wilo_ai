@@ -100,6 +100,10 @@ private struct LockScreenView: View {
                     Text("\(state.done)/\(state.total)").font(.caption.monospacedDigit()).foregroundStyle(Theme.bark)
                 }
             }
+            // The PR you just set, while you rest (#236).
+            if !state.pr.isEmpty && (resting != nil || state.allDone) {
+                Text(state.pr).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.moss).lineLimit(1)
+            }
             if state.allDone {
                 Text("All sets done. Open Wilo to finish.").font(.subheadline).foregroundStyle(.secondary)
             } else {
