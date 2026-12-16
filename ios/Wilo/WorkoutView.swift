@@ -29,7 +29,8 @@ struct WorkoutView: View {
         }
         .sheet(isPresented: $chatting) {
             ChatSheet()
-                .presentationDetents([.medium, .large], selection: $chatSize)
+                // Pulling down steps it smaller (full, half, then just the title and the message box) before it closes.
+                .presentationDetents([.height(190), .medium, .large], selection: $chatSize)
                 .presentationBackgroundInteraction(.enabled(upThrough: .medium))
                 .presentationBackground(Theme.stone)
         }
