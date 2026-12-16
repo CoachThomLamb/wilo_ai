@@ -151,8 +151,8 @@ function closeChoices(picked) {
 }
 
 // ---- "How's Wilo doing?" ---------------------------------------------
-// After Wilo's second reply in a chat, ask once: Bad / Good / Great. Bad asks what Wilo should do better, Great
-// asks what made it great (both optional); Good just says thanks. Saved per chat on the server (chat_feedback/{chatId}); chat.rated stops it asking again.
+// After Wilo's second reply in a chat, ask once: Bad / Fine / Good. Bad asks what Wilo should do better, Good
+// asks what made it good (both optional); Fine just says thanks. Saved per chat on the server (chat_feedback/{chatId}); chat.rated stops it asking again.
 const ASK_AFTER = 2;   // Wilo replies in a chat before asking
 const style = document.createElement("style");
 style.textContent = `
@@ -193,7 +193,7 @@ function askRating() {
   box.className = "rate";
   const row = document.createElement("div");
   row.className = "row";
-  for (const [rating, label] of [["bad", "Bad"], ["good", "Good"], ["great", "Great"]]) {
+  for (const [rating, label] of [["bad", "Bad"], ["fine", "Fine"], ["good", "Good"]]) {
     const b = document.createElement("button");
     b.type = "button";
     b.textContent = label;
@@ -209,7 +209,7 @@ function rated(rating, box) {
   chat.rated = rating;
   save();
   postRating(rating);
-  if (rating === "good") { box.replaceChildren("Thanks!"); return; }
+  if (rating === "fine") { box.replaceChildren("Thanks!"); return; }
   const f = document.createElement("form");
   const note = document.createElement("input");
   note.placeholder = "Optional";
@@ -222,7 +222,7 @@ function rated(rating, box) {
     if (note.value.trim()) postRating(rating, note.value.trim());
     box.replaceChildren("Thanks, that helps.");
   });
-  box.replaceChildren(rating === "great" ? "Nice! What made it great?" : "Thanks. What should Wilo do better?", f);
+  box.replaceChildren(rating === "good" ? "Nice! What made it good?" : "Thanks. What should Wilo do better?", f);
   note.focus();
 }
 

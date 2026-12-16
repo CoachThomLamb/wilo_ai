@@ -22,7 +22,7 @@ from datetime import datetime
 
 from wilo.traces import insert_calls, tool_results, turn_rows, user_text  # noqa: F401 (user_text: tests)
 
-RATINGS = ('bad', 'good', 'great')
+RATINGS = ('bad', 'fine', 'good', 'great')  # old Firestore feedback was bad/good/great
 
 
 def _messages(turn):
