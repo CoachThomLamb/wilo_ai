@@ -1133,6 +1133,54 @@ def records_from_history(db, uid, exclude=None):
     return records
 
 
+FLASHBACK_DAYS = 14   # the latest workout at least two weeks old: 28 found nothing for users a month in (Kaia)
+FLASHBACK_MAX = 2
+
+
+def _best_sets(log):
+    """{record_key: (name, lbs, reps, timed)}: each exercise's best done set, heaviest then most reps (seconds when
+    timed). Left and right apart."""
+    best = {}
+    for ex in log:
+        if ex.get('removed'):
+            continue
+        for s in ex.get('sets') or []:
+            reps, lbs = _num(s.get('reps')), _num(s.get('lbs'))
+            if not s.get('done') or reps <= 0 or (lbs > 0 and reps > 100):
+                continue
+            custom = _side(s.get('custom')) if ex.get('custom_name') else ''
+            k = record_key(ex.get('name'), custom)
+            if k not in best or (lbs, reps) > best[k][1:3]:
+                best[k] = (ex.get('name', '').strip(), lbs, reps, bool(ex.get('timed')))
+    return best
+
+
+def flashback(db, uid, log, exclude, today):
+    """The Finish card's flashback: "this was you then". For each exercise in `log` (the workout on screen,
+    `exclude` its doc id), its best set in the latest workout at least FLASHBACK_DAYS before `today` (a date), when
+    today's best beats it: heavier, or as heavy for more reps. Up to FLASHBACK_MAX, the biggest gain first. Only real
+    progress: nothing when nothing went up."""
+    now = _best_sets(log)
+    cutoff = (today - timedelta(days=FLASHBACK_DAYS)).isoformat()
+    past = {}   # key -> (day, lbs, reps), from the latest workout at or before the cutoff
+    for w in _logged(db, uid):   # newest first
+        day = str(w.get('finishedAt') or w.get('assignedFor') or '')[:10]
+        if w['docId'] == exclude or not day or day > cutoff:
+            continue
+        for k, (_, lbs, reps, _) in _best_sets(w['log']).items():
+            past.setdefault(k, (day, lbs, reps))
+    out = []
+    for k, (name, lbs, reps, timed) in now.items():
+        if k not in past:
+            continue
+        day, then_lbs, then_reps = past[k]
+        if lbs > then_lbs or (lbs == then_lbs and reps > then_reps):
+            gain = (lbs - then_lbs) / then_lbs if then_lbs else (reps - then_reps) / then_reps
+            out.append({'name': name, 'custom': k.split('|', 1)[1], 'timed': timed, 'then': {'day': day, 'lbs': then_lbs, 'reps': then_reps},
+                        'now': {'lbs': lbs, 'reps': reps}, 'gain': round(gain, 3)})
+    return sorted(out, key=lambda f: -f['gain'])[:FLASHBACK_MAX]
+
+
 def backfill_records(db, uids, write, now):
     """Build users/{uid}/coach/records for each uid. A dry run (counts only) unless write is True."""
     out = []

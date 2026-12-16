@@ -144,6 +144,8 @@
   .done-screen .big { font-size: 64px; line-height: 1; }
   .done-screen .stat { color: var(--text); font-size: 20px; font-weight: 600; }
   .done-screen .prs { color: var(--text); font-size: 17px; line-height: 1.6; }
+  .done-screen .flashback { color: var(--text); font-size: 15px; line-height: 1.5; }
+  .done-screen .flashback b { display: block; color: var(--dim); font-weight: 500; font-size: 13px; }
   .done-screen .faces { display: flex; gap: 14px; }
   .done-screen .faces button { font-size: 34px; background: var(--field); border: 2px solid transparent; border-radius: 16px; padding: 6px 12px; }
   .done-screen .faces button.on { border-color: var(--accent); }
@@ -334,6 +336,7 @@
   <p class="stat" id="doneStat"></p>
   <p id="doneMore"></p>
   <div class="prs" id="donePRs" hidden></div>
+  <div class="flashback" id="doneFlashback" hidden></div>
   <p>How did it feel?</p>
   <div class="faces" id="doneFaces">
     <button data-rate="bad" aria-label="Bad">😞</button><button data-rate="good" aria-label="Good">🙂</button><button data-rate="great" aria-label="Great">🤩</button>
@@ -1004,12 +1007,29 @@
     const prsEl = document.getElementById('donePRs');
     prsEl.hidden = true;
     doneScreen.hidden = false;
+    showFlashback();
     card.records = await loadRecords();   // the PRs show a moment later
     if (!card.records || doneScreen.hidden) return;
     const { prs } = mergeRecords(card.records, buildLog());
     prsEl.textContent = '';
     prsEl.append(...prs.map(p => Object.assign(document.createElement('div'), { textContent: prLine(p) })));
     prsEl.hidden = !prs.length;
+  }
+  // Flashback: "this was you then" (2+ weeks back), only where today beats it (wilo/data.py flashback). Quiet on failure.
+  const flashLb = (lbs, reps, timed) => (lbs ? `${lbs} lb × ` : '') + (timed ? `${reps}s` : lbs ? `${reps}` : `${reps} reps`);
+  async function showFlashback() {
+    const el = document.getElementById('doneFlashback');
+    el.hidden = true;
+    let lines = [];
+    try { lines = await window.__store.flashback(state.docId, buildLog(), new Date().toLocaleDateString('en-CA')); }
+    catch (err) { console.warn('flashback', err); return; }
+    if (!lines || !lines.length || doneScreen.hidden) return;
+    const when = d => new Date(d + 'T12:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    el.textContent = '';
+    el.append(Object.assign(document.createElement('b'), { textContent: '📸 Flashback' }));
+    el.append(...lines.map(f => Object.assign(document.createElement('div'), {
+      textContent: `${f.name}${f.custom ? ' (' + f.custom + ')' : ''}: ${flashLb(f.then.lbs, f.then.reps, f.timed)} on ${when(f.then.day)} → ${flashLb(f.now.lbs, f.now.reps, f.timed)} today` })));
+    el.hidden = false;
   }
   document.getElementById('doneFaces').addEventListener('click', e => {
     const b = e.target.closest('[data-rate]');
