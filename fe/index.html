@@ -517,6 +517,43 @@
     drawDraft();
   }
 
+  // Live PRs: a 🏆 on a set the moment it's ticked, if it's a PR (the rule at mergeRecords), counting the earlier ticked sets
+  // of the same exercise in this workout. The records (without this workout) load once per workout; until then, and
+  // for an exercise done for the first time, no trophy.
+  const live = { docId: null, records: null };
+  function liveRecords() {
+    if (live.docId === state.docId) return live.records;
+    live.docId = state.docId; live.records = null;
+    const docId = state.docId;
+    if (docId) loadRecords().then(r => {
+      if (live.docId !== docId || !r) return;
+      live.records = r;
+      document.querySelectorAll('#list .exercise').forEach(markPRs);
+    });
+    return null;
+  }
+  function setIsPR(ex, i, records) {
+    const num = v => (isFinite(+v) ? +v : 0);
+    const side = s => { const v = String(s.custom || '').trim().toLowerCase();
+      return !ex.custom_name ? '' : v === 'l' || v === 'left' ? 'left' : v === 'r' || v === 'right' ? 'right' : ''; };
+    const s = ex.sets[i], lbs = num(s.lbs), reps = num(s.reps);
+    if (!s.done || !(reps > 0) || (lbs > 0 && reps > 100)) return false;
+    const old = records[recordKey(ex.name, side(s))];
+    if (!old || !old.length) return false;
+    const earlier = ex.sets.slice(0, i).filter(e => e.done && side(e) === side(s)).map(e => ({ lbs: num(e.lbs), reps: num(e.reps) }));
+    return !old.concat(earlier).some(q => q.lbs >= lbs && q.reps >= reps);
+  }
+  function markPRs(el) {
+    const records = liveRecords();
+    const ex = state.exercises.find(x => x.instanceId === (el.querySelector('[data-id]') || {}).dataset?.id);
+    if (!ex) return;
+    el.querySelectorAll('tbody tr').forEach((tr, i) => {
+      const pr = !!records && i < ex.sets.length && setIsPR(ex, i, records);
+      tr.querySelector('.setno').textContent = pr ? '🏆' : String(i + 1);
+      tr.classList.toggle('pr', pr);
+    });
+  }
+
   function drawDraft() {
     list.innerHTML = '';
     state.exercises.filter(ex => !ex.removed).forEach(ex => {
@@ -557,6 +594,7 @@
           ? `<button class="swap ${ex.swapped ? 'on' : ''}" data-swap="${ex.instanceId}">${ex.swapped ? '\u21a9 Back to full range' : '\u21c4 Swap to easier version'}</button>`
           : ''}`;
       list.appendChild(el);
+      markPRs(el);
     });
     const wrap = document.createElement('div');
     wrap.className = 'add-ex-wrap';
@@ -689,6 +727,7 @@
       s.done = !s.done;
       if (s.done && !state.startedAt) state.startedAt = Date.now();   // for "time taken" on the summary card
       chk.closest('tr').classList.toggle('done', s.done);
+      markPRs(chk.closest('.exercise'));
       return sync();
     }
     const add = e.target.closest('[data-add]');

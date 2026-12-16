@@ -689,6 +689,19 @@ class FlashbackTest(unittest.TestCase):
         self.assertEqual(self.fb([{'name': 'Leg press', 'sets': [{'lbs': 100, 'reps': 10, 'done': True}]}]), [])
         self.assertEqual(self.fb([{'name': 'Squat', 'sets': [{'lbs': 100, 'reps': 10, 'done': True}]}]), [])  # new
 
+    def test_compares_with_the_strongest_set_then_not_a_warm_up(self):
+        self.db.store[f'{WORKOUTS}/2026-09-25-Lat pulldown'] = done(
+            'Lat pulldown', [{'lbs': 10, 'reps': 12, 'done': True}, {'lbs': 30, 'reps': 12, 'done': True}], '2026-09-25T12:00:00Z')
+        (f,) = self.fb([{'name': 'Lat pulldown', 'sets': [{'lbs': 50, 'reps': 12, 'done': True}]}])
+        self.assertEqual(f['then']['lbs'], 30)   # the 30, not the 10 warm-up
+
+    def test_heavier_for_fewer_reps_does_not_count_but_a_lighter_set_that_beats_it_does(self):
+        log = [{'name': 'Leg press', 'sets': [{'lbs': 160, 'reps': 8, 'done': True}]}]
+        self.assertEqual(self.fb(log), [])   # 140 x 10 -> 160 x 8: arguable, so nothing
+        log[0]['sets'].append({'lbs': 145, 'reps': 10, 'done': True})
+        (f,) = self.fb(log)
+        self.assertEqual((f['then']['lbs'], f['now']), (140, {'lbs': 145, 'reps': 10}))
+
     def test_more_reps_at_the_same_weight_counts_and_biggest_gain_first(self):
         log = [{'name': 'Leg press', 'sets': [{'lbs': 140, 'reps': 12, 'done': True}]},
                {'name': 'Lat pulldown', 'sets': [{'lbs': 55, 'reps': 12, 'done': True}]}]
