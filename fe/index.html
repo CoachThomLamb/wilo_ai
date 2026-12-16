@@ -144,6 +144,13 @@
   .done-screen .big { font-size: 64px; line-height: 1; }
   .done-screen .stat { color: var(--text); font-size: 20px; font-weight: 600; }
   .done-screen .prs { color: var(--text); font-size: 17px; line-height: 1.6; }
+  /* Flashback: a quiet line per exercise, today's number bold and the gain in green */
+  .done-screen .flashback { color: var(--text); font-size: 15px; line-height: 1.6; animation: fbFade .6s ease both; }
+  .done-screen .flashback .fb-head { color: var(--dim); font-size: 13px; }
+  .done-screen .flashback .fb-then, .done-screen .flashback .fb-arrow { color: var(--dim); }
+  .done-screen .flashback .fb-now { font-weight: 700; }
+  .done-screen .flashback .fb-gain { color: #30d158; font-weight: 600; }
+  @keyframes fbFade { from { opacity: 0; } to { opacity: 1; } }
   .done-screen .faces { display: flex; gap: 14px; }
   .done-screen .faces button { font-size: 34px; background: var(--field); border: 2px solid transparent; border-radius: 16px; padding: 6px 12px; }
   .done-screen .faces button.on { border-color: var(--accent); }
@@ -334,6 +341,7 @@
   <p class="stat" id="doneStat"></p>
   <p id="doneMore"></p>
   <div class="prs" id="donePRs" hidden></div>
+  <div class="flashback" id="doneFlashback" hidden></div>
   <p>How did it feel?</p>
   <div class="faces" id="doneFaces">
     <button data-rate="bad" aria-label="Bad">😞</button><button data-rate="good" aria-label="Good">🙂</button><button data-rate="great" aria-label="Great">🤩</button>
@@ -509,6 +517,43 @@
     drawDraft();
   }
 
+  // Live PRs: a 🏆 on a set the moment it's ticked, if it's a PR (the rule at mergeRecords), counting the earlier ticked sets
+  // of the same exercise in this workout. The records (without this workout) load once per workout; until then, and
+  // for an exercise done for the first time, no trophy.
+  const live = { docId: null, records: null };
+  function liveRecords() {
+    if (live.docId === state.docId) return live.records;
+    live.docId = state.docId; live.records = null;
+    const docId = state.docId;
+    if (docId) loadRecords().then(r => {
+      if (live.docId !== docId || !r) return;
+      live.records = r;
+      document.querySelectorAll('#list .exercise').forEach(markPRs);
+    });
+    return null;
+  }
+  function setIsPR(ex, i, records) {
+    const num = v => (isFinite(+v) ? +v : 0);
+    const side = s => { const v = String(s.custom || '').trim().toLowerCase();
+      return !ex.custom_name ? '' : v === 'l' || v === 'left' ? 'left' : v === 'r' || v === 'right' ? 'right' : ''; };
+    const s = ex.sets[i], lbs = num(s.lbs), reps = num(s.reps);
+    if (!s.done || !(reps > 0) || (lbs > 0 && reps > 100)) return false;
+    const old = records[recordKey(ex.name, side(s))];
+    if (!old || !old.length) return false;
+    const earlier = ex.sets.slice(0, i).filter(e => e.done && side(e) === side(s)).map(e => ({ lbs: num(e.lbs), reps: num(e.reps) }));
+    return !old.concat(earlier).some(q => q.lbs >= lbs && q.reps >= reps);
+  }
+  function markPRs(el) {
+    const records = liveRecords();
+    const ex = state.exercises.find(x => x.instanceId === (el.querySelector('[data-id]') || {}).dataset?.id);
+    if (!ex) return;
+    el.querySelectorAll('tbody tr').forEach((tr, i) => {
+      const pr = !!records && i < ex.sets.length && setIsPR(ex, i, records);
+      tr.querySelector('.setno').textContent = pr ? '🏆' : String(i + 1);
+      tr.classList.toggle('pr', pr);
+    });
+  }
+
   function drawDraft() {
     list.innerHTML = '';
     state.exercises.filter(ex => !ex.removed).forEach(ex => {
@@ -549,6 +594,7 @@
           ? `<button class="swap ${ex.swapped ? 'on' : ''}" data-swap="${ex.instanceId}">${ex.swapped ? '\u21a9 Back to full range' : '\u21c4 Swap to easier version'}</button>`
           : ''}`;
       list.appendChild(el);
+      markPRs(el);
     });
     const wrap = document.createElement('div');
     wrap.className = 'add-ex-wrap';
@@ -681,6 +727,7 @@
       s.done = !s.done;
       if (s.done && !state.startedAt) state.startedAt = Date.now();   // for "time taken" on the summary card
       chk.closest('tr').classList.toggle('done', s.done);
+      markPRs(chk.closest('.exercise'));
       return sync();
     }
     const add = e.target.closest('[data-add]');
@@ -1004,12 +1051,39 @@
     const prsEl = document.getElementById('donePRs');
     prsEl.hidden = true;
     doneScreen.hidden = false;
+    showFlashback();
     card.records = await loadRecords();   // the PRs show a moment later
     if (!card.records || doneScreen.hidden) return;
     const { prs } = mergeRecords(card.records, buildLog());
     prsEl.textContent = '';
     prsEl.append(...prs.map(p => Object.assign(document.createElement('div'), { textContent: prLine(p) })));
     prsEl.hidden = !prs.length;
+  }
+  // Flashback: "this was you then" (2+ weeks back), only where today beats it (wilo/data.py flashback). Quiet on failure.
+  const flashLb = (lbs, reps, timed) => (lbs ? `${lbs} lb × ` : '') + (timed ? `${reps}s` : lbs ? `${reps}` : `${reps} reps`);
+  async function showFlashback() {
+    const el = document.getElementById('doneFlashback');
+    el.hidden = true;
+    let lines = [];
+    // The workout's own day, so a past workout's card compares with two weeks before it, not before today.
+    const today = new Date().toLocaleDateString('en-CA'), day = (timeline[at] && timeline[at].key) || today;
+    try { lines = await window.__store.flashback(state.docId, buildLog(), day); }
+    catch (err) { console.warn('flashback', err); return; }
+    if (!lines || !lines.length || doneScreen.hidden) return;
+    const when = d => new Date(d + 'T12:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    const node = (cls, text) => Object.assign(document.createElement('div'), { className: cls, textContent: text });
+    const span = (cls, text) => Object.assign(document.createElement('span'), { className: cls, textContent: text });
+    const gain = f => f.now.lbs > f.then.lbs ? `+${+(f.now.lbs - f.then.lbs).toFixed(1)} lb`
+      : `+${f.now.reps - f.then.reps}${f.timed ? 's' : ' reps'}`;
+    el.textContent = '';
+    el.append(node('fb-head', '📸 Flashback'));
+    for (const f of lines) {
+      const row = node('fb-row', `${f.name}${f.custom ? ' (' + f.custom + ')' : ''}: `);
+      row.append(span('fb-then', `${flashLb(f.then.lbs, f.then.reps, f.timed)} on ${when(f.then.day)}`), span('fb-arrow', ' → '),
+                 span('fb-now', flashLb(f.now.lbs, f.now.reps, f.timed)), ' ', span('fb-gain', gain(f)));
+      el.append(row);
+    }
+    el.hidden = false;
   }
   document.getElementById('doneFaces').addEventListener('click', e => {
     const b = e.target.closest('[data-rate]');

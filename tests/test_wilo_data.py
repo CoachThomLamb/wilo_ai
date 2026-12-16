@@ -6,7 +6,7 @@
 import json
 import unittest
 from pathlib import Path
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from wilo import data as wilo_data
 
@@ -666,6 +666,46 @@ class RecordsTest(unittest.TestCase):
         db = FakeDB()
         wilo_data.backfill_records(db, [UID], True, NOW)
         self.assertNotIn(self.PATH, db.store)
+
+
+class FlashbackTest(unittest.TestCase):
+    """The Finish card's flashback: only where today beats the latest workout 2+ weeks old."""
+
+    def setUp(self):
+        self.db = FakeDB()
+        for day, name, lbs, reps in [('2026-09-01', 'Lat pulldown', 40, 12), ('2026-09-10', 'Lat pulldown', 45, 12),
+                                     ('2026-09-10', 'Leg press', 140, 10), ('2026-10-01', 'Lat pulldown', 50, 12), ('2026-09-25', 'Lat pulldown', 30, 12)]:
+            self.db.store[f'{WORKOUTS}/{day}-{name}'] = done(name, [{'lbs': lbs, 'reps': reps, 'done': True}], day + 'T12:00:00Z')
+
+    def fb(self, log, today='2026-10-10'):
+        return wilo_data.flashback(self.db, UID, log, 'today', date.fromisoformat(today))
+
+    def test_compares_with_the_latest_workout_at_least_two_weeks_old(self):
+        log = [{'name': 'lat pulldown ', 'sets': [{'lbs': 55, 'reps': 12, 'done': True}, {'lbs': 60, 'reps': 3}]}]
+        (f,) = self.fb(log)   # Sep 25, not Oct 1 (under two weeks) or Sep 10 (older); the undone 60 doesn't count
+        self.assertEqual((f['then'], f['now']), ({'day': '2026-09-25', 'lbs': 30, 'reps': 12}, {'lbs': 55, 'reps': 12}))
+
+    def test_nothing_when_nothing_went_up(self):
+        self.assertEqual(self.fb([{'name': 'Leg press', 'sets': [{'lbs': 100, 'reps': 10, 'done': True}]}]), [])
+        self.assertEqual(self.fb([{'name': 'Squat', 'sets': [{'lbs': 100, 'reps': 10, 'done': True}]}]), [])  # new
+
+    def test_compares_with_the_strongest_set_then_not_a_warm_up(self):
+        self.db.store[f'{WORKOUTS}/2026-09-25-Lat pulldown'] = done(
+            'Lat pulldown', [{'lbs': 10, 'reps': 12, 'done': True}, {'lbs': 30, 'reps': 12, 'done': True}], '2026-09-25T12:00:00Z')
+        (f,) = self.fb([{'name': 'Lat pulldown', 'sets': [{'lbs': 50, 'reps': 12, 'done': True}]}])
+        self.assertEqual(f['then']['lbs'], 30)   # the 30, not the 10 warm-up
+
+    def test_heavier_for_fewer_reps_does_not_count_but_a_lighter_set_that_beats_it_does(self):
+        log = [{'name': 'Leg press', 'sets': [{'lbs': 160, 'reps': 8, 'done': True}]}]
+        self.assertEqual(self.fb(log), [])   # 140 x 10 -> 160 x 8: arguable, so nothing
+        log[0]['sets'].append({'lbs': 145, 'reps': 10, 'done': True})
+        (f,) = self.fb(log)
+        self.assertEqual((f['then']['lbs'], f['now']), (140, {'lbs': 145, 'reps': 10}))
+
+    def test_more_reps_at_the_same_weight_counts_and_biggest_gain_first(self):
+        log = [{'name': 'Leg press', 'sets': [{'lbs': 140, 'reps': 12, 'done': True}]},
+               {'name': 'Lat pulldown', 'sets': [{'lbs': 55, 'reps': 12, 'done': True}]}]
+        self.assertEqual([f['name'] for f in self.fb(log)], ['Lat pulldown', 'Leg press'])
 
 
 class ConnectTest(unittest.TestCase):
