@@ -42,18 +42,10 @@ for (const c of cases) {
 }
 console.log(`merge_test: ${cases.length} fixture cases passed`)
 
-// Sets checked elsewhere (the iPhone Shortcut, #276) come in; a set unchecked here, or this phone's own echo, doesn't.
-{
-  const mergeChecks = eval(`(${extract('mergeChecks')})`)
-  const ex = [def('x1', 'Bench'), def('x2', 'Row')].map(makeExercise)
-  ex[0].sets[1].lbs = 225   // typed here, not saved yet
-  const saved = (doneSets) => [{ exId: 'x1', sets: [0, 1, 2].map(i => ({ done: doneSets.includes(i) })) }]
-  assert.equal(mergeChecks(ex, saved([1]), saved([])), 1)
-  assert.equal(ex[0].sets[1].done, true)
-  assert.equal(ex[0].sets[1].lbs, 225, 'typed numbers stay')
-  ex[0].sets[1].done = false   // unchecked here: a later snapshot that still has it done doesn't re-check it
-  assert.equal(mergeChecks(ex, saved([1]), saved([1])), 0)
-  assert.equal(mergeChecks(ex, saved([0]), saved([]), saved([0])), 0, "this phone's own save echoing back")
-  assert.equal(mergeChecks(ex, saved([2]), undefined), 1, 'no log before')
-}
-console.log('mergeChecks ok')
+// A timed exercise from Postgres says `timed`, with no target: it logs seconds, not lbs × reps.
+const hang = makeExercise({ exId: 'x9', name: 'Dead hang', timed: true, sets: [{ lbs: '', reps: 45, done: false }] })
+assert.equal(hang.timed, true)
+assert.equal(hang.sets[0].reps, 45)
+assert.equal(makeExercise({ exId: 'x8', name: 'Plank', target: { duration_sec: [30, 60] }, sets: 2 }).timed, true)
+assert.equal(makeExercise({ exId: 'x7', name: 'Bench', sets: 2 }).timed, false)
+console.log('timed ok')

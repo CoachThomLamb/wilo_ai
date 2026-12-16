@@ -26,7 +26,7 @@ Storage (server only; browsers are denied everything outside users/{uid} by fire
                                         token counts; scripts/token-cost/usage_report.py adds them up).
     chat_usage/{uid}_{date}             count: requests today
     chat_spend/{uid}                    usd: what this user's chat has cost in total (for the spend cap)
-    chat_feedback/{chatId}              uid, chatId, rating (bad|good|great), note?, at: "How's Wilo doing?"
+    chat_feedback/{chatId}              uid, chatId, rating (bad|fine|good), note?, at: "How's Wilo doing?"
 With WILO_DATABASE_URL set (#241) they are Postgres rows instead (migrations/003_traces.sql, 006), and nothing here
 touches Firestore but the sign-in check:
     traces.threads                      id (the chatId), uid, created_at, context (frozen when the chat starts)
@@ -76,7 +76,7 @@ SPEND_LIMIT_REPLY = ("You've used up the free coaching for now. Your workouts ar
 TZ = ZoneInfo(os.environ.get('WILO_TZ', 'America/Toronto'))
 MAX_STEPS = 12  # model calls per message: enough for a read-heavy plan, a stop for a runaway loop
 MAX_MESSAGE = 4000
-RATINGS = ('bad', 'good', 'great')  # "How's Wilo doing?" in the chat (POST /chat/feedback)
+RATINGS = ('bad', 'fine', 'good')  # "How's Wilo doing?" in the chat (POST /chat/feedback); was bad/good/great
 # After an hour with no message the chat's cache has expired, so carrying the chat on would rewrite all of it at 2x
 # (#143: a chat kept all day cost more after each gap than the rest of it). Start a fresh one instead; the coach
 # reads the user's data through the tools anyway.
@@ -391,8 +391,15 @@ async def turn(ctx, history, message):
             results.append({'type': 'tool_result', 'tool_use_id': block['id'], 'content': text, 'is_error': failed})
         new.append({'role': 'user', 'content': results})
     else:
-        replies.append('(I stopped there: that took more steps than I allow myself. Ask me to carry on.)')
-    return new, '\n\n'.join(r for r in replies if r), used, calls, choices
+        return new, '(I stopped there: that took more steps than I allow myself. Ask me to carry on.)', used, calls, choices
+    return new, final_reply(replies), used, calls, choices
+
+
+def final_reply(replies):
+    """What the user reads: the last response's text. Text written between tool calls is Claude talking to itself
+    ("Sets need reps and done.", "retrying", #287), so it stays in the stored messages but isn't shown. If the last
+    response has no text, the latest one that does."""
+    return next((r for r in reversed(replies) if r), '')
 
 
 def cors(request):
@@ -410,7 +417,7 @@ def add_chat_routes(s):
 
     @s.custom_route('/chat/feedback', methods=['POST', 'OPTIONS'])
     async def feedback(request):
-        """The user rates a chat: {"chatId", "rating": bad|good|great, "note"?: what to do better or what made it great}. One doc
+        """The user rates a chat: {"chatId", "rating": bad|fine|good, "note"?: what to do better or what made it good}. One doc
         per chat in chat_feedback/{chatId} (traces.feedback on Postgres); rating again or adding the note updates it."""
         headers = cors(request)
         if request.method == 'OPTIONS':

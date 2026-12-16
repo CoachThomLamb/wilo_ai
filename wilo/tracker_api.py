@@ -10,13 +10,9 @@ Whose data: the uid in the token, never the request. Open to every signed-in acc
                                        (a workout logged with no plan: made then). wilo/data.py save_log
     GET  /tracker/records?exclude=id   {"exercises": {record_key: [{lbs, reps}]}}: what the Finish card's PRs
                                        compare against, without the workout on screen
-    POST /tracker/shortcut-key         {"key": "wilo_..."}: a new key for the iPhone Shortcut (#276), replacing the
-                                       old one; shown once, only its hash is kept
-    POST /shortcut/next-set            the Shortcut, with Authorization: Bearer wilo_... (not a Google token): checks
-                                       today's next set → {"text": "✓ Squat 225×5 (set 2/5). Next: ..."}; GET only
-                                       says what's next. docs/iphone-shortcut.md
     POST /account/delete               {"ok": true}: deletes the account and all its data (App Store), the owner's
                                        refused (403). wilo/data.py delete_account
+    POST /tracker/flashback            {docId, log, today}: "this was you a month ago" lines for the Finish card
     GET  /tracker/events               server-sent events: "data: changed" whenever the user's workouts change,
                                        ": ping" every PING seconds so proxies keep it open
 
@@ -32,7 +28,7 @@ stalls the event streams.
 
 import asyncio
 import os
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import anyio
 
@@ -81,9 +77,6 @@ class Hub:
 
 
 HUB = Hub()
-
-
-SHORTCUT_SIGN_IN = "Sign in again: make a new shortcut key in Wilo's ⋯ menu"
 
 
 def postgres():
@@ -138,27 +131,6 @@ def add_tracker_routes(s):
             return JSONResponse(out, headers=headers)
         return JSONResponse(out, status_code=404 if out['error'] == 'not found' else 400, headers=headers)
 
-    @route('/tracker/shortcut-key', 'POST')
-    async def shortcut_key(request, uid, headers):
-        key = await in_thread(wilo_data.new_shortcut_key, uid, datetime.now(timezone.utc))
-        return JSONResponse({'key': key}, headers={**headers, 'Cache-Control': 'no-store'})
-
-    async def shortcut(request, write):
-        """The iPhone Shortcut (#276): its key in Authorization: Bearer wilo_..., no Google sign-in, no CORS (it
-        isn't a browser). {"text": ...} either way, so the Shortcut can show or say it."""
-        if not postgres():
-            return JSONResponse({'text': 'The Shortcut needs Wilo on Postgres'}, status_code=409)
-        key = request.headers.get('authorization', '').removeprefix('Bearer ').strip()
-        now = datetime.now(timezone.utc)
-        uid = await in_thread(wilo_data.shortcut_uid, key, now)
-        if uid is None:
-            return JSONResponse({'text': SHORTCUT_SIGN_IN}, status_code=401)
-        return JSONResponse(await in_thread(wilo_data.next_set, uid, srv._today(), now, write))
-
-    @s.custom_route('/shortcut/next-set', methods=['GET', 'POST'])
-    async def next_set(request):
-        return await shortcut(request, request.method == 'POST')
-
     @route('/account/delete', 'POST')
     async def delete_account(request, uid, headers):
         """Delete the account and everything stored for it (App Store guideline 5.1.1(v)): Postgres, their files
@@ -182,6 +154,18 @@ def add_tracker_routes(s):
         exclude = request.query_params.get('exclude')
         return JSONResponse({'exercises': await in_thread(wilo_data.records_from_history, uid, exclude)},
                             headers=headers)
+
+    @route('/tracker/flashback', 'POST')
+    async def flashback(request, uid, headers):
+        """The Finish card's "this was you a month ago": {docId, log, today: YYYY-MM-DD} -> {flashback: [...]}."""
+        try:
+            body = await request.json()
+            assert isinstance(body.get('docId'), str) and isinstance(body.get('log'), list)
+            today = date.fromisoformat(body['today'])
+        except Exception:
+            return JSONResponse({'error': 'send {"docId", "log", "today": "YYYY-MM-DD"}'}, status_code=400, headers=headers)
+        out = await in_thread(wilo_data.flashback, uid, body['log'], body['docId'], today)
+        return JSONResponse({'flashback': out}, headers=headers)
 
     @route('/tracker/events', 'GET')
     async def events(request, uid, headers):

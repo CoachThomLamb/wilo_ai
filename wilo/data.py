@@ -34,11 +34,9 @@ if set, overrides the key path in the config. WILO_DATABASE_URL, if set, points 
 
 import argparse
 import copy
-import hashlib
 import json
 import os
 import re
-import secrets
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -169,8 +167,45 @@ def _outline(exercises):
     return [{'exId': x['exId'], 'name': x['name'], 'sets': len(x.get('sets', []))} for x in exercises]
 
 
+def _loose_sets(sets):
+    """Planned sets as Claude often sends them, made valid (#287): `done` left out (a planned set is never done), or
+    a timed set given as `seconds` instead of `reps`. Anything else is left for validation to refuse."""
+    if not isinstance(sets, list):
+        return sets
+    out = []
+    for s in sets:
+        if isinstance(s, dict):
+            s = dict(s)
+            if 'reps' not in s and 'seconds' in s:
+                s['reps'] = s.pop('seconds')
+            s.setdefault('done', False)
+        out.append(s)
+    return out
+
+
+def _loose_exercise(x):
+    return {**x, 'sets': _loose_sets(x['sets'])} if isinstance(x, dict) and 'sets' in x else x
+
+
+def _loose_op(op):
+    """One change op, forgiving the shapes Claude gets wrong first time (#287): {"workout": {"assignedFor": ...}}
+    for {"op": "workout", "assignedFor": ...}, and loose sets in an added, replaced or set exercise."""
+    if not isinstance(op, dict):
+        return op
+    if 'op' not in op and set(op) == {'workout'} and isinstance(op['workout'], dict):
+        op = {'op': 'workout', **op['workout']}
+    op = dict(op)
+    if 'exercise' in op:
+        op['exercise'] = _loose_exercise(op['exercise'])
+    if op.get('op') == 'set' and isinstance(op.get('fields'), dict) and 'sets' in op['fields']:
+        op['fields'] = {**op['fields'], 'sets': _loose_sets(op['fields']['sets'])}
+    return op
+
+
 def assign(db, uid, workout, write, now):
     """Plan a new workout: status planned, every exercise gets an exId. Dry run unless write."""
+    if isinstance(workout, dict) and isinstance(workout.get('exercises'), list):
+        workout = {**workout, 'exercises': [_loose_exercise(x) for x in workout['exercises']]}
     errors = validate(workout, 'plannedWorkout')
     if errors:
         return {'ok': False, 'errors': errors}
@@ -188,15 +223,24 @@ def assign(db, uid, workout, write, now):
     out = {'docId': key, 'name': doc['name'], 'assignedFor': doc['assignedFor'], 'exercises': _outline(plan)}
     if not write:
         return {'ok': True, 'dryRun': True, 'path': path, **out}
-    if _pg(db):
-        if not _pg_assign(db, uid, key, doc, now):
-            return {'ok': False, 'errors': [f'{path} already exists']}
-        return {'ok': True, 'path': path, **out}
-    ref = collection(db, uid, WORKOUTS).document(key)
-    if ref.get().exists:
-        return {'ok': False, 'errors': [f'{path} already exists']}
-    ref.set(doc)
-    return {'ok': ref.get().to_dict() == doc, 'path': path, **out}
+    # The ID is made from the minute and the name, so the same workout planned for several days at once (#287)
+    # would clash: another day gets -2, and so on. The same workout for the same day again is a repeat: refused.
+    for n in range(1, 10):
+        k = key if n == 1 else f'{key}-{n}'
+        path = f'users/{uid}/{WORKOUTS}/{k}'
+        taken = _read(db, uid, k)
+        if taken is not None:
+            if str(taken.get('assignedFor') or '')[:10] == str(doc['assignedFor'])[:10]:
+                return {'ok': False, 'errors': [f'{path} already exists']}
+            continue
+        if _pg(db):
+            if not _pg_assign(db, uid, k, doc, now):
+                return {'ok': False, 'errors': [f'{path} already exists']}
+            return {'ok': True, 'path': path, **out, 'docId': k}
+        ref = collection(db, uid, WORKOUTS).document(k)
+        ref.set(doc)
+        return {'ok': ref.get().to_dict() == doc, 'path': path, **out, 'docId': k}
+    return {'ok': False, 'errors': [f'{path} already exists']}
 
 
 def _read(db, uid, doc_id):
@@ -218,6 +262,7 @@ def change(db, uid, doc_id, ops, write, now):
         return {'ok': False, 'errors': [f'{path} is done; its plan is history until reopened (reopen_workout)']}
     if not ops:
         return {'ok': False, 'errors': ['no ops']}
+    ops = [_loose_op(op) for op in ops]
     errors = [f'ops/{i}/{e}' for i, op in enumerate(ops) for e in validate(op, 'op')]
     if errors:
         return {'ok': False, 'errors': errors}
@@ -317,6 +362,12 @@ def _tag_key(x):
     return (x.get('custom_name') or '').strip() or None
 
 
+def _rest(x):
+    """An exercise's rest between sets, in whole seconds, or None."""
+    r = x.get('rest_seconds')
+    return None if r in (None, '') else int(r)
+
+
 def _planned(s, timed, key):
     """A plan's set as a row's planned columns."""
     n = None if s.get('reps') in (None, '') else s['reps']
@@ -329,7 +380,7 @@ def _pg_add_exercise(conn, who, workout_id, x, position):
     key = _tag_key(x)
     ex_id = training.write(conn, who, 'workout_exercise', workout_id=workout_id, ex_key=x['exId'], position=position,
                            typed_name=x['name'], cue=x.get('cue') or None, timed=bool(x.get('timed')),
-                           tag_keys=[key] if key else [], origin='plan')
+                           rest_seconds=_rest(x), tag_keys=[key] if key else [], origin='plan')
     for i, s in enumerate(x.get('sets', [])):
         training.write(conn, who, 'set', workout_exercise_id=ex_id, position=i, **_planned(s, x.get('timed'), key))
     return ex_id
@@ -339,7 +390,8 @@ def _pg_update_exercise(conn, who, ex_id, x, position):
     """Bring an exercise's row and its planned sets to x. Logged values are left as they are."""
     key = _tag_key(x)
     training.write(conn, who, 'workout_exercise', ex_id, position=position, typed_name=x['name'],
-                   cue=x.get('cue') or None, timed=bool(x.get('timed')), tag_keys=[key] if key else [])
+                   cue=x.get('cue') or None, timed=bool(x.get('timed')), rest_seconds=_rest(x),
+                   tag_keys=[key] if key else [])
     rows = [r[0] for r in conn.execute(
         'SELECT id FROM training.sets WHERE workout_exercise_id = %s ORDER BY position, id', [ex_id])]
     sets = x.get('sets', [])
@@ -415,6 +467,8 @@ def _pg_exercise(x, sets, plan):
     key = x['tag_keys'][0] if x['tag_keys'] else None
     out = {'exId': x['ex_key'], 'name': x['typed_name']}
     out.update({k: v for k, v in (('timed', x['timed']), ('cue', x['cue']), ('custom_name', key)) if v})
+    if x.get('rest_seconds') is not None:
+        out['rest_seconds'] = x['rest_seconds']
     if plan:
         out['sets'] = [_pg_set(s['planned_lbs'], s['planned_reps'], s['planned_seconds'], s['planned_tags'], key, False)
                        for s in sets if s['planned']]
@@ -590,27 +644,8 @@ def _pg_save_sets(conn, ex_id, sets, timed, key, hevy):
         training.write(conn, TRACKER, 'set', r['id'], lbs=None, reps=None, seconds=None, tags={}, done=False)
 
 
-# ---- the iPhone Shortcut (#276, wilo/tracker_api.py) -------------------------------
-# A Shortcut can't sign in with Google, so it sends a long-lived key ("wilo_..."). Only its sha256 is stored; one key
-# per user. The key only ever reaches that user's own workouts.
-
-def _key_hash(key):
-    return hashlib.sha256(key.encode()).hexdigest()
-
-
-def new_shortcut_key(conn, uid, now):
-    """A new key for the user's Shortcut, replacing any old one. Returned once; only its hash is kept."""
-    key = 'wilo_' + secrets.token_urlsafe(32)
-    with conn.transaction():
-        conn.execute('INSERT INTO app.users (uid) VALUES (%s) ON CONFLICT DO NOTHING', [uid])
-        conn.execute('DELETE FROM app.shortcut_tokens WHERE uid = %s', [uid])
-        conn.execute('INSERT INTO app.shortcut_tokens (token_hash, uid, created_at) VALUES (%s, %s, %s)',
-                     [_key_hash(key), uid, now])
-    return key
-
-
 # Every Postgres table with a uid column: what delete_account removes. Workouts take their exercises, sets and edits
-# with them, and app.users its coach profile and Shortcut key (ON DELETE CASCADE).
+# with them, and app.users its coach profile (ON DELETE CASCADE).
 ACCOUNT_TABLES = ('training.workouts', 'training.lift_names', 'traces.tool_calls', 'traces.llm_calls',
                   'traces.feedback', 'traces.turns', 'traces.threads', 'app.users')
 
@@ -636,51 +671,6 @@ def delete_account_firestore(db, uid):
     db.collection('chat_spend').document(uid).delete()
     for snap in db.collection('chat_usage').where('uid', '==', uid).stream():
         snap.reference.delete()
-
-
-def shortcut_uid(conn, key, now):
-    """Whose key this is (and note it was used), or None."""
-    if not isinstance(key, str) or not key.startswith('wilo_'):
-        return None
-    row = conn.execute('UPDATE app.shortcut_tokens SET last_used_at = %s WHERE token_hash = %s RETURNING uid',
-                       [now, _key_hash(key)]).fetchone()
-    return row and row[0]
-
-
-def _set_text(name, s, timed):
-    n, lbs = s.get('reps'), s.get('lbs')
-    amount = f'{n}s' if timed else (f'{lbs}×{n}' if lbs not in (None, '', 0, '0') else f'{n} reps')
-    return f'{name} {amount}'
-
-
-def next_set(conn, uid, today, now, write):
-    """The Shortcut: today's workout (in progress before planned), its first set not done, in order. With write, that
-    set is checked as it stands (the planned numbers, or what the tracker put in it) through save_log, so the open
-    tracker updates live. Returns {"text": what the Shortcut shows or says}."""
-    docs = [{'docId': k, **d} for k, d in _pg_workouts(conn, uid).items()
-            if d.get('assignedFor') == today and d.get('status') in ('in progress', 'planned')]
-    if not docs:
-        return {'text': 'No workout today'}
-    w = sorted(docs, key=lambda d: d['status'] != 'in progress')[0]
-    log = copy.deepcopy(w.get('log') or [])
-    have = {x.get('exId') for x in log}
-    log += [copy.deepcopy(x) for x in w.get('exercises', []) if x.get('exId') not in have]  # planned, not yet logged
-    todo = [(x, i) for x in log if not x.get('removed') for i, s in enumerate(x.get('sets') or []) if not s.get('done')]
-    if not todo:
-        return {'text': 'Workout done: every set is checked'}
-
-    def line(x, i):
-        return f"{_set_text(x['name'], x['sets'][i], x.get('timed'))} (set {i + 1}/{len(x['sets'])})"
-
-    x, i = todo[0]
-    if not write:
-        return {'text': 'Next: ' + line(x, i)}
-    x['sets'][i]['done'] = True
-    out = save_log(conn, uid, w['docId'], {'status': 'in progress', 'log': log}, now)
-    if not out['ok']:
-        return {'text': "Couldn't log it: " + out['error']}
-    after = ('. Next: ' + line(*todo[1])) if len(todo) > 1 else '. That was the last set: finish the workout in Wilo'
-    return {'text': '✓ ' + line(x, i) + after}
 
 
 # ---- reading ---------------------------------------------------------------
@@ -1217,6 +1207,64 @@ def records_from_history(db, uid, exclude=None):
     for w in sorted((w for w in _logged(db, uid) if w['docId'] != exclude), key=when):
         records, _ = merge_records(records, w['log'])
     return records
+
+
+FLASHBACK_DAYS = 14   # the latest workout at least two weeks old: 28 found nothing for users a month in (Kaia)
+FLASHBACK_MAX = 2
+
+
+def _done_sets(log):
+    """{record_key: (name, timed, [(lbs, reps), ...])}: each exercise's done sets (seconds when timed), left and right
+    apart. Same filter as merge_records."""
+    out = {}
+    for ex in log:
+        if ex.get('removed'):
+            continue
+        for s in ex.get('sets') or []:
+            reps, lbs = _num(s.get('reps')), _num(s.get('lbs'))
+            if not s.get('done') or reps <= 0 or (lbs > 0 and reps > 100):
+                continue
+            custom = _side(s.get('custom')) if ex.get('custom_name') else ''
+            k = record_key(ex.get('name'), custom)
+            out.setdefault(k, (ex.get('name', '').strip(), bool(ex.get('timed')), []))[2].append((lbs, reps))
+    return out
+
+
+def flashback(db, uid, log, exclude, today):
+    """The Finish card's flashback: "this was you then". For each exercise in `log` (the workout on screen, `exclude`
+    its doc id), a set from the latest workout at least FLASHBACK_DAYS before `today` (a date) that a set today
+    beats beyond argument: as heavy or heavier AND as many reps or more, one of them strictly (the PR rule). Of those
+    pairs, the biggest weight gain, then reps. Up to FLASHBACK_MAX exercises, biggest gain first. Nothing when nothing
+    went up: an inner critic sees through a stretch (fewer reps at more weight doesn't count)."""
+    now = _done_sets(log)
+    cutoff = (today - timedelta(days=FLASHBACK_DAYS)).isoformat()
+    past = {}   # key -> (day, [(lbs, reps)]), from the latest workout at or before the cutoff
+    for w in _logged(db, uid):   # newest first
+        day = str(w.get('finishedAt') or w.get('assignedFor') or '')[:10]
+        if w['docId'] == exclude or not day or day > cutoff:
+            continue
+        for k, (_, _, pts) in _done_sets(w['log']).items():
+            past.setdefault(k, (day, pts))
+    out = []
+    for k, (name, timed, pts) in now.items():
+        if k not in past:
+            continue
+        day, then_pts = past[k]
+        pairs = [(t, n) for t in then_pts for n in pts if n[0] >= t[0] and n[1] >= t[1] and n != t]
+        if not pairs:
+            continue
+        # Then: the strongest set today beats (a warm-up from then would flatter); now: the biggest step past it.
+        t, n = max(pairs, key=lambda p: (p[0], p[1][0] - p[0][0], p[1][1] - p[0][1]))
+        gain = (n[0] - t[0]) / t[0] if t[0] else 0
+        out.append({'name': name, 'custom': k.split('|', 1)[1], 'timed': timed,
+                    'then': {'day': day, 'lbs': t[0], 'reps': t[1]}, 'now': {'lbs': n[0], 'reps': n[1]},
+                    'gain': round(gain + (n[1] - t[1]) / max(t[1], 1) / 100, 4)})
+    seen, best = set(), []
+    for f in sorted(out, key=lambda f: -f['gain']):   # one line per exercise: left and right would fill both
+        if f['name'].lower() not in seen:
+            seen.add(f['name'].lower())
+            best.append({**f, 'custom': ''})
+    return best[:FLASHBACK_MAX]
 
 
 def backfill_records(db, uids, write, now):

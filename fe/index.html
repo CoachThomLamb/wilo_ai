@@ -144,6 +144,13 @@
   .done-screen .big { font-size: 64px; line-height: 1; }
   .done-screen .stat { color: var(--text); font-size: 20px; font-weight: 600; }
   .done-screen .prs { color: var(--text); font-size: 17px; line-height: 1.6; }
+  /* Flashback: a quiet line per exercise, today's number bold and the gain in green */
+  .done-screen .flashback { color: var(--text); font-size: 15px; line-height: 1.6; animation: fbFade .6s ease both; }
+  .done-screen .flashback .fb-head { color: var(--dim); font-size: 13px; }
+  .done-screen .flashback .fb-then, .done-screen .flashback .fb-arrow { color: var(--dim); }
+  .done-screen .flashback .fb-now { font-weight: 700; }
+  .done-screen .flashback .fb-gain { color: #30d158; font-weight: 600; }
+  @keyframes fbFade { from { opacity: 0; } to { opacity: 1; } }
   .done-screen .faces { display: flex; gap: 14px; }
   .done-screen .faces button { font-size: 34px; background: var(--field); border: 2px solid transparent; border-radius: 16px; padding: 6px 12px; }
   .done-screen .faces button.on { border-color: var(--accent); }
@@ -231,14 +238,6 @@
   }
   .menu [hidden] { display: none; }
   .menu .ver { color: var(--dim); font-size: 11px; padding: 8px 12px 4px; }
-  /* the iPhone shortcut key (#276) */
-  .keybox { position: fixed; inset: 0; z-index: 7; background: rgba(0,0,0,.7); display: flex; align-items: center; padding: 16px; }
-  .keybox[hidden] { display: none; }
-  .keybox > div { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px; width: 100%; }
-  .keybox p { margin: 0 0 10px; font-size: 15px; }
-  .keybox input { width: 100%; box-sizing: border-box; font: 14px ui-monospace, monospace; padding: 10px; margin-bottom: 10px;
-                  background: #000; color: var(--text); border: 1px solid var(--line); border-radius: 8px; }
-  .keybox button, .keybox a { font: inherit; font-size: 16px; margin-right: 14px; background: none; border: 0; color: var(--accent); padding: 6px 0; }
   .sess-l { flex: 1; min-width: 0; }
 
   /* timeline: ‹ day › under the header */
@@ -342,6 +341,7 @@
   <p class="stat" id="doneStat"></p>
   <p id="doneMore"></p>
   <div class="prs" id="donePRs" hidden></div>
+  <div class="flashback" id="doneFlashback" hidden></div>
   <p>How did it feel?</p>
   <div class="faces" id="doneFaces">
     <button data-rate="bad" aria-label="Bad">😞</button><button data-rate="good" aria-label="Good">🙂</button><button data-rate="great" aria-label="Great">🤩</button>
@@ -359,7 +359,6 @@
   <button class="more" id="moreBtn" aria-label="More" aria-expanded="false">&middot;&middot;&middot;</button>
   <div class="menu" id="menu" hidden>
     <a href="day.html">Today</a>
-    <button id="keyBtn">iPhone shortcut key</button>
     <button id="authBtn" hidden>Sign out</button>
     <div class="ver">v2026-11-19-nav</div>
   </div>
@@ -399,9 +398,9 @@
 
   // ---- program -> logging state -------------------------------------
   function makeExercise(def) {
-    const timed = !!(def.target && def.target.duration_sec);
+    const timed = !!(def.timed || (def.target && def.target.duration_sec));   // Postgres sends `timed` (#241), older plans a target
     const defaultLbs = def.start_weight_lbs || 0;
-    const defaultReps = timed ? (def.target.duration_sec[0])
+    const defaultReps = timed ? (def.target && def.target.duration_sec ? def.target.duration_sec[0] : 0)
                                : (def.target && def.target.reps ? def.target.reps : 10);
     // def.sets can be a number (program) or an array of logged sets (export)
     const sets = Array.isArray(def.sets)
@@ -482,19 +481,6 @@
     return [...dropped, ...merged, ...added];
   }
 
-  // Sets checked somewhere else (the iPhone Shortcut, #276, or another phone): a set the saved log has just
-  // turned done is checked here too: done in `log`, not done in any of `before` (the saved log as last seen,
-  // and the log this phone last sent, whose own echo comes back live). Only those, so a set you unchecked here
-  // stays unchecked, and your typed numbers stay. Matches by exId and set number. Returns how many.
-  function mergeChecks(exercises, log, ...before) {
-    const done = (l, exId, i) => { const x = (l || []).find(y => y.exId === exId); return !!(x && x.sets && x.sets[i] && x.sets[i].done); };
-    let n = 0;
-    exercises.forEach(ex => ex.sets.forEach((s, i) => {
-      if (!s.done && done(log, ex.exId, i) && !before.some(b => done(b, ex.exId, i))) { s.done = true; n++; }
-    }));
-    return n;
-  }
-
   // Same workout, new plan from the coach: merge it into what you've logged.
   function mergeWorkout(w, prev) {
     loadedWorkout = w;
@@ -529,6 +515,43 @@
     rebuild();
     sessName.value = state.workoutName || 'WILO';
     drawDraft();
+  }
+
+  // Live PRs: a 🏆 on a set the moment it's ticked, if it's a PR (the rule at mergeRecords), counting the earlier ticked sets
+  // of the same exercise in this workout. The records (without this workout) load once per workout; until then, and
+  // for an exercise done for the first time, no trophy.
+  const live = { docId: null, records: null };
+  function liveRecords() {
+    if (live.docId === state.docId) return live.records;
+    live.docId = state.docId; live.records = null;
+    const docId = state.docId;
+    if (docId) loadRecords().then(r => {
+      if (live.docId !== docId || !r) return;
+      live.records = r;
+      document.querySelectorAll('#list .exercise').forEach(markPRs);
+    });
+    return null;
+  }
+  function setIsPR(ex, i, records) {
+    const num = v => (isFinite(+v) ? +v : 0);
+    const side = s => { const v = String(s.custom || '').trim().toLowerCase();
+      return !ex.custom_name ? '' : v === 'l' || v === 'left' ? 'left' : v === 'r' || v === 'right' ? 'right' : ''; };
+    const s = ex.sets[i], lbs = num(s.lbs), reps = num(s.reps);
+    if (!s.done || !(reps > 0) || (lbs > 0 && reps > 100)) return false;
+    const old = records[recordKey(ex.name, side(s))];
+    if (!old || !old.length) return false;
+    const earlier = ex.sets.slice(0, i).filter(e => e.done && side(e) === side(s)).map(e => ({ lbs: num(e.lbs), reps: num(e.reps) }));
+    return !old.concat(earlier).some(q => q.lbs >= lbs && q.reps >= reps);
+  }
+  function markPRs(el) {
+    const records = liveRecords();
+    const ex = state.exercises.find(x => x.instanceId === (el.querySelector('[data-id]') || {}).dataset?.id);
+    if (!ex) return;
+    el.querySelectorAll('tbody tr').forEach((tr, i) => {
+      const pr = !!records && i < ex.sets.length && setIsPR(ex, i, records);
+      tr.querySelector('.setno').textContent = pr ? '🏆' : String(i + 1);
+      tr.classList.toggle('pr', pr);
+    });
   }
 
   function drawDraft() {
@@ -571,6 +594,7 @@
           ? `<button class="swap ${ex.swapped ? 'on' : ''}" data-swap="${ex.instanceId}">${ex.swapped ? '\u21a9 Back to full range' : '\u21c4 Swap to easier version'}</button>`
           : ''}`;
       list.appendChild(el);
+      markPRs(el);
     });
     const wrap = document.createElement('div');
     wrap.className = 'add-ex-wrap';
@@ -703,6 +727,7 @@
       s.done = !s.done;
       if (s.done && !state.startedAt) state.startedAt = Date.now();   // for "time taken" on the summary card
       chk.closest('tr').classList.toggle('done', s.done);
+      markPRs(chk.closest('.exercise'));
       return sync();
     }
     const add = e.target.closest('[data-add]');
@@ -944,13 +969,11 @@
   // (and the draft), so a retry or a second Finish never duplicates it.
   // Once finished, it keeps the time it was finished, so a later edit doesn't
   // make an old workout look like the latest one.
-  let sentLog = null;   // the log this phone last sent (mergeChecks)
   async function saveWorkout(status, stamp) {
     const a = window.__auth;
     if (!a || !a.currentUser()) throw new Error('not signed in');
     const iso = stamp.toISOString();
     const fields = { log: buildLog(), logBase: state.logBase, status, updatedAt: iso };
-    sentLog = fields.log;
     if (status === 'done') fields.finishedAt = state.finishedAt || iso;
     let create = false;   // this save has to create the doc
     if (state.docId) {
@@ -1028,12 +1051,39 @@
     const prsEl = document.getElementById('donePRs');
     prsEl.hidden = true;
     doneScreen.hidden = false;
+    showFlashback();
     card.records = await loadRecords();   // the PRs show a moment later
     if (!card.records || doneScreen.hidden) return;
     const { prs } = mergeRecords(card.records, buildLog());
     prsEl.textContent = '';
     prsEl.append(...prs.map(p => Object.assign(document.createElement('div'), { textContent: prLine(p) })));
     prsEl.hidden = !prs.length;
+  }
+  // Flashback: "this was you then" (2+ weeks back), only where today beats it (wilo/data.py flashback). Quiet on failure.
+  const flashLb = (lbs, reps, timed) => (lbs ? `${lbs} lb × ` : '') + (timed ? `${reps}s` : lbs ? `${reps}` : `${reps} reps`);
+  async function showFlashback() {
+    const el = document.getElementById('doneFlashback');
+    el.hidden = true;
+    let lines = [];
+    // The workout's own day, so a past workout's card compares with two weeks before it, not before today.
+    const today = new Date().toLocaleDateString('en-CA'), day = (timeline[at] && timeline[at].key) || today;
+    try { lines = await window.__store.flashback(state.docId, buildLog(), day); }
+    catch (err) { console.warn('flashback', err); return; }
+    if (!lines || !lines.length || doneScreen.hidden) return;
+    const when = d => new Date(d + 'T12:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    const node = (cls, text) => Object.assign(document.createElement('div'), { className: cls, textContent: text });
+    const span = (cls, text) => Object.assign(document.createElement('span'), { className: cls, textContent: text });
+    const gain = f => f.now.lbs > f.then.lbs ? `+${+(f.now.lbs - f.then.lbs).toFixed(1)} lb`
+      : `+${f.now.reps - f.then.reps}${f.timed ? 's' : ' reps'}`;
+    el.textContent = '';
+    el.append(node('fb-head', '📸 Flashback'));
+    for (const f of lines) {
+      const row = node('fb-row', `${f.name}${f.custom ? ' (' + f.custom + ')' : ''}: `);
+      row.append(span('fb-then', `${flashLb(f.then.lbs, f.then.reps, f.timed)} on ${when(f.then.day)}`), span('fb-arrow', ' → '),
+                 span('fb-now', flashLb(f.now.lbs, f.now.reps, f.timed)), ' ', span('fb-gain', gain(f)));
+      el.append(row);
+    }
+    el.hidden = false;
   }
   document.getElementById('doneFaces').addEventListener('click', e => {
     const b = e.target.closest('[data-rate]');
@@ -1182,14 +1232,6 @@
         redraw = true;
         note(`Coach updated the plan${logged ? `, kept ${logged} logged set${logged === 1 ? '' : 's'}` : ''}`, 'ok');
       }
-      if (!state.finished && prev) {
-        const n = mergeChecks(state.exercises, cur.doc.log, prev.log, sentLog);
-        if (n) {
-          persist();
-          redraw = true;
-          note(`Checked ${n} set${n === 1 ? '' : 's'} from your Shortcut`, 'ok');
-        }
-      }
     }
     rebuild();
     const ticked = () => state.exercises.some(x => x.sets.some(s => s.done));
@@ -1329,33 +1371,6 @@
   const sessName = document.getElementById('sessName');
   sessName.addEventListener('input', e => {
     state.workoutName = e.target.value;
-  });
-
-  // ---- iPhone shortcut key (#276) -----------------------------------
-  // A new key each time (the old one stops working), shown once to copy into the Shortcut. Never in a URL.
-  document.getElementById('keyBtn').addEventListener('click', async () => {
-    if (!confirm('Make a new shortcut key? An old one stops working.')) return;
-    try {
-      const key = await window.__store.shortcutKey();
-      const box = document.createElement('div');
-      box.className = 'keybox';
-      box.innerHTML = '<div><p>Your shortcut key. Copy it into the Shortcut; it’s shown only once.</p>'
-        + '<input readonly><button data-k="copy">Copy</button>'
-        + '<a href="https://github.com/CoachThomLamb/wilo_ai/blob/main/docs/iphone-shortcut.md" target="_blank" rel="noopener">How to set it up</a>'
-        + '<button data-k="close">Close</button></div>';
-      const input = box.querySelector('input');
-      input.value = key;
-      box.addEventListener('click', async e => {
-        const k = e.target.dataset && e.target.dataset.k;
-        if (k === 'copy') {
-          try { await navigator.clipboard.writeText(key); e.target.textContent = 'Copied'; }
-          catch { input.select(); }
-        } else if (k === 'close' || e.target === box) box.remove();
-      });
-      document.body.appendChild(box);
-    } catch (err) {
-      note('Shortcut key: ' + (err.message || err), 'err');
-    }
   });
 
   // ---- sign-in -------------------------------------------------------
