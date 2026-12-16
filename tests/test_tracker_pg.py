@@ -358,7 +358,7 @@ class DeleteAccountTest(ServerTestCase):
 
     def test_deletes_only_the_callers_data(self):
         mine, theirs = self.plan(UID), self.plan(OTHER)
-        self.save({'docId': theirs, 'log': tick(self.workouts('other-token')[theirs]['log'])}, 'other-token')
+        self.save({'docId': theirs, 'log': tick([{**x, 'note': ''} for x in self.workouts('other-token')[theirs]['exercises']])}, 'other-token')
         self.assertGreater(sum(self.count(OTHER).values()), 0)
         before = self.count(UID)
         r = self.http.post('/account/delete', headers=self.h('other-token'))
