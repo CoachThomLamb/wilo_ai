@@ -1,21 +1,14 @@
 """
-Read and write workouts in users/{uid}/workouts (#126), todos in users/{uid}/todos (#64), days in
-users/{uid}/days (#156), events in users/{uid}/events (#168) and the coaching profile in
-users/{uid}/coach/profile (#48). Only workouts have CLI commands so far.
+Read and write workouts and the coaching profile (#48) in Postgres (#241, WILO_DATABASE_URL), and todos (#64),
+days (#156) and events (#168) in Firestore under users/{uid}/. Only workouts have CLI commands so far.
 
-A workout is one doc from plan to done: the plan as first written, the coach's diffs to it, the
-plan as it is now (`exercises` = apply_diffs(plan, diffs), written here with each diff), and the
-user's log, which only the tracker writes. The coach never touches the log; the tracker never
-touches the plan.
+A workout is rows (migrations/001_training.sql): the workout, its exercises and their sets, each set holding the
+plan (planned_*) and what was done side by side. Reads build one doc per workout from them: the plan as it is now
+(`exercises`) and the user's log, which only the tracker writes. The coach never touches the log; the tracker never
+touches the plan. Every write goes through wilo/training.py write(), so every change is a line in training.edits.
 
 What the coach reads is a view, not the whole doc (#143: every tool result is resent on each later
-call of a chat): no original plan or diffs, no bookkeeping, no empty fields, at most MAX_LIST.
-
-Postgres (#241): with WILO_DATABASE_URL set, the server hands these functions a Postgres connection
-(connect_pg) instead of Firestore for workouts and the profile; days, events and todos stay on Firestore. The
-functions take either and return the same shapes. On Postgres a workout is rows (migrations/001_training.sql):
-reads build the same doc from them (the plan as it is now and the log; no original plan or diffs, the changes
-are in training.edits), and writes go through wilo/training.py write(), so every change is logged.
+call of a chat): no bookkeeping, no empty fields, at most MAX_LIST.
 
 Settings come from config/wilo.json, and the workout shape from
 schema/workout.schema.json. Output is JSON on stdout.
@@ -26,10 +19,8 @@ schema/workout.schema.json. Output is JSON on stdout.
     .venv/bin/python -m wilo.data change <docId> <ops.json|-> [--write]
     .venv/bin/python -m wilo.data history <exercise name> [--limit N]
     .venv/bin/python -m wilo.data names
-    .venv/bin/python -m wilo.data records [--all] [--write]
 
-assign and change are dry runs unless --write is passed. GOOGLE_APPLICATION_CREDENTIALS,
-if set, overrides the key path in the config. WILO_DATABASE_URL, if set, points them at Postgres (not records).
+assign and change are dry runs unless --write is passed. WILO_DATABASE_URL is the Postgres they act on.
 """
 
 import argparse
@@ -78,6 +69,7 @@ def doc_id(doc, now):
 
 
 def connect():
+    """Firestore: days, events and todos (and the Firebase app the sign-in checks need)."""
     import firebase_admin
     from firebase_admin import credentials, firestore
     key = os.environ.get('GOOGLE_APPLICATION_CREDENTIALS') or os.path.expanduser(CONFIG['credentials'])
@@ -95,12 +87,10 @@ def collection(db, uid, name):
 def connect_pg(url=None):
     """Postgres (#241) at url or $WILO_DATABASE_URL, migrations applied."""
     from wilo import pg
-    return pg.connect(url or os.environ['WILO_DATABASE_URL'])
-
-
-def _pg(db):
-    """True for a Postgres connection, False for Firestore."""
-    return hasattr(db, 'execute')
+    url = url or os.environ.get('WILO_DATABASE_URL')
+    if not url:
+        raise RuntimeError('WILO_DATABASE_URL is not set: workouts and the profile live in Postgres')
+    return pg.connect(url)
 
 
 def _rows(conn, query, args):
@@ -216,7 +206,7 @@ def assign(db, uid, workout, write, now):
     key = doc_id(doc, now)
     path = f'users/{uid}/{WORKOUTS}/{key}'
     errors = validate(doc)
-    if _pg(db) and not _day(doc['assignedFor']):
+    if not _day(doc['assignedFor']):
         errors.append(f"assignedFor: {doc['assignedFor']!r} is not a YYYY-MM-DD date")
     if errors:
         return {'ok': False, 'errors': errors}
@@ -233,22 +223,15 @@ def assign(db, uid, workout, write, now):
             if str(taken.get('assignedFor') or '')[:10] == str(doc['assignedFor'])[:10]:
                 return {'ok': False, 'errors': [f'{path} already exists']}
             continue
-        if _pg(db):
-            if not _pg_assign(db, uid, k, doc, now):
-                return {'ok': False, 'errors': [f'{path} already exists']}
-            return {'ok': True, 'path': path, **out, 'docId': k}
-        ref = collection(db, uid, WORKOUTS).document(k)
-        ref.set(doc)
-        return {'ok': ref.get().to_dict() == doc, 'path': path, **out, 'docId': k}
+        if not _pg_assign(db, uid, k, doc, now):
+            return {'ok': False, 'errors': [f'{path} already exists']}
+        return {'ok': True, 'path': path, **out, 'docId': k}
     return {'ok': False, 'errors': [f'{path} already exists']}
 
 
 def _read(db, uid, doc_id):
     """One workout doc, or None."""
-    if _pg(db):
-        return _pg_workouts(db, uid, doc_id).get(doc_id)
-    snap = collection(db, uid, WORKOUTS).document(doc_id).get()
-    return snap.to_dict() if snap.exists else None
+    return _pg_workouts(db, uid, doc_id).get(doc_id)
 
 
 def change(db, uid, doc_id, ops, write, now):
@@ -275,26 +258,22 @@ def change(db, uid, doc_id, ops, write, now):
             op['fields']['sets'] = _planned_sets([{'sets': op['fields']['sets']}])[0]['sets']
         stored.append(op)
     diff = {'at': _iso(now), 'ops': stored}
-    # Postgres keeps the plan as it is now (its changes are in training.edits); Firestore replays every diff
-    plan, diffs = (doc['exercises'], [diff]) if _pg(db) else (doc.get('plan', []), doc.get('diffs', []) + [diff])
+    plan, diffs = doc['exercises'], [diff]  # the plan as it is now; its earlier changes are in training.edits
     try:
         exercises, fields = apply_diffs(plan, diffs)
     except ValueError as e:
         return {'ok': False, 'errors': [str(e)]}
     update = {'diffs': diffs, 'exercises': exercises, 'nextExId': next_id, **fields}
     errors = validate({**doc, 'plan': plan, **update})
-    if _pg(db) and 'assignedFor' in fields and not _day(fields['assignedFor']):
+    if 'assignedFor' in fields and not _day(fields['assignedFor']):
         errors.append(f"assignedFor: {fields['assignedFor']!r} is not a YYYY-MM-DD date")
     if errors:
         return {'ok': False, 'errors': errors}
     out = {'exercises': _outline(exercises), **fields}
     if not write:
         return {'ok': True, 'dryRun': True, 'path': path, **out}
-    if _pg(db):
-        _pg_change(db, uid, doc_id, exercises, fields,
-                   {o['exId']: o['exercise']['exId'] for o in stored if o['op'] == 'replace'})
-    else:
-        collection(db, uid, WORKOUTS).document(doc_id).update(update)  # only the plan's fields: the log stays
+    _pg_change(db, uid, doc_id, exercises, fields,
+               {o['exId']: o['exercise']['exId'] for o in stored if o['op'] == 'replace'})
     return {'ok': True, 'path': path, **out}
 
 
@@ -310,11 +289,8 @@ def reopen(db, uid, doc_id, write, now):
         return {'ok': False, 'errors': [f'{path} is {status}, not done; nothing to reopen']}
     if not write:
         return {'ok': True, 'dryRun': True, 'path': path, 'status': 'in progress'}
-    if _pg(db):
-        training.write(db, _coach('reopen_workout'), 'workout', _pg_id(db, uid, doc_id), status='in progress',
-                       updated_at=now)
-    else:
-        collection(db, uid, WORKOUTS).document(doc_id).update({'status': 'in progress', 'updatedAt': _iso(now)})
+    training.write(db, _coach('reopen_workout'), 'workout', _pg_id(db, uid, doc_id), status='in progress',
+                   updated_at=now)
     return {'ok': True, 'path': path, 'status': 'in progress'}
 
 
@@ -333,15 +309,12 @@ def delete_workout(db, uid, doc_id, write):
     out = {'docId': doc_id, 'name': doc.get('name'), 'assignedFor': doc.get('assignedFor'), 'status': doc.get('status')}
     if not write:
         return {'ok': True, 'dryRun': True, 'path': path, **out}
-    if _pg(db):  # its rows and edit lines go with it
-        db.execute('DELETE FROM training.workouts WHERE uid = %s AND doc_id = %s', [uid, doc_id])
-    else:
-        collection(db, uid, WORKOUTS).document(doc_id).delete()
+    db.execute('DELETE FROM training.workouts WHERE uid = %s AND doc_id = %s', [uid, doc_id])  # rows and edits too
     return {'ok': True, 'path': path, 'deleted': {**out, **doc}}
 
 
-# ---- workouts on Postgres (#241) ---------------------------------------------
-# The same docs as Firestore's, built from training.workouts / workout_exercises / sets. The plan as it is now
+# ---- workouts as rows (#241) ---------------------------------------------------
+# One doc per workout, built from training.workouts / workout_exercises / sets. The plan as it is now
 # (exercises) is the plan's rows still active, with their planned sets; the log is every row the user could see
 # (none for a planned workout), with what was logged. No plan as first written and no diffs: each change is in
 # training.edits, and `changes` counts them. Writes are Wilo's (by 'wilo', source 'chat') through training.write().
@@ -653,10 +626,7 @@ def when(w):
 
 def workouts(db, uid, status=None):
     """The user's whole workout docs, newest first; only one status if given."""
-    if _pg(db):
-        docs = [{'docId': k, **d} for k, d in _pg_workouts(db, uid).items()]
-    else:
-        docs = [{'docId': d.id, **d.to_dict()} for d in collection(db, uid, WORKOUTS).stream()]
+    docs = [{'docId': k, **d} for k, d in _pg_workouts(db, uid).items()]
     return sorted([w for w in docs if not status or w.get('status') == status], key=when, reverse=True)
 
 
@@ -679,7 +649,7 @@ def view(w):
         out['exercises'] = slim(w.get('exercises', []))
     if w.get('log'):
         out['log'] = slim(w['log'], ('instanceId', 'fallback', 'cue'))
-    if changes := len(w.get('diffs') or []) or w.get('changes'):  # on Postgres, counted from training.edits
+    if changes := w.get('changes'):  # the coach's changes to the plan, counted from training.edits
         out['changes'] = changes
     return out
 
@@ -1061,19 +1031,11 @@ def delete_event(db, uid, doc_id):
 PROFILE_SECTIONS = ('preferences', 'limitations', 'plan', 'notes')
 
 
-def _profile_ref(db, uid):
-    return collection(db, uid, 'coach').document('profile')
-
-
 def profile(db, uid):
     """The user's coaching profile. A new user has none yet: empty sections, exists=False."""
-    if _pg(db):  # app.coach_profiles: a section the user doesn't have is NULL
-        rows = _rows(db, 'SELECT * FROM app.coach_profiles WHERE uid = %s', [uid])
-        doc = {k: v for k, v in (rows[0] if rows else {}).items() if v is not None}
-        exists, doc['updatedAt'] = bool(rows), doc.get('updated_at') and _iso(doc['updated_at'])
-    else:
-        snap = _profile_ref(db, uid).get()
-        exists, doc = snap.exists, snap.to_dict() if snap.exists else {}
+    rows = _rows(db, 'SELECT * FROM app.coach_profiles WHERE uid = %s', [uid])  # a section not there yet is NULL
+    doc = {k: v for k, v in (rows[0] if rows else {}).items() if v is not None}
+    exists, doc['updatedAt'] = bool(rows), doc.get('updated_at') and _iso(doc['updated_at'])
     return {'exists': exists, 'profile': {k: doc.get(k, '') for k in PROFILE_SECTIONS},
             'updatedAt': doc.get('updatedAt')}
 
@@ -1093,28 +1055,24 @@ def update_profile(db, uid, new, write, now):
     changes = diff(old, doc)
     if not write or not changes:
         return {'ok': True, 'dryRun': not write, 'path': path, 'changes': changes}
-    if _pg(db):
-        with db.transaction():  # the profile hangs off app.users, which has no row yet for a user who never synced
-            db.execute('INSERT INTO app.users (uid) VALUES (%s) ON CONFLICT DO NOTHING', [uid])
-            db.execute('INSERT INTO app.coach_profiles (uid, preferences, limitations, plan, notes, updated_at) '
-                       'VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (uid) DO UPDATE SET preferences = '
-                       'EXCLUDED.preferences, limitations = EXCLUDED.limitations, plan = EXCLUDED.plan, '
-                       'notes = EXCLUDED.notes, updated_at = EXCLUDED.updated_at',
-                       [uid, *(doc[k] or None for k in PROFILE_SECTIONS), now])
-        return {'ok': True, 'path': path, 'changes': changes}
-    ref = _profile_ref(db, uid)
-    ref.set({**{k: v for k, v in doc.items() if v}, 'updatedAt': _iso(now)})
+    with db.transaction():  # the profile hangs off app.users, which has no row yet for a user who never synced
+        db.execute('INSERT INTO app.users (uid) VALUES (%s) ON CONFLICT DO NOTHING', [uid])
+        db.execute('INSERT INTO app.coach_profiles (uid, preferences, limitations, plan, notes, updated_at) '
+                   'VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (uid) DO UPDATE SET preferences = '
+                   'EXCLUDED.preferences, limitations = EXCLUDED.limitations, plan = EXCLUDED.plan, '
+                   'notes = EXCLUDED.notes, updated_at = EXCLUDED.updated_at',
+                   [uid, *(doc[k] or None for k in PROFILE_SECTIONS), now])
     return {'ok': True, 'path': path, 'changes': changes}
 
 
 # ---- personal records (#236) -------------------------------------------------
 # A set is a PR unless an earlier set of the same exercise was at least as heavy AND at least as many reps
 # (Thom's rule: best 20x10, then 20x11 and 25x10 are PRs, 20x9 isn't). Bodyweight (0 lbs) and timed (reps are
-# seconds) work the same way. users/{uid}/coach/records keeps, per exercise, only the sets nothing beats, so it
-# stays small: the tracker reads it once on Finish (fe/index.html mergeRecords, the same rule) and writes it back.
-# Left and right are tracked separately (a custom value of l / left / r / right); other custom values are ignored
-# (real data: "r 15 s" vs "r 15s", "puah"). Typos skipped: a weighted set of over 100 reps ("45x703").
-# This side only backfills.
+# seconds) work the same way. Per exercise, only the sets nothing beats: records_from_history builds them from the
+# sets for the tracker's Finish card (/tracker/records), which folds the workout on screen in with the same rule
+# (fe/index.html mergeRecords). Left and right are tracked separately (a custom value of l / left / r / right);
+# other custom values are ignored (real data: "r 15 s" vs "r 15s", "puah"). Typos skipped: a weighted set of over
+# 100 reps ("45x703"). training.records is the same rule as a view, with variations split out.
 
 def record_key(name, custom=''):
     """Exercise name (+ custom value), case and spacing ignored."""
@@ -1171,9 +1129,9 @@ def merge_records(records, log):
 
 
 def records_from_history(db, uid, exclude=None):
-    """The records doc built from every logged workout but `exclude` (a doc id), oldest first (one read per workout
-    doc). On Postgres it is what the tracker's Finish card compares against (wilo/tracker_api.py), leaving out the
-    workout on screen: its sets are already saved as you go. Same rule as training.records, without the variations."""
+    """The records from every logged workout but `exclude` (a doc id), oldest first: what the tracker's Finish card
+    compares against (wilo/tracker_api.py), leaving out the workout on screen, since its sets are already saved as
+    you go. Same rule as training.records, without the variations."""
     records = {}
     for w in sorted((w for w in _logged(db, uid) if w['docId'] != exclude), key=when):
         records, _ = merge_records(records, w['log'])
@@ -1238,18 +1196,6 @@ def flashback(db, uid, log, exclude, today):
     return best[:FLASHBACK_MAX]
 
 
-def backfill_records(db, uids, write, now):
-    """Build users/{uid}/coach/records for each uid. A dry run (counts only) unless write is True."""
-    out = []
-    for uid in uids:
-        records = records_from_history(db, uid)
-        if write and records:
-            collection(db, uid, 'coach').document('records').set({'exercises': records, 'updatedAt': _iso(now)})
-        out.append({'uid': uid, 'exercises': len(records), 'sets': sum(len(v) for v in records.values())})
-    return {'ok': True, 'dryRun': not write, 'users': out}
-
-
-
 
 def main(argv=None):
     p = argparse.ArgumentParser(description='Read and write WILO workouts.')
@@ -1269,13 +1215,9 @@ def main(argv=None):
     h.add_argument('name', help='exercise name; loose match (case, spacing, punctuation, plurals, word order)')
     h.add_argument('--limit', type=int, default=5)
     sub.add_parser('names')
-    b = sub.add_parser('records', help='backfill users/{uid}/coach/records from workout history (#236)')
-    b.add_argument('--all', action='store_true', help='every user, not just the one in config')
-    b.add_argument('--write', action='store_true', help='save it (default is a dry run)')
     args = p.parse_args(argv)
 
-    pg_url = os.environ.get('WILO_DATABASE_URL') if args.cmd != 'records' else None  # records: Firestore's doc
-    db = connect_pg(pg_url) if pg_url else connect()
+    db = connect_pg()
     uid, now = CONFIG['uid'], datetime.now(timezone.utc)  # the command line acts as the user in config
     read = lambda f: json.loads(sys.stdin.read() if f == '-' else Path(f).read_text())
     if args.cmd == 'recent':
@@ -1286,9 +1228,6 @@ def main(argv=None):
         out = history(db, uid, args.name, args.limit)
     elif args.cmd == 'names':
         out = names(db, uid)
-    elif args.cmd == 'records':
-        uids = [d.id for d in db.collection('users').list_documents()] if args.all else [uid]
-        out = backfill_records(db, uids, args.write, now)
     elif args.cmd == 'change':
         out = change(db, uid, args.doc_id, read(args.file), args.write, now)
     else:

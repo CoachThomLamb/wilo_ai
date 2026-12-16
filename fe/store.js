@@ -1,39 +1,21 @@
 /*
-  Where the tracker's workouts live (#241): Firestore, or Postgres through the connector's tracker API
-  (wilo/tracker_api.py). The server decides: GET /tracker/config says {"postgres": true} once WILO_DATABASE_URL is
-  set on Render. The answer is kept in localStorage, so a phone that can't reach the server (cold start, offline)
-  uses the last one it got; after cutover Firestore is read-only, so a stale answer can't split the data.
+  Where the tracker's workouts live (#241): Postgres, through the connector's tracker API (wilo/tracker_api.py).
+  Firestore's users/{uid}/workouts are a read-only backup from before the switch (firestore.rules).
 
-  window.__store, the same calls on both:
+  window.__store:
     listen(onWorkouts, onError)  onWorkouts([{ docId, doc }]) now and on every change; returns unlisten()
     save(docId, fields)          update a workout (an error with code 'not-found' if there's none)
     create(docId, doc)           a workout logged with no plan
-    records(excludeDocId)        the records the Finish card compares against ({} if none yet)
-    saveRecords(records)         Firestore only: on Postgres records are worked out from the sets
-    flashback(docId, log, today) Postgres only: "this was you a month ago" lines for the Finish card
-    postgres()                   which one (a promise of true / false)
+    records(excludeDocId)        the records the Finish card compares against ({} if none yet), worked out from the
+                                 sets, leaving out the workout on screen
+    flashback(docId, log, today) "this was you a month ago" lines for the Finish card
 
-  Postgres: live updates come as server-sent events (GET /tracker/events, read with fetch so the ID token goes in
-  a header, not the URL). Each event, and each reconnect, refetches the whole list.
+  Live updates come as server-sent events (GET /tracker/events, read with fetch so the ID token goes in a header,
+  not the URL). Each event, and each reconnect, refetches the whole list.
 */
-import "./firebase.js";
-import { getDoc, setDoc, updateDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-firestore.js";
-
 const LOCAL = /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
 const SERVER = LOCAL ? "http://localhost:8000" : "https://wilo-connector.onrender.com";
-const KEY = "wilo-store";
 const RETRY_MS = 3000;
-
-const mode = (async () => {
-  try {
-    const res = await fetch(SERVER + "/tracker/config", { signal: AbortSignal.timeout(8000) });
-    const pg = !!(await res.json()).postgres;
-    try { localStorage.setItem(KEY, pg ? "postgres" : "firestore"); } catch {}
-    return pg;
-  } catch {
-    try { return localStorage.getItem(KEY) === "postgres"; } catch { return false; }
-  }
-})();
 
 const a = () => window.__auth;
 
@@ -56,29 +38,7 @@ const day = v => {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 };
 
-const firestore = {
-  listen: (on, onErr) => onSnapshot(a().userCol("workouts"),
-    snap => on(snap.docs.map(d => ({ docId: d.id, doc: d.data() }))), onErr),
-  // The rules answer permission-denied (not not-found) for a doc that isn't there, so check before giving up:
-  // the tracker makes the doc on not-found.
-  async save(docId, fields) {
-    const ref = a().userDoc("workouts", docId);
-    try { await updateDoc(ref, fields); }
-    catch (err) {
-      if (err.code === "permission-denied" && !(await getDoc(ref)).exists())
-        throw Object.assign(new Error("not found"), { code: "not-found" });
-      throw err;
-    }
-  },
-  create: (docId, doc) => setDoc(a().userDoc("workouts", docId), doc),
-  async records() {
-    const snap = await getDoc(a().userDoc("coach", "records"));
-    return (snap.exists() && snap.data().exercises) || {};
-  },
-  saveRecords: records => setDoc(a().userDoc("coach", "records"), { exercises: records, updatedAt: new Date().toISOString() }),
-};
-
-const postgres = {
+window.__store = {
   listen(on, onErr) {
     // fails: errors since the last good load. A connection that drops (LTE, the phone sleeping; Safari says
     // "Load failed") reconnects quietly; only a reconnect that fails too is shown (#270).
@@ -119,22 +79,5 @@ const postgres = {
   save: (docId, fields) => post("/tracker/save", { docId, ...fields }),
   create: (docId, doc) => post("/tracker/save", { docId, ...doc, assignedFor: day(doc.assignedFor) }),
   records: async exclude => (await api("/tracker/records" + (exclude ? "?exclude=" + encodeURIComponent(exclude) : ""))).exercises,
-  saveRecords: async () => {},
   flashback: async (docId, log, today) => (await post("/tracker/flashback", { docId, log, today })).flashback,
-};
-
-const pick = async () => (await mode) ? postgres : firestore;
-
-window.__store = {
-  postgres: () => mode,
-  listen(on, onErr) {
-    let off = null, stopped = false;
-    pick().then(s => { if (!stopped) off = s.listen(on, onErr); });
-    return () => { stopped = true; if (off) off(); };
-  },
-  save: async (docId, fields) => (await pick()).save(docId, fields),
-  create: async (docId, doc) => (await pick()).create(docId, doc),
-  records: async exclude => (await pick()).records(exclude),
-  saveRecords: async records => (await pick()).saveRecords(records),
-  flashback: async (docId, log, today) => { const s = await pick(); return s.flashback ? s.flashback(docId, log, today) : []; },
 };

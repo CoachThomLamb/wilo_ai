@@ -1,6 +1,6 @@
 """
 WILO MCP server (local, stdio). Exposes wilo.data as tools so Claude can
-read and write the user's workouts in users/{uid}/workouts (#126).
+read and write the user's workouts (Postgres, #241).
 
 Registered in Claude Code as `wilo`:
     claude mcp add wilo -s local -- /home/thom/wilo/.venv/bin/python -m wilo.mcp_server
@@ -9,9 +9,9 @@ Over HTTP (local test of the remote transport; localhost only):
     .venv/bin/python -m wilo.mcp_server --http [--port 8000]          → http://127.0.0.1:8000/mcp, no sign-in
     .venv/bin/python -m wilo.mcp_server --http --auth [--port 8000]   → with sign-in (OAuth + Firebase login, wilo/auth.py)
 
-Same config and key as the script (config/wilo.json; GOOGLE_APPLICATION_CREDENTIALS overrides). With
-WILO_DATABASE_URL set, workouts and the profile are read and written in that Postgres instead (#241, store()), and so
-are the chat's records (wilo/chat.py) and the tracker's workouts (/tracker, wilo/tracker_api.py).
+Same config and key as the script (config/wilo.json; GOOGLE_APPLICATION_CREDENTIALS overrides). Workouts, the
+profile, the chat's records (wilo/chat.py) and the tracker's workouts (/tracker, wilo/tracker_api.py) live in the
+Postgres at WILO_DATABASE_URL (#241, store()); days, events, todos and sign-in in Firestore (db()).
 Workout and profile writes (assign_workout, change_workout, reopen_workout, update_profile) are dry runs unless write=True.
 Todo, day and event writes save immediately.
 """
@@ -55,18 +55,16 @@ def _today():
 
 def db():
     """Firestore: days, events, todos, sign-in (OAuth docs; it also sets up the Firebase app the ID token checks
-    need). Workouts, the profile, the chat's own docs and exercise demos too, unless store() says Postgres."""
+    need)."""
     global _db
     _db = _db or wilo_data.connect()
     return _db
 
 
 def store():
-    """Where workouts, the coaching profile and the chat's own records live: Postgres when WILO_DATABASE_URL is set
-    (#241), else Firestore. A connection per thread (a transaction on a shared one would take in another thread's
-    statements), made again if it drops."""
-    if not os.environ.get('WILO_DATABASE_URL'):
-        return db()
+    """Postgres (WILO_DATABASE_URL, #241): workouts, the coaching profile, the chat's own records and exercise demos.
+    A connection per thread (a transaction on a shared one would take in another thread's statements), made again
+    if it drops."""
     conn = getattr(_local, 'pg', None)
     if conn is None or conn.closed or conn.broken:
         conn = _local.pg = wilo_data.connect_pg()

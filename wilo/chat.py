@@ -15,23 +15,13 @@ handed to the tools through mcp_server.CHAT_UID.
 Who may use it: WILO_CHAT_UIDS (comma-separated), default the uid in config/wilo.json. It spends our API key,
 so it is not open to every Google account that can sign in. Each user also has a daily cap (WILO_CHAT_DAILY_LIMIT).
 
-Storage (server only; browsers are denied everything outside users/{uid} by firestore.rules):
-    chat_threads/{chatId}               uid, createdAt, context (frozen when the chat starts)
-    chat_threads/{chatId}/turns/{0001}  messages: the turn's API messages as a JSON string (Firestore can't
-                                        hold nested arrays). Append-only, so earlier turns, thinking blocks
-                                        included, go back to the API byte for byte.
-    chat_threads/{chatId}/usage/{at}    uid, at, calls: one per model call (model, stop, usage as the API reports
-                                        it, tools called). Every request, refusals included (#143: the real
-                                        token counts; scripts/token-cost/usage_report.py adds them up).
-    chat_usage/{uid}_{date}             count: requests today
-    chat_spend/{uid}                    usd: what this user's chat has cost in total (for the spend cap)
-    chat_feedback/{chatId}              uid, chatId, rating (bad|fine|good), note?, at: "How's Wilo doing?"
-With WILO_DATABASE_URL set (#241) they are Postgres rows instead (migrations/003_traces.sql, 006), and nothing here
-touches Firestore but the sign-in check:
+Storage: Postgres rows (#241, migrations/003_traces.sql, 006); nothing here touches Firestore but the sign-in check.
+(The Firestore chat_threads / chat_usage / chat_spend / chat_feedback docs from before 2026-12-08 are a backup.)
     traces.threads                      id (the chatId), uid, created_at, context (frozen when the chat starts)
     traces.turns                        one per request, added before Claude runs: user_text, then messages (the
-                                        turn's API messages, replayed as they are), latency, error. A refusal or an
-                                        API error stores no messages.
+                                        turn's API messages, replayed as they are: append-only, so earlier turns,
+                                        thinking blocks included, go back to the API byte for byte), latency, error.
+                                        A refusal or an API error stores no messages.
     traces.llm_calls, traces.tool_calls one per model call (tokens, cost_usd) and per tool call (wilo/traces.py)
     spend = sum(llm_calls.cost_usd) per uid; today's requests = the user's turns since local midnight
     traces.feedback                     one rating per chat
@@ -54,9 +44,7 @@ from zoneinfo import ZoneInfo
 import anthropic
 
 from wilo import data as wilo_data
-from wilo import token_cost, traces, training
-
-_pg = wilo_data._pg  # True for a Postgres connection (srv.store() with WILO_DATABASE_URL set)
+from wilo import traces, training
 
 # The chat's cache lasts an hour, not the default 5 minutes (#143). A message after a rest longer than 5 minutes
 # rewrote the whole chat at 1.25x input price: 54% of the bill. A 1-hour write costs 2x, once; reads are 0.1x.
@@ -143,22 +131,11 @@ def verified_uid(request):
 
 
 def spent(db, uid):
-    """Dollars this user's chat has cost so far. Firestore: counted since the cap shipped. Postgres: every call."""
-    if _pg(db):
-        return float(db.execute('SELECT coalesce(sum(cost_usd), 0) FROM traces.llm_calls WHERE uid = %s',
-                                [uid]).fetchone()[0])
-    snap = db.collection('chat_spend').document(uid).get()
-    return ((snap.to_dict() or {}).get('usd', 0) if snap.exists else 0)
-
-
-def add_spend(db, uid, calls, now):
-    """Add this request's cost atomically (Increment on the server), so two messages finishing together can't
-    overwrite each other's spend. The check before a message is a plain read: concurrent messages can overshoot the
-    cap by at most one message each, since the cost is only known after Claude answers."""
-    from google.cloud.firestore import Increment
-    cost = sum(token_cost.call_cost(c) for c in calls)
-    db.collection('chat_spend').document(uid).set({'uid': uid, 'usd': Increment(cost), 'updated': now.isoformat()},
-                                                  merge=True)
+    """Dollars this user's chat has cost so far: every model call's cost (traces.llm_calls). A plain read before a
+    message: concurrent messages can overshoot the cap by at most one message each, since the cost is only known
+    after Claude answers."""
+    return float(db.execute('SELECT coalesce(sum(cost_usd), 0) FROM traces.llm_calls WHERE uid = %s',
+                            [uid]).fetchone()[0])
 
 
 async def tools():
@@ -223,80 +200,42 @@ def system(ctx):
 
 
 def use_quota(db, uid, now):
-    """Count this request against today's cap. False once the cap is reached. On Postgres the count is today's
-    turns, and the request's own turn row (start_turn) is what counts it."""
-    if _pg(db):
-        midnight = now.astimezone(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
-        return db.execute('SELECT count(*) FROM traces.turns WHERE uid = %s AND at >= %s',
-                          [uid, midnight]).fetchone()[0] < DAILY_LIMIT
-    ref = db.collection('chat_usage').document(f'{uid}_{now.astimezone(TZ):%Y-%m-%d}')
-    snap = ref.get()
-    count = (snap.to_dict() or {}).get('count', 0) if snap.exists else 0
-    if count >= DAILY_LIMIT:
-        return False
-    ref.set({'uid': uid, 'count': count + 1})
-    return True
+    """Whether this request is under today's cap. The count is today's turns: the request's own turn row
+    (start_turn) is what counts it."""
+    midnight = now.astimezone(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+    return db.execute('SELECT count(*) FROM traces.turns WHERE uid = %s AND at >= %s',
+                      [uid, midnight]).fetchone()[0] < DAILY_LIMIT
 
 
-def load_thread(db, uid, chat_id, now):
-    """(chat_id, ref, context, history), a new thread when chat_id is None or the chat has been idle for over IDLE.
-    None if it isn't this user's. On Postgres ref is the chat id."""
-    if _pg(db):
-        return _pg_load_thread(db, uid, chat_id, now)
-    if chat_id is None:
-        chat_id = secrets.token_urlsafe(12)
-        ref = db.collection('chat_threads').document(chat_id)
-        ctx = context(uid, now)
-        ref.set({'uid': uid, 'createdAt': now.isoformat(), 'context': ctx})
-        return chat_id, ref, ctx, []
-    ref = db.collection('chat_threads').document(chat_id)
-    snap = ref.get()
-    if not snap.exists or snap.to_dict().get('uid') != uid:
-        return None
-    turns = sorted(ref.collection('turns').stream(), key=lambda s: s.id)
-    last = (turns[-1].to_dict().get('at') if turns else None) or snap.to_dict().get('createdAt')
-    if last and now - datetime.fromisoformat(last) > IDLE:
-        return load_thread(db, uid, None, now)
-    return chat_id, ref, snap.to_dict()['context'], [m for t in turns for m in json.loads(t.to_dict()['messages'])]
-
-
-def _pg_load_thread(conn, uid, chat_id, now):
+def load_thread(conn, uid, chat_id, now):
+    """(chat_id, context, history), a new thread when chat_id is None or the chat has been idle for over IDLE.
+    None if it isn't this user's."""
     if chat_id is None:
         chat_id, ctx = secrets.token_urlsafe(12), context(uid, now)
         conn.execute('INSERT INTO traces.threads (id, uid, created_at, context) VALUES (%s, %s, %s, %s)',
                      [chat_id, uid, now, ctx])
-        return chat_id, chat_id, ctx, []
+        return chat_id, ctx, []
     row = conn.execute('SELECT created_at, context, (SELECT max(at) FROM traces.turns WHERE thread_id = t.id AND '
                        'uid = t.uid) FROM traces.threads t WHERE id = %s AND uid = %s', [chat_id, uid]).fetchone()
     if row is None:
         return None
     created, ctx, last = row
     if now - (last or created) > IDLE or ctx is None:  # no context: expired (traces.expire_content)
-        return _pg_load_thread(conn, uid, None, now)
+        return load_thread(conn, uid, None, now)
     turns = conn.execute('SELECT messages FROM traces.turns WHERE thread_id = %s AND uid = %s AND messages IS NOT NULL '
                          'ORDER BY at, id', [chat_id, uid]).fetchall()
-    return chat_id, chat_id, ctx, [m for (msgs,) in turns for m in msgs]
+    return chat_id, ctx, [m for (msgs,) in turns for m in msgs]
 
 
 def start_turn(db, uid, chat_id, now, message):
-    """Postgres: this request's traces.turns row, before Claude runs (it counts against today's cap even if Claude
-    fails). Its id links Wilo's edits to it. None on Firestore."""
-    if not _pg(db):
-        return None
+    """This request's traces.turns row, before Claude runs (it counts against today's cap even if Claude fails). Its
+    id links Wilo's edits to it."""
     return db.execute('INSERT INTO traces.turns (uid, thread_id, at, user_text) VALUES (%s, %s, %s, %s) RETURNING id',
                       [uid, chat_id, now, traces.user_text([{'role': 'user', 'content': message}])]).fetchone()[0]
 
 
-def save_turn(db, uid, ref, turn_id, now, history, new, calls, capped, latency_ms=None, error=None):
+def save_turn(db, uid, turn_id, now, history, new, calls, latency_ms=None, error=None):
     """Store one request: its messages (none for a refusal), its model calls and what they cost."""
-    if not _pg(db):
-        ref.collection('usage').document(now.isoformat()).set({'uid': uid, 'at': now.isoformat(), 'calls': calls})
-        if capped:
-            add_spend(db, uid, calls, now)
-        if new:
-            n = len(list(ref.collection('turns').stream())) + 1
-            ref.collection('turns').document(f'{n:04d}').set({'messages': json.dumps(new), 'at': now.isoformat()})
-        return
     from psycopg.types.json import Jsonb
     turn, rows = traces.turn_rows(new or None, {'calls': calls}, traces.tool_results(history + new), Counter())
     with db.transaction():
@@ -406,8 +345,8 @@ def add_chat_routes(s):
 
     @s.custom_route('/chat/feedback', methods=['POST', 'OPTIONS'])
     async def feedback(request):
-        """The user rates a chat: {"chatId", "rating": bad|fine|good, "note"?: what to do better or what made it good}. One doc
-        per chat in chat_feedback/{chatId} (traces.feedback on Postgres); rating again or adding the note updates it."""
+        """The user rates a chat: {"chatId", "rating": bad|fine|good, "note"?: what to do better or what made it good}. One row
+        per chat in traces.feedback; rating again or adding the note updates it."""
         headers = cors(request)
         if request.method == 'OPTIONS':
             return Response(status_code=204, headers=headers)
@@ -423,20 +362,11 @@ def add_chat_routes(s):
             return JSONResponse({'error': f'send {{"chatId", "rating": {"|".join(RATINGS)}, "note"?}}'},
                                 status_code=400, headers=headers)
         db, at, note = srv.store(), datetime.now(timezone.utc), (note or '').strip() or None
-        if _pg(db):
-            if not db.execute('SELECT 1 FROM traces.threads WHERE id = %s AND uid = %s', [chat_id, uid]).fetchone():
-                return JSONResponse({'error': 'chat not found'}, status_code=404, headers=headers)
-            db.execute('INSERT INTO traces.feedback (thread_id, uid, at, rating, note) VALUES (%s, %s, %s, %s, %s) '
-                       'ON CONFLICT (thread_id) DO UPDATE SET at = EXCLUDED.at, rating = EXCLUDED.rating, '
-                       'note = coalesce(EXCLUDED.note, traces.feedback.note)', [chat_id, uid, at, rating, note])
-            return JSONResponse({'ok': True}, headers=headers)
-        snap = db.collection('chat_threads').document(chat_id).get()
-        if not snap.exists or snap.to_dict().get('uid') != uid:
+        if not db.execute('SELECT 1 FROM traces.threads WHERE id = %s AND uid = %s', [chat_id, uid]).fetchone():
             return JSONResponse({'error': 'chat not found'}, status_code=404, headers=headers)
-        doc = {'uid': uid, 'chatId': chat_id, 'rating': rating, 'at': at.isoformat()}
-        if note:
-            doc['note'] = note
-        db.collection('chat_feedback').document(chat_id).set(doc, merge=True)
+        db.execute('INSERT INTO traces.feedback (thread_id, uid, at, rating, note) VALUES (%s, %s, %s, %s, %s) '
+                   'ON CONFLICT (thread_id) DO UPDATE SET at = EXCLUDED.at, rating = EXCLUDED.rating, '
+                   'note = coalesce(EXCLUDED.note, traces.feedback.note)', [chat_id, uid, at, rating, note])
         return JSONResponse({'ok': True}, headers=headers)
 
     @s.custom_route('/chat/access', methods=['GET', 'OPTIONS'])
@@ -483,7 +413,7 @@ def add_chat_routes(s):
         thread = load_thread(db, uid, chat_id, now)
         if thread is None:
             return fail(404, 'chat not found; start a new one')
-        chat_id, ref, ctx, history = thread
+        chat_id, ctx, history = thread
         line = screen_line(body.get('screen'))
         text = f'{line}\n{message.strip()}' if line else message.strip()
         turn_id, started = start_turn(db, uid, chat_id, now, text), time.monotonic()
@@ -492,13 +422,12 @@ def add_chat_routes(s):
             new, reply, used, calls, choices = await turn(ctx, history, text)
         except anthropic.APIError as err:
             print(f'chat: API error {err!r}', flush=True)
-            if turn_id is not None:
-                save_turn(db, uid, ref, turn_id, now, history, [], [], capped, error='api error')
+            save_turn(db, uid, turn_id, now, history, [], [], error='api error')
             return fail(502, 'the coach is unavailable right now; try again in a minute')
         finally:
             srv.CHAT_UID.reset(reset)
             training.CHAT_TURN.reset(linked)
-        save_turn(db, uid, ref, turn_id, now, history, new, calls, capped, int((time.monotonic() - started) * 1000))
+        save_turn(db, uid, turn_id, now, history, new, calls, int((time.monotonic() - started) * 1000))
         out = {'chatId': chat_id, 'reply': reply, 'tools': used}
         if choices:
             out['choices'] = choices
