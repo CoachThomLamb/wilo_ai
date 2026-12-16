@@ -1180,6 +1180,64 @@ def records_from_history(db, uid, exclude=None):
     return records
 
 
+FLASHBACK_DAYS = 14   # the latest workout at least two weeks old: 28 found nothing for users a month in (Kaia)
+FLASHBACK_MAX = 2
+
+
+def _done_sets(log):
+    """{record_key: (name, timed, [(lbs, reps), ...])}: each exercise's done sets (seconds when timed), left and right
+    apart. Same filter as merge_records."""
+    out = {}
+    for ex in log:
+        if ex.get('removed'):
+            continue
+        for s in ex.get('sets') or []:
+            reps, lbs = _num(s.get('reps')), _num(s.get('lbs'))
+            if not s.get('done') or reps <= 0 or (lbs > 0 and reps > 100):
+                continue
+            custom = _side(s.get('custom')) if ex.get('custom_name') else ''
+            k = record_key(ex.get('name'), custom)
+            out.setdefault(k, (ex.get('name', '').strip(), bool(ex.get('timed')), []))[2].append((lbs, reps))
+    return out
+
+
+def flashback(db, uid, log, exclude, today):
+    """The Finish card's flashback: "this was you then". For each exercise in `log` (the workout on screen, `exclude`
+    its doc id), a set from the latest workout at least FLASHBACK_DAYS before `today` (a date) that a set today
+    beats beyond argument: as heavy or heavier AND as many reps or more, one of them strictly (the PR rule). Of those
+    pairs, the biggest weight gain, then reps. Up to FLASHBACK_MAX exercises, biggest gain first. Nothing when nothing
+    went up: an inner critic sees through a stretch (fewer reps at more weight doesn't count)."""
+    now = _done_sets(log)
+    cutoff = (today - timedelta(days=FLASHBACK_DAYS)).isoformat()
+    past = {}   # key -> (day, [(lbs, reps)]), from the latest workout at or before the cutoff
+    for w in _logged(db, uid):   # newest first
+        day = str(w.get('finishedAt') or w.get('assignedFor') or '')[:10]
+        if w['docId'] == exclude or not day or day > cutoff:
+            continue
+        for k, (_, _, pts) in _done_sets(w['log']).items():
+            past.setdefault(k, (day, pts))
+    out = []
+    for k, (name, timed, pts) in now.items():
+        if k not in past:
+            continue
+        day, then_pts = past[k]
+        pairs = [(t, n) for t in then_pts for n in pts if n[0] >= t[0] and n[1] >= t[1] and n != t]
+        if not pairs:
+            continue
+        # Then: the strongest set today beats (a warm-up from then would flatter); now: the biggest step past it.
+        t, n = max(pairs, key=lambda p: (p[0], p[1][0] - p[0][0], p[1][1] - p[0][1]))
+        gain = (n[0] - t[0]) / t[0] if t[0] else 0
+        out.append({'name': name, 'custom': k.split('|', 1)[1], 'timed': timed,
+                    'then': {'day': day, 'lbs': t[0], 'reps': t[1]}, 'now': {'lbs': n[0], 'reps': n[1]},
+                    'gain': round(gain + (n[1] - t[1]) / max(t[1], 1) / 100, 4)})
+    seen, best = set(), []
+    for f in sorted(out, key=lambda f: -f['gain']):   # one line per exercise: left and right would fill both
+        if f['name'].lower() not in seen:
+            seen.add(f['name'].lower())
+            best.append({**f, 'custom': ''})
+    return best[:FLASHBACK_MAX]
+
+
 def backfill_records(db, uids, write, now):
     """Build users/{uid}/coach/records for each uid. A dry run (counts only) unless write is True."""
     out = []

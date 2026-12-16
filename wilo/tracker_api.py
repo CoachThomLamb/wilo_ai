@@ -10,6 +10,7 @@ Whose data: the uid in the token, never the request. Open to every signed-in acc
                                        (a workout logged with no plan: made then). wilo/data.py save_log
     GET  /tracker/records?exclude=id   {"exercises": {record_key: [{lbs, reps}]}}: what the Finish card's PRs
                                        compare against, without the workout on screen
+    POST /tracker/flashback            {docId, log, today}: "this was you a month ago" lines for the Finish card
     GET  /tracker/events               server-sent events: "data: changed" whenever the user's workouts change,
                                        ": ping" every PING seconds so proxies keep it open
 
@@ -25,7 +26,7 @@ stalls the event streams.
 
 import asyncio
 import os
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 import anyio
 
@@ -133,6 +134,18 @@ def add_tracker_routes(s):
         exclude = request.query_params.get('exclude')
         return JSONResponse({'exercises': await in_thread(wilo_data.records_from_history, uid, exclude)},
                             headers=headers)
+
+    @route('/tracker/flashback', 'POST')
+    async def flashback(request, uid, headers):
+        """The Finish card's "this was you a month ago": {docId, log, today: YYYY-MM-DD} -> {flashback: [...]}."""
+        try:
+            body = await request.json()
+            assert isinstance(body.get('docId'), str) and isinstance(body.get('log'), list)
+            today = date.fromisoformat(body['today'])
+        except Exception:
+            return JSONResponse({'error': 'send {"docId", "log", "today": "YYYY-MM-DD"}'}, status_code=400, headers=headers)
+        out = await in_thread(wilo_data.flashback, uid, body['log'], body['docId'], today)
+        return JSONResponse({'flashback': out}, headers=headers)
 
     @route('/tracker/events', 'GET')
     async def events(request, uid, headers):
