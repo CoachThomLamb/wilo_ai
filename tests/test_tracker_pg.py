@@ -15,7 +15,7 @@ from starlette.testclient import TestClient
 
 from pg_testdb import URL, DatabaseTestCase
 from test_chat import FakeClaude, message, text, tool_use
-from test_wilo_data import LEGS, NOW, OTHER, UID
+from test_wilo_data import LEGS, NOW, OTHER, UID, assign
 from wilo import chat, tracker_api
 from wilo import data as wilo_data
 from wilo import mcp_server as srv
@@ -56,8 +56,17 @@ class ServerTestCase(DatabaseTestCase):
     def save(self, body, token='my-token'):
         return self.http.post('/tracker/save', json=body, headers=self.h(token))
 
-    def plan(self, uid=UID):
-        return wilo_data.assign(self.conn, uid, LEGS, write=True, now=NOW)['docId']
+    def plan(self, uid=UID, now=NOW):
+        """The coach plans LEGS; returns the doc id the tracker knows it by."""
+        wid = assign(self.conn, uid, LEGS, now=now)['id']
+        return self.conn.execute('SELECT doc_id FROM training.workouts WHERE id = %s', [wid]).fetchone()[0]
+
+    def drop_calves(self, doc_id, uid=UID):
+        """(workout id, ops) for the coach taking the calf raises (exId x3) out of the user's workout."""
+        wid, ex = self.conn.execute("SELECT w.id, we.id FROM training.workouts w JOIN training.workout_exercises we "
+                                    "ON we.workout_id = w.id WHERE w.uid = %s AND w.doc_id = %s AND we.ex_key = 'x3'",
+                                    [uid, doc_id]).fetchone()
+        return wid, [{'op': 'remove', 'exercise_id': ex}]
 
 
 def tick(log, ex=0, i=0, **values):
@@ -125,7 +134,8 @@ class TrackerApiTest(ServerTestCase):
         w = self.workouts()[doc_id]
         self.assertEqual([(x['exId'], x.get('removed', False), len(x['sets'])) for x in w['log']],
                          [('x1', False, 4), ('x2', True, 2), ('x3', False, 2), ('u-7', False, 1)])
-        self.assertEqual(w['log'][3], {'exId': 'u-7', 'name': 'Plank', 'timed': True, 'sets': [{'lbs': '', 'reps': 60, 'done': True}]})
+        self.assertEqual({k: v for k, v in w['log'][3].items() if k != 'id'},
+                         {'exId': 'u-7', 'name': 'Plank', 'timed': True, 'sets': [{'lbs': '', 'reps': 60, 'done': True}]})
         self.assertNotIn('u-7', [x['exId'] for x in w['exercises']])  # the user's own isn't in the plan
         # The tracker drops a user's own exercise from its list when it's deleted: marked removed, its sets kept.
         self.save({'docId': doc_id, 'log': log[:3]})
@@ -146,7 +156,7 @@ class TrackerApiTest(ServerTestCase):
         log = self.workouts()[doc_id]['exercises']
         self.save({'docId': doc_id, 'status': 'in progress', 'log': tick(log)})
         before = self.workouts()[doc_id].get('changes', 0)
-        wilo_data.change(self.conn, UID, doc_id, [{'op': 'remove', 'exId': 'x3'}], True, NOW)
+        self.assertTrue(wilo_data.change(self.conn, UID, *self.drop_calves(doc_id), True, NOW)['ok'])
         w = self.workouts()[doc_id]
         self.assertEqual(w['changes'], before + 1)  # the tracker merges the new plan in when this grows
         self.assertEqual(w.get('logBase', 0), before)  # ... past what its log has seen (its last save)
@@ -181,7 +191,7 @@ class TrackerApiTest(ServerTestCase):
         self.assertEqual(self.http.get('/tracker/records', headers=self.h('other-token')).json(), {'exercises': {}})
 
     def test_records_leave_out_the_workout_on_screen(self):
-        old, today = self.plan(), wilo_data.assign(self.conn, UID, LEGS, write=True, now=NOW.replace(hour=12))['docId']
+        old, today = self.plan(), self.plan(now=NOW.replace(hour=12))
         log = self.workouts()[old]['exercises']
         self.save({'docId': old, 'status': 'done', 'log': tick(log, lbs=135, reps=5)})
         self.save({'docId': today, 'status': 'in progress', 'log': tick(log, lbs=145, reps=5)})
@@ -205,7 +215,7 @@ class NotifyTest(ServerTestCase):
         self.assertEqual(heard(), [OTHER])
         self.save({'docId': doc_id, 'status': 'in progress', 'log': self.workouts()[doc_id]['exercises']})
         self.assertEqual(heard(), [UID])
-        wilo_data.delete_workout(self.conn, OTHER, theirs, True)
+        wilo_data.delete_workout(self.conn, OTHER, self.drop_calves(theirs, OTHER)[0], True)
         self.assertEqual(heard(), [OTHER])
 
     def test_hub_fans_out_per_user(self):
@@ -257,7 +267,7 @@ class NotifyTest(ServerTestCase):
             self.assertEqual(await body(), ': open\n\n')
             self.assertEqual(await body(), 'data: changed\n\n')  # the hub is listening
             await asyncio.to_thread(self.plan, OTHER)
-            await asyncio.to_thread(wilo_data.change, self.conn, UID, doc_id, [{'op': 'remove', 'exId': 'x3'}], True, NOW)
+            await asyncio.to_thread(wilo_data.change, self.conn, UID, *self.drop_calves(doc_id), True, NOW)
             self.assertEqual(await body(), 'data: changed\n\n')
             self.assertTrue(sent.empty())
             closed.set()
@@ -305,10 +315,9 @@ class ChatOnPostgresTest(ServerTestCase):
                          [(UID, 'good', 'knew my week')])
 
     def test_an_edit_in_a_chat_names_its_thread_and_turn(self):
-        doc_id = self.plan()
+        wid, ops = self.drop_calves(self.plan())
         chat._client = FakeClaude(
-            message('tool_use', tool_use('change_workout', {'doc_id': doc_id, 'ops': [{'op': 'remove', 'exId': 'x3'}],
-                                                            'write': True})),
+            message('tool_use', tool_use('change_workout', {'workout_id': wid, 'ops': ops, 'write': True})),
             message('end_turn', text('Took the calf raises out.')))
         chat_id = self.post({'message': 'no calves today'}).json()['chatId']
         turn_id = self.conn.execute('SELECT id FROM traces.turns').fetchone()[0]

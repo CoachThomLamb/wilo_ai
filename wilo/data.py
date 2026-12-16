@@ -2,29 +2,32 @@
 Read and write workouts and the coaching profile (#48) in Postgres (#241, WILO_DATABASE_URL), and todos (#64),
 days (#156) and events (#168) in Firestore under users/{uid}/. Only workouts have CLI commands so far.
 
-A workout is rows (migrations/001_training.sql): the workout, its exercises and their sets, each set holding the
-plan (planned_*) and what was done side by side. Reads build one doc per workout from them: the plan as it is now
-(`exercises`) and the user's log, which only the tracker writes. The coach never touches the log; the tracker never
-touches the plan. Every write goes through wilo/training.py write(), so every change is a line in training.edits.
+A workout is rows (migrations/001_training.sql): training.workouts, its workout_exercises and their sets. A set holds
+the plan (planned_*) and what was done (lbs, reps, seconds, tags, done) side by side, so the coach and the tracker
+never overwrite each other: the coach writes a workout's name and date, its exercises' name, cue, timed,
+rest_seconds and tag_keys, and the planned_* columns (assign, change); the tracker writes what was done, the status
+and the rating (save_log). Nothing that holds training is deleted: a removed exercise stays with status 'removed'.
+Every write goes through wilo/training.py write(), so every change is a line in training.edits.
 
-What the coach reads is a view, not the whole doc (#143: every tool result is resent on each later
-call of a chat): no bookkeeping, no empty fields, at most MAX_LIST.
+The coach's tools (wilo/mcp_server.py) take and return these rows, workouts and exercises by their ids. The shapes
+they take are the tools' parameter schemas; Postgres' constraints catch the rest. Writes are dry runs unless write
+is True: a dry run makes the change in a transaction and rolls it back, so it shows exactly what a write would do.
 
-Settings come from config/wilo.json, and the workout shape from
-schema/workout.schema.json. Output is JSON on stdout.
+The tracker (wilo/tracker_api.py) reads one doc per workout built from the same rows (tracker_workouts): the plan as
+it is now (`exercises`) and its log. It keys workouts by doc_id and exercises by ex_key (its exId).
+
+What the coach reads is trimmed (#143: every tool result is resent on each later call of a chat): no empty fields,
+at most MAX_LIST workouts, and the short answers (summary, current) are text. Output is JSON on stdout.
 
     .venv/bin/python -m wilo.data recent [--status planned|"in progress"|done] [--limit N]
-    .venv/bin/python -m wilo.data get <docId>
-    .venv/bin/python -m wilo.data assign <file.json|-> [--write]
-    .venv/bin/python -m wilo.data change <docId> <ops.json|-> [--write]
+    .venv/bin/python -m wilo.data get <workout id>
     .venv/bin/python -m wilo.data history <exercise name> [--limit N]
     .venv/bin/python -m wilo.data names
 
-assign and change are dry runs unless --write is passed. WILO_DATABASE_URL is the Postgres they act on.
+WILO_DATABASE_URL is the Postgres they read; the command line acts as the user in config/wilo.json.
 """
 
 import argparse
-import copy
 import json
 import os
 import re
@@ -32,39 +35,21 @@ import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from jsonschema import Draft202012Validator
-
 from wilo import training
 
 ROOT = Path(__file__).resolve().parent.parent
 CONFIG = json.loads((ROOT / 'config' / 'wilo.json').read_text())
-SCHEMA = json.loads((ROOT / 'schema' / 'workout.schema.json').read_text())
-WORKOUTS = 'workouts'
 STATUSES = ('planned', 'in progress', 'done')
 MAX_LIST = 7  # reads for the coach are capped: every result stays in the chat (#143)
-
-
-def _validator(name):
-    return Draft202012Validator({**SCHEMA, '$ref': f'#/$defs/{name}'}, format_checker=Draft202012Validator.FORMAT_CHECKER)
-
-
-VALIDATORS = {name: _validator(name) for name in ('workout', 'plannedWorkout', 'op')}
-
-
-def validate(doc, kind='workout'):
-    """Schema errors as readable strings, e.g. 'exercises/0/sets/1/reps: -5 is not valid ...'.
-    kind: 'workout' (a stored doc), 'plannedWorkout' (what assign takes) or 'op' (one diff op)."""
-    return [f"{'/'.join(map(str, e.absolute_path)) or '(workout)'}: {e.message}"
-            for e in sorted(VALIDATORS[kind].iter_errors(doc), key=lambda e: list(map(str, e.absolute_path)))]
 
 
 def _iso(now):
     return now.astimezone(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
 
 
-def doc_id(doc, now):
+def doc_id(name, now):
     """Tracker-style ID, e.g. 06-oct-07:11-legs-."""
-    slug = re.sub(r'\s+', '-', doc.get('name', 'workout')[:5].lower())
+    slug = re.sub(r'\s+', '-', (name or 'workout')[:5].lower())
     return f"{now.astimezone().strftime('%d-%b-%H:%M').lower()}-{slug}"
 
 
@@ -99,324 +84,340 @@ def _rows(conn, query, args):
 
 
 def _day(value):
-    """A workout's date (assignedFor) as a date, or None if it isn't one."""
+    """A date given as YYYY-MM-DD (or a timestamp starting with one) as a date, or None if it isn't one."""
+    if isinstance(value, date):
+        return value
     try:
         return date.fromisoformat(str(value)[:10])
     except ValueError:
         return None
 
 
-# ---- the plan: diffs -------------------------------------------------------
+# ---- reading the rows --------------------------------------------------------
+# Every query is filtered by uid.
 
-def _find(exercises, ex_id):
-    for i, x in enumerate(exercises):
-        if x.get('exId') == ex_id:
-            return i
-    raise ValueError(f'no exercise with exId {ex_id!r}')
-
-
-def apply_diffs(plan, diffs):
-    """The plan as it is now: every diff's ops applied in order, to a copy. The one place diffs mean anything.
-    Returns (exercises, workout_fields) where workout_fields holds a 'workout' op's name/assignedFor.
-    Raises ValueError on an op that doesn't fit (unknown exId, ...)."""
-    exercises, fields = copy.deepcopy(plan), {}
-    for d in diffs:
-        for op in d['ops']:
-            kind = op['op']
-            if kind == 'add':
-                exercises.insert(op.get('at', len(exercises)), copy.deepcopy(op['exercise']))
-            elif kind == 'remove':
-                exercises.pop(_find(exercises, op['exId']))
-            elif kind == 'replace':
-                exercises[_find(exercises, op['exId'])] = copy.deepcopy(op['exercise'])
-            elif kind == 'move':
-                exercises.insert(op['to'], exercises.pop(_find(exercises, op['exId'])))
-            elif kind == 'set':
-                exercises[_find(exercises, op['exId'])].update(copy.deepcopy(op['fields']))
-            elif kind == 'workout':
-                fields.update({k: op[k] for k in ('name', 'assignedFor') if k in op})
-    return exercises, fields
-
-
-def _with_ids(exercises, next_id):
-    """Give each exercise a new server exId (x1, x2, ...). Returns (exercises, next_id)."""
-    out = []
-    for x in exercises:
-        out.append({**x, 'exId': f'x{next_id}'})
-        next_id += 1
-    return out, next_id
+def _load(conn, uid, workout_id=None, doc_id=None):
+    """The user's workouts (only workout_id's or doc_id's if given) as their rows: each workout row with
+    `exercises` (its workout_exercises rows by position, each with its `sets` rows by position), in three queries
+    whatever the count. Also on each workout: changes, the coach's changes to the plan (counted from training.edits,
+    one per change_workout), and log_base, how many of them came before the tracker's last save, i.e. what its log
+    has merged in, so the tracker merges only newer ones."""
+    where, args = 'w.uid = %s', [uid]
+    if workout_id is not None:
+        where, args = where + ' AND w.id = %s', args + [workout_id]
+    if doc_id is not None:
+        where, args = where + ' AND w.doc_id = %s', args + [doc_id]
+    coach = "(e.reason = 'change_workout' OR (e.source = 'import' AND e.by = 'wilo'))"
+    ws = _rows(conn, f'SELECT w.*, (SELECT count(DISTINCT e.at) FROM training.edits e WHERE e.workout_id = w.id AND {coach}) '
+                     f'AS changes, (SELECT count(DISTINCT e.at) FROM training.edits e WHERE e.workout_id = w.id AND {coach} '
+                     "AND e.at <= (SELECT max(t.at) FROM training.edits t WHERE t.workout_id = w.id AND t.source = 'tracker')) "
+                     f'AS log_base FROM training.workouts w WHERE {where} ORDER BY w.id', args)
+    exs, sets = {}, {}
+    for x in _rows(conn, 'SELECT we.* FROM training.workout_exercises we JOIN training.workouts w '
+                         f'ON w.id = we.workout_id WHERE {where} ORDER BY we.position, we.id', args):
+        exs.setdefault(x['workout_id'], []).append({**x, 'sets': []})
+    for s in _rows(conn, 'SELECT s.* FROM training.sets s JOIN training.workout_exercises we ON we.id = '
+                         's.workout_exercise_id JOIN training.workouts w ON w.id = we.workout_id '
+                         f'WHERE {where} ORDER BY s.position, s.id', args):
+        sets.setdefault(s['workout_exercise_id'], []).append(s)
+    for w in ws:
+        w['exercises'] = exs.get(w['id'], [])
+        for x in w['exercises']:
+            x['sets'] = sets.get(x['id'], [])
+    return ws
 
 
-def _planned_sets(exercises):
-    """The plan's sets are what to do, never what was done."""
-    return [{**x, 'sets': [{**s, 'done': False} for s in x.get('sets', [])]} for x in exercises]
+def _one(conn, uid, workout_id):
+    found = _load(conn, uid, workout_id=workout_id)
+    return found[0] if found else None
 
 
-def _outline(exercises):
-    """What assign and change return: the exercises' ids and order, not the whole plan back (#143)."""
-    return [{'exId': x['exId'], 'name': x['name'], 'sets': len(x.get('sets', []))} for x in exercises]
+def _when(w):
+    """What to sort a workout row by: when it was finished, else last logged, else the day it's for."""
+    t = w['finished_at'] or w['updated_at']
+    return _iso(t) if t else (w['date'].isoformat() if w['date'] else '')
 
 
-def _loose_sets(sets):
-    """Planned sets as Claude often sends them, made valid (#287): `done` left out (a planned set is never done), or
-    a timed set given as `seconds` instead of `reps`. Anything else is left for validation to refuse."""
-    if not isinstance(sets, list):
-        return sets
-    out = []
-    for s in sets:
-        if isinstance(s, dict):
-            s = dict(s)
-            if 'reps' not in s and 'seconds' in s:
-                s['reps'] = s.pop('seconds')
-            s.setdefault('done', False)
-        out.append(s)
+def _logged(s):
+    """Whether anything was logged on a set row."""
+    return s['done'] or any(s[c] is not None for c in ('lbs', 'reps', 'seconds')) or bool(s['tags'])
+
+
+def _trim(d):
+    """No null, empty or false fields; numbers as plain JSON numbers."""
+    return {k: training._json(v) for k, v in d.items() if v is not False and v not in (None, '', [], {})}
+
+
+PLAN_COLUMNS = ('planned_lbs', 'planned_reps', 'planned_seconds', 'planned_tags')
+DONE_COLUMNS = ('lbs', 'reps', 'seconds', 'tags', 'done')
+
+
+def _shown_set(s, columns=('id',) + PLAN_COLUMNS + DONE_COLUMNS):
+    return _trim({c: s[c] for c in columns})
+
+
+def _shown_exercise(x, columns=('id',) + PLAN_COLUMNS + DONE_COLUMNS):
+    """An exercise row as the coach reads it. status only when not active; origin only when the user added it in the
+    tracker (the coach changes only the plan's exercises)."""
+    out = _trim({'id': x['id'], 'name': x['typed_name'], 'cue': x['cue'], 'note': x['note'], 'timed': x['timed'],
+                 'rest_seconds': x['rest_seconds'], 'tag_keys': x['tag_keys'], 'media': x['media'],
+                 'status': x['status'] if x['status'] != 'active' else None,
+                 'origin': 'user' if x['origin'] == 'user' else None})
+    out['sets'] = [_shown_set(s, columns) for s in x['sets'] if s['planned'] or _logged(s)]
     return out
 
 
-def _loose_exercise(x):
-    return {**x, 'sets': _loose_sets(x['sets'])} if isinstance(x, dict) and 'sets' in x else x
+def _shown(w, brief=False):
+    """A workout as the coach reads it: the workout row, its exercises and their sets, trimmed. brief (in a list):
+    no exercise taken out with nothing logged, and a done workout's sets without their planned_* columns."""
+    out = _trim({'id': w['id'], 'name': w['name'], 'date': w['date'] and w['date'].isoformat(), 'status': w['status'],
+                 'rating': w['rating'], 'note': w['note'], 'started_at': w['started_at'] and _iso(w['started_at']),
+                 'finished_at': w['finished_at'] and _iso(w['finished_at']), 'changes': w['changes'] or None})
+    xs = w['exercises']
+    if brief:
+        xs = [x for x in xs if x['status'] == 'active' or any(_logged(s) for s in x['sets'])]
+    columns = ('id',) + DONE_COLUMNS if brief and w['status'] == 'done' else ('id',) + PLAN_COLUMNS + DONE_COLUMNS
+    out['exercises'] = [_shown_exercise(x, columns) for x in xs]
+    return out
 
 
-def _loose_op(op):
-    """One change op, forgiving the shapes Claude gets wrong first time (#287): {"workout": {"assignedFor": ...}}
-    for {"op": "workout", "assignedFor": ...}, and loose sets in an added, replaced or set exercise."""
-    if not isinstance(op, dict):
-        return op
-    if 'op' not in op and set(op) == {'workout'} and isinstance(op['workout'], dict):
-        op = {'op': 'workout', **op['workout']}
-    op = dict(op)
-    if 'exercise' in op:
-        op['exercise'] = _loose_exercise(op['exercise'])
-    if op.get('op') == 'set' and isinstance(op.get('fields'), dict) and 'sets' in op['fields']:
-        op['fields'] = {**op['fields'], 'sets': _loose_sets(op['fields']['sets'])}
-    return op
+def recent(conn, uid, status, limit):
+    """Workouts for the coach, at most MAX_LIST. Planned: earliest day first, so today's is first (#138: newest
+    first hid today behind a week of later plans). Otherwise newest first."""
+    ws = [w for w in _load(conn, uid) if not status or w['status'] == status]
+    if status == 'planned':
+        ws.sort(key=lambda w: (w['date'] or date.max, w['id']))
+    else:
+        ws.sort(key=_when, reverse=True)
+    return [_shown(w, brief=True) for w in ws[:min(limit, MAX_LIST)]]
 
 
-def assign(db, uid, workout, write, now):
-    """Plan a new workout: status planned, every exercise gets an exId. Dry run unless write."""
-    if isinstance(workout, dict) and isinstance(workout.get('exercises'), list):
-        workout = {**workout, 'exercises': [_loose_exercise(x) for x in workout['exercises']]}
-    errors = validate(workout, 'plannedWorkout')
-    if errors:
-        return {'ok': False, 'errors': errors}
-    plan, next_id = _with_ids(_planned_sets(workout['exercises']), 1)
-    doc = {'id': f'prog_{int(now.timestamp() * 1000)}', 'name': workout['name'],
-           'assignedFor': workout.get('assignedFor') or _iso(now), 'status': 'planned', 'createdAt': _iso(now),
-           'plan': plan, 'diffs': [], 'exercises': plan, 'nextExId': next_id, 'log': [], 'logBase': 0}
-    key = doc_id(doc, now)
-    path = f'users/{uid}/{WORKOUTS}/{key}'
-    errors = validate(doc)
-    if not _day(doc['assignedFor']):
-        errors.append(f"assignedFor: {doc['assignedFor']!r} is not a YYYY-MM-DD date")
-    if errors:
-        return {'ok': False, 'errors': errors}
-    out = {'docId': key, 'name': doc['name'], 'assignedFor': doc['assignedFor'], 'exercises': _outline(plan)}
-    if not write:
-        return {'ok': True, 'dryRun': True, 'path': path, **out}
-    # The ID is made from the minute and the name, so the same workout planned for several days at once (#287)
-    # would clash: another day gets -2, and so on. The same workout for the same day again is a repeat: refused.
-    for n in range(1, 10):
-        k = key if n == 1 else f'{key}-{n}'
-        path = f'users/{uid}/{WORKOUTS}/{k}'
-        taken = _read(db, uid, k)
-        if taken is not None:
-            if str(taken.get('assignedFor') or '')[:10] == str(doc['assignedFor'])[:10]:
-                return {'ok': False, 'errors': [f'{path} already exists']}
-            continue
-        if not _pg_assign(db, uid, k, doc, now):
-            return {'ok': False, 'errors': [f'{path} already exists']}
-        return {'ok': True, 'path': path, **out, 'docId': k}
-    return {'ok': False, 'errors': [f'{path} already exists']}
+def get(conn, uid, workout_id):
+    """One workout, every exercise (taken out ones too, with their status) and every set."""
+    w = _one(conn, uid, workout_id)
+    return _shown(w) if w else {'ok': False, 'errors': [f'no workout {workout_id}']}
 
 
-def _read(db, uid, doc_id):
-    """One workout doc, or None."""
-    return _pg_workouts(db, uid, doc_id).get(doc_id)
+# ---- the coach's writes (#241) ------------------------------------------------
+# One transaction per call; a dry run rolls it back. Wilo's edits (by 'wilo', source 'chat') are linked to the chat
+# turn behind them when the tracker's chat made them (training.CHAT_TURN).
 
+class Refused(ValueError):
+    """A change that doesn't fit (no such exercise, a done workout, ...): nothing is written."""
 
-def change(db, uid, doc_id, ops, write, now):
-    """Add one diff (a list of ops) to a workout's plan. Returns the plan's outline as it would be / now is.
-    Refuses a done workout: its plan is history. Never touches the log. Dry run unless write."""
-    path = f'users/{uid}/{WORKOUTS}/{doc_id}'
-    doc = _read(db, uid, doc_id)
-    if doc is None:
-        return {'ok': False, 'errors': [f'{path} not found']}
-    if doc.get('status') == 'done':
-        return {'ok': False, 'errors': [f'{path} is done; its plan is history until reopened (reopen_workout)']}
-    if not ops:
-        return {'ok': False, 'errors': ['no ops']}
-    ops = [_loose_op(op) for op in ops]
-    errors = [f'ops/{i}/{e}' for i, op in enumerate(ops) for e in validate(op, 'op')]
-    if errors:
-        return {'ok': False, 'errors': errors}
-    next_id, stored = doc.get('nextExId', 1), []
-    for op in ops:  # new exercises get their exId now, so replaying the diffs always gives the same ids
-        op = copy.deepcopy(op)
-        if op['op'] in ('add', 'replace'):
-            (op['exercise'],), next_id = _with_ids(_planned_sets([op['exercise']]), next_id)
-        if op['op'] == 'set' and 'sets' in op['fields']:
-            op['fields']['sets'] = _planned_sets([{'sets': op['fields']['sets']}])[0]['sets']
-        stored.append(op)
-    diff = {'at': _iso(now), 'ops': stored}
-    plan, diffs = doc['exercises'], [diff]  # the plan as it is now; its earlier changes are in training.edits
-    try:
-        exercises, fields = apply_diffs(plan, diffs)
-    except ValueError as e:
-        return {'ok': False, 'errors': [str(e)]}
-    update = {'diffs': diffs, 'exercises': exercises, 'nextExId': next_id, **fields}
-    errors = validate({**doc, 'plan': plan, **update})
-    if 'assignedFor' in fields and not _day(fields['assignedFor']):
-        errors.append(f"assignedFor: {fields['assignedFor']!r} is not a YYYY-MM-DD date")
-    if errors:
-        return {'ok': False, 'errors': errors}
-    out = {'exercises': _outline(exercises), **fields}
-    if not write:
-        return {'ok': True, 'dryRun': True, 'path': path, **out}
-    _pg_change(db, uid, doc_id, exercises, fields,
-               {o['exId']: o['exercise']['exId'] for o in stored if o['op'] == 'replace'})
-    return {'ok': True, 'path': path, **out}
-
-
-def reopen(db, uid, doc_id, write, now):
-    """A done workout back to in progress, the same as tapping Done ✓ in the tracker (#237, #250): its log,
-    finishedAt and rating stay, and change works on it again. Dry run unless write."""
-    path = f'users/{uid}/{WORKOUTS}/{doc_id}'
-    doc = _read(db, uid, doc_id)
-    if doc is None:
-        return {'ok': False, 'errors': [f'{path} not found']}
-    status = doc.get('status')
-    if status != 'done':
-        return {'ok': False, 'errors': [f'{path} is {status}, not done; nothing to reopen']}
-    if not write:
-        return {'ok': True, 'dryRun': True, 'path': path, 'status': 'in progress'}
-    training.write(db, _coach('reopen_workout'), 'workout', _pg_id(db, uid, doc_id), status='in progress',
-                   updated_at=now)
-    return {'ok': True, 'path': path, 'status': 'in progress'}
-
-
-def delete_workout(db, uid, doc_id, write):
-    """Delete a workout that holds no training: not done, and no set ticked in its log. A plan made by
-    mistake can be made again; logged sets can't, so those workouts are refused. Returns the deleted doc
-    (so the chat keeps a copy). Dry run unless write."""
-    path = f'users/{uid}/{WORKOUTS}/{doc_id}'
-    doc = _read(db, uid, doc_id)
-    if doc is None:
-        return {'ok': False, 'errors': [f'{path} not found']}
-    if doc.get('status') == 'done':
-        return {'ok': False, 'errors': [f'{path} is done; its training is history and is not deleted']}
-    if any(s.get('done') for e in doc.get('log', []) if not e.get('removed') for s in e.get('sets', [])):
-        return {'ok': False, 'errors': [f'{path} has logged sets; it is not deleted']}
-    out = {'docId': doc_id, 'name': doc.get('name'), 'assignedFor': doc.get('assignedFor'), 'status': doc.get('status')}
-    if not write:
-        return {'ok': True, 'dryRun': True, 'path': path, **out}
-    db.execute('DELETE FROM training.workouts WHERE uid = %s AND doc_id = %s', [uid, doc_id])  # rows and edits too
-    return {'ok': True, 'path': path, 'deleted': {**out, **doc}}
-
-
-# ---- workouts as rows (#241) ---------------------------------------------------
-# One doc per workout, built from training.workouts / workout_exercises / sets. The plan as it is now
-# (exercises) is the plan's rows still active, with their planned sets; the log is every row the user could see
-# (none for a planned workout), with what was logged. No plan as first written and no diffs: each change is in
-# training.edits, and `changes` counts them. Writes are Wilo's (by 'wilo', source 'chat') through training.write().
-# Every query is filtered by uid.
 
 def _coach(reason):
-    """Wilo's edits, linked to the chat turn behind them when the tracker's chat made them (training.CHAT_TURN)."""
     thread, turn = training.CHAT_TURN.get()
     return training.Who('wilo', 'chat', chat_thread_id=thread, chat_turn=turn, reason=reason)
 
 
-def _pg_id(conn, uid, doc_id):
-    row = conn.execute('SELECT id FROM training.workouts WHERE uid = %s AND doc_id = %s', [uid, doc_id]).fetchone()
-    return row and row[0]
+def _apply(conn, write, change):
+    """Run change() in a transaction and keep it only if write. Returns {'ok': True, 'dryRun'?: True, **what change()
+    returned}, or {'ok': False, 'errors': [...]} when it was refused or Postgres refused a value (a constraint, a bad
+    type): then nothing is kept."""
+    import psycopg
+    out = {}
+    try:
+        with conn.transaction() as tx:
+            out = change()
+            if not write:
+                raise psycopg.Rollback(tx)
+    except (Refused, LookupError) as e:
+        return {'ok': False, 'errors': [str(e).strip("'")]}
+    except psycopg.Error as e:
+        return {'ok': False, 'errors': [(e.diag.message_primary or str(e)) + (f' ({e.diag.message_detail})' if e.diag.message_detail else '')]}
+    return {'ok': True, **({} if write else {'dryRun': True}), **out}
 
 
-def _tag_key(x):
-    return (x.get('custom_name') or '').strip() or None
+def _planned(s):
+    """A set as given to assign / change, as a row's planned columns."""
+    return {'planned': True, 'planned_lbs': s.get('lbs'), 'planned_reps': s.get('reps'),
+            'planned_seconds': s.get('seconds'), 'planned_tags': s.get('tags') or {}}
 
 
-def _rest(x):
-    """An exercise's rest between sets, in whole seconds, or None."""
-    r = x.get('rest_seconds')
-    return None if r in (None, '') else int(r)
+EXERCISE_COLUMNS = {'name': 'typed_name', 'cue': 'cue', 'timed': 'timed', 'rest_seconds': 'rest_seconds',
+                    'tag_keys': 'tag_keys'}  # what the coach writes on an exercise -> its column
 
 
-def _planned(s, timed, key):
-    """A plan's set as a row's planned columns."""
-    n = None if s.get('reps') in (None, '') else s['reps']
-    return {'planned': True, 'planned_lbs': None if s.get('lbs') in (None, '') else s['lbs'],
-            'planned_reps': None if timed else n, 'planned_seconds': n if timed else None,
-            'planned_tags': {key: s['custom']} if key and s.get('custom') not in (None, '') else {}}
+def _exercise_columns(x):
+    out = {col: x[k] for k, col in EXERCISE_COLUMNS.items() if k in x}
+    if 'cue' in out:
+        out['cue'] = out['cue'] or None
+    if 'timed' in out:
+        out['timed'] = bool(out['timed'])
+    if 'tag_keys' in out:
+        out['tag_keys'] = list(out['tag_keys'] or [])
+    return out
 
 
-def _pg_add_exercise(conn, who, workout_id, x, position):
-    key = _tag_key(x)
-    ex_id = training.write(conn, who, 'workout_exercise', workout_id=workout_id, ex_key=x['exId'], position=position,
-                           typed_name=x['name'], cue=x.get('cue') or None, timed=bool(x.get('timed')),
-                           rest_seconds=_rest(x), tag_keys=[key] if key else [], origin='plan')
-    for i, s in enumerate(x.get('sets', [])):
-        training.write(conn, who, 'set', workout_exercise_id=ex_id, position=i, **_planned(s, x.get('timed'), key))
+def _add_exercise(conn, who, workout_id, x, position, ex_key):
+    ex_id = training.write(conn, who, 'workout_exercise', workout_id=workout_id, ex_key=ex_key, position=position,
+                           origin='plan', **_exercise_columns(x))
+    for i, s in enumerate(x.get('sets') or []):
+        training.write(conn, who, 'set', workout_exercise_id=ex_id, position=i, **_planned(s))
     return ex_id
 
 
-def _pg_update_exercise(conn, who, ex_id, x, position):
-    """Bring an exercise's row and its planned sets to x. Logged values are left as they are."""
-    key = _tag_key(x)
-    training.write(conn, who, 'workout_exercise', ex_id, position=position, typed_name=x['name'],
-                   cue=x.get('cue') or None, timed=bool(x.get('timed')), rest_seconds=_rest(x),
-                   tag_keys=[key] if key else [])
+def _plan_sets(conn, who, ex_id, sets):
+    """An exercise's planned sets become `sets`, by position. A set row past them is no longer planned; whatever was
+    logged on it stays."""
     rows = [r[0] for r in conn.execute(
         'SELECT id FROM training.sets WHERE workout_exercise_id = %s ORDER BY position, id', [ex_id])]
-    sets = x.get('sets', [])
     for i, s in enumerate(sets):
-        f = _planned(s, x.get('timed'), key)
         if i < len(rows):
-            training.write(conn, who, 'set', rows[i], **f)
+            training.write(conn, who, 'set', rows[i], **_planned(s))
         else:
-            training.write(conn, who, 'set', workout_exercise_id=ex_id, position=i, **f)
-    for set_id in rows[len(sets):]:  # no longer planned; a logged value stays
+            training.write(conn, who, 'set', workout_exercise_id=ex_id, position=i, **_planned(s))
+    for set_id in rows[len(sets):]:
         training.write(conn, who, 'set', set_id, planned=False, planned_lbs=None, planned_reps=None,
                        planned_seconds=None, planned_tags={})
 
 
-def _pg_assign(conn, uid, key, doc, now):
-    """Write a new workout's rows. False if the doc id is taken."""
-    who = _coach('assign_workout')
-    with conn.transaction():
-        if _pg_id(conn, uid, key):
-            return False
-        wid = training.write(conn, who, 'workout', uid=uid, doc_id=key, name=doc['name'],
-                             date=_day(doc['assignedFor']), status='planned', source='wilo', planned_by='wilo',
-                             created_at=now)
-        for i, x in enumerate(doc['plan']):
-            _pg_add_exercise(conn, who, wid, x, i)
-    return True
+def _outline(conn, uid, workout_id, known=None):
+    """What assign and change return: the workout and its plan's exercises (id, name, number of planned sets), not
+    the whole workout back (#143). known: in a dry run, the exercise ids that already existed; new ones have no id
+    yet (theirs is rolled back)."""
+    w = _one(conn, uid, workout_id)
+    out = {'id': w['id'], 'name': w['name'], 'date': w['date'].isoformat() if w['date'] else None, 'status': w['status'],
+           'exercises': [{'id': x['id'], 'name': x['typed_name'], 'sets': sum(s['planned'] for s in x['sets'])}
+                         for x in w['exercises'] if x['origin'] != 'user' and x['status'] == 'active']}
+    if known is not None:
+        out = {k: v for k, v in out.items() if k != 'id' or w['id'] in known}
+        out['exercises'] = [x if x['id'] in known else {k: v for k, v in x.items() if k != 'id'}
+                            for x in out['exercises']]
+    return out
 
 
-def _pg_change(conn, uid, doc_id, exercises, fields, replaced):
-    """Bring a workout's plan rows to `exercises` (the plan after the change): new exIds get rows, ones gone from
-    the plan become removed (or replaced, pointing at what replaced them). One transaction."""
-    who = _coach('change_workout')
-    with conn.transaction():
-        wid = _pg_id(conn, uid, doc_id)
-        w = {'name': fields['name']} if 'name' in fields else {}
-        if 'assignedFor' in fields:
-            w['date'] = _day(fields['assignedFor'])
-        if w:
-            training.write(conn, who, 'workout', wid, **w)
-        rows = dict(conn.execute("SELECT ex_key, id FROM training.workout_exercises WHERE workout_id = %s "
-                                 "AND origin <> 'user' AND status = 'active'", [wid]).fetchall())
-        ids = {}
+def assign(conn, uid, day, name, exercises, write, now):
+    """Plan a new workout for `day`: its training.workouts row (planned, by Wilo), its exercises and their planned
+    sets, in one transaction. exercises: [{name, cue?, timed?, rest_seconds?, tag_keys?, sets: [{lbs?, reps?,
+    seconds?, tags?}]}], in order. The same name for the same day within the same minute is refused as a repeat;
+    for another day it gets its own doc id (#287). Returns the outline. Dry run unless write."""
+    day = _day(day)
+    if day is None:
+        return {'ok': False, 'errors': ['date: YYYY-MM-DD']}
+
+    def change():
+        key = doc_id(name, now)
+        for n in range(1, 10):
+            k = key if n == 1 else f'{key}-{n}'
+            taken = conn.execute('SELECT date FROM training.workouts WHERE uid = %s AND doc_id = %s', [uid, k]).fetchone()
+            if taken is None:
+                break
+            if taken[0] == day:
+                raise Refused(f'{name!r} for {day} was just planned; this looks like a repeat')
+        else:
+            raise Refused('too many workouts with this name this minute')
+        who = _coach('assign_workout')
+        wid = training.write(conn, who, 'workout', uid=uid, doc_id=k, name=name, date=day, status='planned',
+                             source='wilo', planned_by='wilo', created_at=now)
         for i, x in enumerate(exercises):
-            if x['exId'] in rows:
-                ids[x['exId']] = rows.pop(x['exId'])
-                _pg_update_exercise(conn, who, ids[x['exId']], x, i)
+            _add_exercise(conn, who, wid, x, i, f'x{i + 1}')
+        return _outline(conn, uid, wid, None if write else set())
+    return _apply(conn, write, change)
+
+
+def _changeable(conn, uid, workout_id):
+    w = _one(conn, uid, workout_id)
+    if w is None:
+        raise Refused(f'no workout {workout_id}')
+    if w['status'] == 'done':
+        raise Refused(f'workout {workout_id} is done; its plan is history until reopened (reopen_workout)')
+    return w
+
+
+def change(conn, uid, workout_id, ops, write, now, name=None, day=None):
+    """Change a planned or in-progress workout: its name and date, and its plan's exercises with ops, in order:
+        {op: add, exercise: {...as assign takes}, position?}   a new exercise, at position (0 = first) or last
+        {op: remove, exercise_id}                              taken out (the row stays, status removed)
+        {op: move, exercise_id, position}
+        {op: set, exercise_id, name?, cue?, timed?, rest_seconds?, tag_keys?, sets?}   sets: the new planned sets
+    Exercises are the plan's (not ones the user added in the tracker), by their ids. What the user logged is never
+    touched. One transaction. Returns the outline. Dry run unless write."""
+    if day is not None and _day(day) is None:
+        return {'ok': False, 'errors': ['date: YYYY-MM-DD']}
+
+    def change():
+        w = _changeable(conn, uid, workout_id)
+        if not ops and name is None and day is None:
+            raise Refused('nothing to change')
+        known = {x['id'] for x in w['exercises']} | {w['id']}
+        who = _coach('change_workout')
+        fields = {k: v for k, v in (('name', name), ('date', _day(day) if day is not None else None)) if v is not None}
+        if fields:
+            training.write(conn, who, 'workout', w['id'], **fields)
+        plan = [x['id'] for x in w['exercises'] if x['origin'] != 'user' and x['status'] == 'active']
+        keys = [int(x['ex_key'][1:]) for x in w['exercises'] if re.fullmatch(r'x\d+', x['ex_key'] or '')]
+        next_key = max(keys, default=0) + 1
+        for i, op in enumerate(ops):
+            if op['op'] == 'add':
+                at = min(op.get('position', len(plan)), len(plan))
+                plan.insert(at, _add_exercise(conn, who, w['id'], op['exercise'], at, f'x{next_key}'))
+                next_key += 1
+                continue
+            ex_id = op['exercise_id']
+            if ex_id not in plan:
+                raise Refused(f'ops/{i}: exercise {ex_id} is not in this workout\'s plan')
+            if op['op'] == 'remove':
+                plan.remove(ex_id)
+                training.write(conn, who, 'workout_exercise', ex_id, status='removed')
+            elif op['op'] == 'move':
+                plan.remove(ex_id)
+                plan.insert(min(op['position'], len(plan)), ex_id)
+            elif op['op'] == 'set':
+                columns = _exercise_columns(op)
+                if columns:
+                    training.write(conn, who, 'workout_exercise', ex_id, **columns)
+                if 'sets' in op:
+                    _plan_sets(conn, who, ex_id, op['sets'] or [])
             else:
-                ids[x['exId']] = _pg_add_exercise(conn, who, wid, x, i)
-        for k, ex_id in rows.items():
-            new = ids.get(replaced.get(k))
-            training.write(conn, who, 'workout_exercise', ex_id,
-                           **({'status': 'replaced', 'replaced_by': new} if new else {'status': 'removed'}))
+                raise Refused(f'ops/{i}: op is add, remove, move or set')
+        for i, ex_id in enumerate(plan):
+            training.write(conn, who, 'workout_exercise', ex_id, position=i)
+        return _outline(conn, uid, w['id'], None if write else known)
+    return _apply(conn, write, change)
+
+
+def reopen(conn, uid, workout_id, write, now):
+    """A done workout back to in progress, the same as tapping Done ✓ in the tracker (#237, #250): what was logged,
+    finished_at and the rating stay, and change works on it again. Dry run unless write."""
+    def change():
+        w = _one(conn, uid, workout_id)
+        if w is None:
+            raise Refused(f'no workout {workout_id}')
+        if w['status'] != 'done':
+            raise Refused(f'workout {workout_id} is {w["status"]}, not done; nothing to reopen')
+        training.write(conn, _coach('reopen_workout'), 'workout', w['id'], status='in progress', updated_at=now)
+        return {'id': w['id'], 'status': 'in progress'}
+    return _apply(conn, write, change)
+
+
+def delete_workout(conn, uid, workout_id, write):
+    """Delete a workout that holds no training: not done, and no set done on an exercise still in it. A plan made by
+    mistake can be made again; logged sets can't, so those workouts are refused. Its rows and edit lines go with it.
+    Returns the deleted workout (so the chat keeps a copy). Dry run unless write."""
+    def change():
+        w = _one(conn, uid, workout_id)
+        if w is None:
+            raise Refused(f'no workout {workout_id}')
+        if w['status'] == 'done':
+            raise Refused(f'workout {workout_id} is done; its training is history and is not deleted')
+        if any(s['done'] for x in w['exercises'] if x['status'] != 'removed' for s in x['sets']):
+            raise Refused(f'workout {workout_id} has logged sets; it is not deleted')
+        conn.execute('DELETE FROM training.workouts WHERE uid = %s AND id = %s', [uid, w['id']])
+        return {'deleted': _shown(w)}
+    return _apply(conn, write, change)
+
+
+# ---- the tracker's docs (#241, wilo/tracker_api.py) -------------------------------
+# One doc per workout, built from the rows: the plan as it is now (exercises: the plan's rows still active, with
+# their planned sets) and the log (every row the user could see, none for a planned workout, with what was logged).
+# The tracker matches exercises by exId (ex_key). `changes` counts the coach's changes; logBase is what its log has
+# merged in. The summary, current and records reads below use the same docs.
+
+def _tag_key(x):
+    """The tracker's custom column (custom_name) of an exercise in its log, or None."""
+    return (x.get('custom_name') or '').strip() or None
 
 
 def _hevy_custom(tags):
@@ -425,7 +426,7 @@ def _hevy_custom(tags):
                      for k in ('type', 'distance', 'rpe', 'hevy') if k in tags)
 
 
-def _pg_set(lbs, reps, seconds, tags, key, done):
+def _doc_set(lbs, reps, seconds, tags, key, done):
     n = reps if reps is not None else seconds
     out = {'lbs': '' if lbs is None else training._json(lbs), 'reps': '' if n is None else training._json(n),
            'done': bool(done)}
@@ -435,74 +436,56 @@ def _pg_set(lbs, reps, seconds, tags, key, done):
     return out
 
 
-def _pg_exercise(x, sets, plan):
-    """An exercise row as the doc has it: in the plan (planned sets, never done) or in the log (what was logged)."""
+def _doc_exercise(x, plan):
+    """An exercise row as the doc has it: in the plan (planned sets, never done) or in the log (what was logged).
+    id: its row id, what the coach's tools take."""
     key = x['tag_keys'][0] if x['tag_keys'] else None
-    out = {'exId': x['ex_key'], 'name': x['typed_name']}
+    out = {'exId': x['ex_key'], 'id': x['id'], 'name': x['typed_name']}
     out.update({k: v for k, v in (('timed', x['timed']), ('cue', x['cue']), ('custom_name', key)) if v})
     if x.get('rest_seconds') is not None:
         out['rest_seconds'] = x['rest_seconds']
     if plan:
-        out['sets'] = [_pg_set(s['planned_lbs'], s['planned_reps'], s['planned_seconds'], s['planned_tags'], key, False)
-                       for s in sets if s['planned']]
+        out['sets'] = [_doc_set(s['planned_lbs'], s['planned_reps'], s['planned_seconds'], s['planned_tags'], key, False)
+                       for s in x['sets'] if s['planned']]
         return out
     out.update({k: v for k, v in (('note', x['note']), ('media', x['media']), ('removed', x['status'] == 'removed'))
                 if v})
-    sets = list(sets)
-    while sets and not sets[-1]['planned'] and _empty(sets[-1]):  # cleared by the tracker (save_log)
+    sets = list(x['sets'])
+    while sets and not sets[-1]['planned'] and not _logged(sets[-1]):  # cleared by the tracker (save_log)
         sets.pop()
-    out['sets'] = [_pg_set(s['lbs'], s['reps'], s['seconds'], s['tags'], key, s['done']) for s in sets]
+    out['sets'] = [_doc_set(s['lbs'], s['reps'], s['seconds'], s['tags'], key, s['done']) for s in sets]
     return out
 
 
-def _empty(s):
-    return not s['done'] and s['lbs'] is None and s['reps'] is None and s['seconds'] is None and not s['tags']
+def _doc(w):
+    xs = [int(x['ex_key'][1:]) for x in w['exercises'] if re.fullmatch(r'x\d+', x['ex_key'] or '')]
+    doc = {'id': w['doc_id'], 'workoutId': w['id'], 'name': w['name'], 'status': w['status'], 'source': w['source'],
+           'assignedFor': w['date'] and w['date'].isoformat(), 'rating': w['rating'], 'note': w['note'],
+           **{k: w[c] and _iso(w[c]) for k, c in (('createdAt', 'created_at'), ('startedAt', 'started_at'),
+                                                   ('updatedAt', 'updated_at'), ('finishedAt', 'finished_at'))},
+           'exercises': [_doc_exercise(x, True) for x in w['exercises']
+                         if x['origin'] != 'user' and x['status'] == 'active'],
+           'log': [] if w['status'] == 'planned' else [_doc_exercise(x, False) for x in w['exercises']
+                                                       if x['status'] == 'active' or
+                                                       (x['status'] == 'removed' and any(map(_logged, x['sets'])))],
+           'nextExId': max(xs, default=0) + 1, 'changes': w['changes'], 'logBase': w['log_base']}
+    return {k: v for k, v in doc.items() if v not in (None, '', 0) or k in ('exercises', 'log')}
 
 
-def _has_log(sets):
-    """Whether anything was logged in these set rows (a removed exercise with nothing logged stays out of the log)."""
-    return any(s['done'] or any(s[c] is not None for c in ('lbs', 'reps', 'seconds')) for s in sets or [])
+def when(w):
+    """What to sort a doc by: when it was finished, else last logged, else the date it's for."""
+    return w.get('finishedAt') or w.get('updatedAt') or w.get('assignedFor') or ''
 
 
-def _pg_workouts(conn, uid, doc_id=None):
-    """{doc_id: doc} for the user's workouts (only doc_id's if given), in three queries whatever the count."""
-    where, args = ('w.uid = %s', [uid]) if doc_id is None else ('w.uid = %s AND w.doc_id = %s', [uid, doc_id])
-    # changes: the coach's changes to the plan. log_base: how many of them came before the tracker's last save, i.e.
-    # what its log has merged in (Firestore's logBase), so the tracker merges only newer ones.
-    coach = "(e.reason = 'change_workout' OR (e.source = 'import' AND e.by = 'wilo'))"
-    ws = _rows(conn, f'SELECT w.*, (SELECT count(DISTINCT e.at) FROM training.edits e WHERE e.workout_id = w.id AND {coach}) '
-                     f'AS changes, (SELECT count(DISTINCT e.at) FROM training.edits e WHERE e.workout_id = w.id AND {coach} '
-                     "AND e.at <= (SELECT max(t.at) FROM training.edits t WHERE t.workout_id = w.id AND t.source = 'tracker')) "
-                     f'AS log_base FROM training.workouts w WHERE {where}', args)
-    exs, sets = {}, {}
-    for x in _rows(conn, 'SELECT we.* FROM training.workout_exercises we JOIN training.workouts w '
-                         f'ON w.id = we.workout_id WHERE {where} ORDER BY we.position, we.id', args):
-        exs.setdefault(x['workout_id'], []).append(x)
-    for s in _rows(conn, 'SELECT s.* FROM training.sets s JOIN training.workout_exercises we ON we.id = '
-                         's.workout_exercise_id JOIN training.workouts w ON w.id = we.workout_id '
-                         f'WHERE {where} ORDER BY s.position, s.id', args):
-        sets.setdefault(s['workout_exercise_id'], []).append(s)
-    out = {}
-    for w in ws:
-        rows = exs.get(w['id'], [])
-        xs = [int(x['ex_key'][1:]) for x in rows if re.fullmatch(r'x\d+', x['ex_key'] or '')]
-        doc = {'id': w['doc_id'], 'name': w['name'], 'status': w['status'], 'source': w['source'],
-               'assignedFor': w['date'] and w['date'].isoformat(), 'rating': w['rating'], 'note': w['note'],
-               **{k: w[c] and _iso(w[c]) for k, c in (('createdAt', 'created_at'), ('startedAt', 'started_at'),
-                                                       ('updatedAt', 'updated_at'), ('finishedAt', 'finished_at'))},
-               'exercises': [_pg_exercise(x, sets.get(x['id'], []), True) for x in rows
-                             if x['origin'] != 'user' and x['status'] == 'active'],
-               'log': [] if w['status'] == 'planned' else [_pg_exercise(x, sets.get(x['id'], []), False)
-                                                           for x in rows if x['status'] == 'active' or
-                                                           (x['status'] == 'removed' and _has_log(sets.get(x['id'])))],
-               'nextExId': max(xs, default=0) + 1, 'changes': w['changes'], 'logBase': w['log_base']}
-        out[w['doc_id']] = {k: v for k, v in doc.items() if v not in (None, '', 0) or k in ('exercises', 'log')}
-    return out
+def workouts(conn, uid, status=None):
+    """The user's workouts as docs ([{docId, ...doc}]), newest first; only one status if given."""
+    docs = [{'docId': w['doc_id'], **_doc(w)} for w in _load(conn, uid)]
+    return sorted([w for w in docs if not status or w.get('status') == status], key=when, reverse=True)
 
 
-# ---- the tracker on Postgres (#241, wilo/tracker_api.py) --------------------------
-# The tracker reads the same workout docs the coach's tools read (tracker_workouts) and writes back what it owns:
-# the log, the status, the rating (save_log). Its log becomes rows: exercises match by exId, sets by position. Every
+# ---- the tracker's writes (#241, wilo/tracker_api.py) -----------------------------
+# The tracker reads the docs above (tracker_workouts) and writes back what it owns: the log, the status, the rating
+# (save_log). Its log becomes rows: exercises match by exId, sets by position. Every
 # change is the user's (by 'user', source 'tracker') through training.write(), so it lands in training.edits.
 # Every query is filtered by uid.
 
@@ -511,7 +494,7 @@ TRACKER = training.Who('user', 'tracker')
 
 def tracker_workouts(conn, uid):
     """Every workout of the user as [{docId, ...doc}], in three queries."""
-    return [{'docId': k, **d} for k, d in _pg_workouts(conn, uid).items()]
+    return [{'docId': w['doc_id'], **_doc(w)} for w in _load(conn, uid)]
 
 
 def _value(v):
@@ -607,7 +590,7 @@ def _pg_save_sets(conn, ex_id, sets, timed, key, hevy):
         tags = {key or 'custom': custom} if custom.strip() and not hevy else {}
         if i < len(rows):
             r = rows[i]
-            shown = _pg_set(r['lbs'], r['reps'], r['seconds'], r['tags'], key, False).get('custom', '')
+            shown = _doc_set(r['lbs'], r['reps'], r['seconds'], r['tags'], key, False).get('custom', '')
             if not hevy and custom != str(shown):  # unchanged text keeps its tags (a Hevy set's are split up)
                 f['tags'] = tags
             training.write(conn, TRACKER, 'set', r['id'], **f)
@@ -615,57 +598,6 @@ def _pg_save_sets(conn, ex_id, sets, timed, key, hevy):
             training.write(conn, TRACKER, 'set', workout_exercise_id=ex_id, position=i, tags=tags, **f)
     for r in rows[len(sets):]:
         training.write(conn, TRACKER, 'set', r['id'], lbs=None, reps=None, seconds=None, tags={}, done=False)
-
-
-# ---- reading ---------------------------------------------------------------
-
-def when(w):
-    """What to sort a workout by: when it was finished, else last logged, else the date it's for."""
-    return w.get('finishedAt') or w.get('updatedAt') or w.get('assignedFor') or ''
-
-
-def workouts(db, uid, status=None):
-    """The user's whole workout docs, newest first; only one status if given."""
-    docs = [{'docId': k, **d} for k, d in _pg_workouts(db, uid).items()]
-    return sorted([w for w in docs if not status or w.get('status') == status], key=when, reverse=True)
-
-
-def slim(value, drop=('instanceId', 'fallback')):
-    """No bookkeeping and no null, empty or false fields (a set without `done` wasn't done). Keeps 0 and exId."""
-    if isinstance(value, dict):
-        out = {k: slim(v, drop) for k, v in value.items() if k not in drop}
-        return {k: v for k, v in out.items() if v is not False and v not in (None, '', [], {})}
-    if isinstance(value, list):
-        return [slim(v, drop) for v in value]
-    return value
-
-
-def view(w):
-    """A workout as the coach reads it in a list: the plan as it is now (unless done) and the log (once something
-    is logged), trimmed. Not the original plan, the diffs or the counters: get_workout has the whole doc."""
-    out = {k: w[k] for k in ('docId', 'name', 'status', 'assignedFor', 'finishedAt', 'rating') if w.get(k)}
-    out['date'] = str(w.get('assignedFor') or '')[:10]
-    if w.get('status') != 'done':
-        out['exercises'] = slim(w.get('exercises', []))
-    if w.get('log'):
-        out['log'] = slim(w['log'], ('instanceId', 'fallback', 'cue'))
-    if changes := w.get('changes'):  # the coach's changes to the plan, counted from training.edits
-        out['changes'] = changes
-    return out
-
-
-def recent(db, uid, status, limit):
-    """Workouts for the coach, at most MAX_LIST. Planned: earliest day first, so today's is first (#138: newest
-    first hid today behind a week of later plans). Otherwise newest first."""
-    rows = workouts(db, uid, status)
-    if status == 'planned':
-        rows.sort(key=lambda w: (str(w.get('assignedFor') or '')[:10], w['docId']))
-    return [view(w) for w in rows[:min(limit, MAX_LIST)]]
-
-
-def get(db, uid, doc_id):
-    doc = _read(db, uid, doc_id)
-    return {'docId': doc_id, **doc} if doc is not None else {'ok': False, 'errors': ['not found']}
 
 
 # ---- short answers for the coach (#143) -------------------------------------
@@ -744,8 +676,8 @@ def summary(db, uid, today, days=14):
 
 
 def current(db, uid, today):
-    """The workout the user is on, as text: the one in progress, else today's plan. One line per exercise:
-    exId, name, the plan as it is now and the sets logged so far. Exercises the user added are marked."""
+    """The workout the user is on, as text: the one in progress, else today's plan. One line per exercise: its id,
+    name, the plan as it is now and the sets logged so far. Exercises the user added are marked."""
     ws = workouts(db, uid)
     w = next((x for x in ws if x.get('status') == 'in progress'), None) or next(
         (x for x in ws if x.get('status') == 'planned' and str(x.get('assignedFor') or '')[:10] == today), None)
@@ -753,14 +685,14 @@ def current(db, uid, today):
         nxt = min((x for x in ws if x.get('status') == 'planned' and str(x.get('assignedFor') or '')[:10] > today),
                   key=lambda x: str(x.get('assignedFor')), default=None)
         return f'nothing in progress or planned for {today}' + (
-            f'; next planned: {str(nxt["assignedFor"])[:10]} {nxt["name"]} (docId {nxt["docId"]})' if nxt else '')
+            f'; next planned: {str(nxt["assignedFor"])[:10]} {nxt["name"]} (workout {nxt["workoutId"]})' if nxt else '')
     log = {e.get('exId'): e for e in w.get('log', [])}
-    lines = [f'{w["name"]} (docId {w["docId"]}, {str(w.get("assignedFor") or "")[:10]}, {w.get("status")})']
+    lines = [f'{w["name"]} (workout {w["workoutId"]}, {str(w.get("assignedFor") or "")[:10]}, {w.get("status")})']
     for e in w.get('exercises', []):
         timed = e.get('timed')
         mine = log.pop(e.get('exId'), None)
         name = (mine or e)['name'].strip()
-        line = f'{e.get("exId")} {name}: plan {_sets(e.get("sets", []), timed)}'
+        line = f'{e["id"]} {name}: plan {_sets(e.get("sets", []), timed)}'
         if mine and mine.get('removed'):
             line += ' | removed by the user'
         elif mine:
@@ -770,12 +702,12 @@ def current(db, uid, today):
     for e in log.values():   # what's left: exercises the user added in the tracker
         if not e.get('removed'):
             done = [s for s in e.get('sets', []) if s.get('done')]
-            lines.append(f'{e.get("exId")} {e["name"].strip()} (added by the user): done '
+            lines.append(f'{e["id"]} {e["name"].strip()} (added by the user): done '
                          f'{_sets(done, e.get("timed")) if done else "none"}{_note(e)}')
     return '\n'.join(lines)
 
 
-def _logged(db, uid):
+def _logged_docs(db, uid):
     """Workouts with something logged (in progress or done), newest first, with the exercises the user kept."""
     out = []
     for w in workouts(db, uid):
@@ -798,21 +730,24 @@ def name_matches(query, name):
 
 
 
-def history(db, uid, query, limit):
-    """Logged sets for exercises whose name matches, newest first."""
+def history(conn, uid, query, limit):
+    """What was logged on exercises whose name matches, newest first: one entry per exercise, with its workout and
+    its sets' logged columns."""
     out = []
-    for w in _logged(db, uid):
-        for e in w['log']:
-            if name_matches(query, e['name']):
-                out.append({'finishedAt': w.get('finishedAt'), 'status': w.get('status'), 'workout': w['name'],
-                            'docId': w['docId'], 'name': e['name'], 'custom_name': e.get('custom_name'), 'sets': e['sets']})
+    for w in sorted((w for w in _load(conn, uid) if w['status'] != 'planned'), key=_when, reverse=True):
+        for x in w['exercises']:
+            if x['status'] == 'active' and name_matches(query, x['typed_name']):
+                e = _shown_exercise(x, ('id',) + DONE_COLUMNS)
+                out.append({**_trim({'workout_id': w['id'], 'workout': w['name'], 'date': w['date'], 'status': w['status'],
+                                     'finished_at': w['finished_at'] and _iso(w['finished_at'])}),
+                            'exercise_id': e.pop('id'), **e})
     return out[:limit]
 
 
 def names(db, uid):
     """Every distinct exercise name the user has logged, with how often and when it was last done."""
     seen = {}
-    for w in _logged(db, uid):
+    for w in _logged_docs(db, uid):
         for e in w['log']:
             n = seen.setdefault(e['name'], {'name': e['name'], 'count': 0, 'lastDone': when(w)})
             n['count'] += 1
@@ -1133,7 +1068,7 @@ def records_from_history(db, uid, exclude=None):
     compares against (wilo/tracker_api.py), leaving out the workout on screen, since its sets are already saved as
     you go. Same rule as training.records, without the variations."""
     records = {}
-    for w in sorted((w for w in _logged(db, uid) if w['docId'] != exclude), key=when):
+    for w in sorted((w for w in _logged_docs(db, uid) if w['docId'] != exclude), key=when):
         records, _ = merge_records(records, w['log'])
     return records
 
@@ -1168,7 +1103,7 @@ def flashback(db, uid, log, exclude, today):
     now = _done_sets(log)
     cutoff = (today - timedelta(days=FLASHBACK_DAYS)).isoformat()
     past = {}   # key -> (day, [(lbs, reps)]), from the latest workout at or before the cutoff
-    for w in _logged(db, uid):   # newest first
+    for w in _logged_docs(db, uid):   # newest first
         day = str(w.get('finishedAt') or w.get('assignedFor') or '')[:10]
         if w['docId'] == exclude or not day or day > cutoff:
             continue
@@ -1198,19 +1133,12 @@ def flashback(db, uid, log, exclude, today):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description='Read and write WILO workouts.')
+    p = argparse.ArgumentParser(description='Read WILO workouts.')
     sub = p.add_subparsers(dest='cmd', required=True)
     r = sub.add_parser('recent')
     r.add_argument('--status', choices=STATUSES)
     r.add_argument('--limit', type=int, default=5)
-    sub.add_parser('get').add_argument('doc_id')
-    a = sub.add_parser('assign')
-    a.add_argument('file', help='workout JSON file, or - for stdin')
-    a.add_argument('--write', action='store_true', help='post it (default is a dry run)')
-    c = sub.add_parser('change')
-    c.add_argument('doc_id')
-    c.add_argument('file', help='JSON list of ops, or - for stdin')
-    c.add_argument('--write', action='store_true', help='save it (default is a dry run)')
+    sub.add_parser('get').add_argument('workout_id', type=int)
     h = sub.add_parser('history')
     h.add_argument('name', help='exercise name; loose match (case, spacing, punctuation, plurals, word order)')
     h.add_argument('--limit', type=int, default=5)
@@ -1218,20 +1146,15 @@ def main(argv=None):
     args = p.parse_args(argv)
 
     db = connect_pg()
-    uid, now = CONFIG['uid'], datetime.now(timezone.utc)  # the command line acts as the user in config
-    read = lambda f: json.loads(sys.stdin.read() if f == '-' else Path(f).read_text())
+    uid = CONFIG['uid']  # the command line acts as the user in config
     if args.cmd == 'recent':
         out = recent(db, uid, args.status, args.limit)
     elif args.cmd == 'get':
-        out = get(db, uid, args.doc_id)
+        out = get(db, uid, args.workout_id)
     elif args.cmd == 'history':
         out = history(db, uid, args.name, args.limit)
-    elif args.cmd == 'names':
-        out = names(db, uid)
-    elif args.cmd == 'change':
-        out = change(db, uid, args.doc_id, read(args.file), args.write, now)
     else:
-        out = assign(db, uid, read(args.file), args.write, now)
+        out = names(db, uid)
 
     print(json.dumps(out, indent=2, default=str))
     return 1 if isinstance(out, dict) and out.get('ok') is False else 0

@@ -244,16 +244,18 @@ def save_turn(db, uid, turn_id, now, history, new, calls, latency_ms=None, error
         traces.insert_calls(db, turn_id, uid, now, rows, MODEL)
 
 
-def screen_line(screen):
+def screen_line(screen, workout_id=None):
     """What the tracker has on screen (fe/index.html window.__screen) as one line before the user's message, so the
     coach knows which workout they mean and where they are in it (replaces #124). Per message, not frozen with the
-    chat: one chat a day can span workouts. Facts only; how to use them is coach.md's business. '' when there's no
+    chat: one chat a day can span workouts. Facts only; how to use them is coach.md's business. workout_id: the id the
+    coach's tools take for the tracker's docId (screen_workout), None for a workout not saved yet. '' when there's no
     workout on screen or it doesn't parse: a bad screen never blocks a message."""
     if not isinstance(screen, dict) or not screen.get('docId'):
         return ''
     clean = lambda v, n=80: ' '.join(str(v).split())[:n]
     try:
-        parts = [f'workout "{clean(screen.get("name") or "")}" (docId {clean(screen["docId"], 128)})']
+        which = f'workout {int(workout_id)}' if workout_id is not None else 'not saved yet'
+        parts = [f'workout "{clean(screen.get("name") or "")}" ({which})']
         at = screen.get('at')
         if screen.get('finished'):
             parts.append('finished')
@@ -264,6 +266,15 @@ def screen_line(screen):
     except (KeyError, TypeError, ValueError):
         return ''
     return '[Tracker app, not typed by the user: ' + '; '.join(parts) + ']'
+
+
+def screen_workout(db, uid, screen):
+    """The id of the user's workout the tracker has on screen (it knows it by docId), or None."""
+    doc_id = screen.get('docId') if isinstance(screen, dict) else None
+    if not isinstance(doc_id, str):
+        return None
+    row = db.execute('SELECT id FROM training.workouts WHERE uid = %s AND doc_id = %s', [uid, doc_id]).fetchone()
+    return row and row[0]
 
 
 def reply_text(content):
@@ -414,7 +425,7 @@ def add_chat_routes(s):
         if thread is None:
             return fail(404, 'chat not found; start a new one')
         chat_id, ctx, history = thread
-        line = screen_line(body.get('screen'))
+        line = screen_line(body.get('screen'), screen_workout(db, uid, body.get('screen')))
         text = f'{line}\n{message.strip()}' if line else message.strip()
         turn_id, started = start_turn(db, uid, chat_id, now, text), time.monotonic()
         reset, linked = srv.CHAT_UID.set(uid), training.CHAT_TURN.set((chat_id, turn_id))

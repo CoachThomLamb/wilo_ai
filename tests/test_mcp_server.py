@@ -54,8 +54,8 @@ class ServerTest(DatabaseTestCase):
             with self.subTest(t.name):
                 self.assertNotIn('uid', json.dumps(schema).lower())
 
-    def test_schema_tool_returns_the_schema_file(self):
-        self.assertEqual(call('workout_schema')['title'], 'WILO workout')
+    def test_schema_tool_returns_the_shapes_the_write_tools_take(self):
+        self.assertEqual(sorted(call('workout_schema')), ['exercise', 'op'])
 
     def test_coaching_method_returns_the_method_file(self):
         self.assertEqual(call('coaching_method')['method'], (srv.HERE / 'coach.md').read_text())
@@ -86,40 +86,43 @@ class ServerTest(DatabaseTestCase):
             srv._today = saved
 
     def test_get_workout_found_and_not_found(self):
-        self.assertEqual(call('get_workout', doc_id='a')['docId'], 'a')
-        self.assertFalse(call('get_workout', doc_id='b')['ok'])  # b is OTHER's
+        a, b = (self.conn.execute('SELECT id FROM training.workouts WHERE doc_id = %s', [k]).fetchone()[0] for k in 'ab')
+        self.assertEqual(call('get_workout', workout_id=a)['id'], a)
+        self.assertFalse(call('get_workout', workout_id=b)['ok'])  # b is OTHER's
 
     def test_recent_workouts_by_status(self):
-        self.assertEqual([w['docId'] for w in call('recent_workouts', status='done')['workouts']], ['a'])
+        self.assertEqual([w['exercises'][0]['name'] for w in call('recent_workouts', status='done')['workouts']],
+                         ['Bench press'])
         self.assertEqual(call('recent_workouts', status='planned')['workouts'], [])
 
     def test_assign_is_a_dry_run_by_default(self):
         before = self.workouts()
-        out = call('assign_workout', workout=MINIMAL)
+        out = call('assign_workout', **MINIMAL)
         self.assertTrue(out['ok'] and out['dryRun'])
         self.assertEqual(self.workouts(), before)
 
     def test_assign_write_lands_under_current_user(self):
         self.uid = OTHER
         before = self.workouts()
-        out = call('assign_workout', workout=MINIMAL, write=True)
+        out = call('assign_workout', **MINIMAL, write=True)
         self.assertTrue(out['ok'])
-        self.assertEqual(self.workouts(), before + [(OTHER, out['docId'], 'legs')])
+        self.assertEqual([w[0] for w in self.workouts()], [w[0] for w in before] + [OTHER])
+        self.assertEqual(self.conn.execute('SELECT uid FROM training.workouts WHERE id = %s', [out['id']]).fetchone()[0], OTHER)
 
     def test_assign_rejects_invalid_workout(self):
-        out = call('assign_workout', workout={'name': 'x', 'exercises': [{'sets': []}]}, write=True)
-        self.assertFalse(out['ok'])
-        self.assertTrue(any('name' in e for e in out['errors']))
+        with self.assertRaisesRegex(ToolError, 'name'):
+            asyncio.run(srv.server.call_tool('assign_workout', {**MINIMAL, 'exercises': [{'sets': []}], 'write': True}))
 
     def test_change_is_a_dry_run_by_default_then_writes(self):
-        doc_id = call('assign_workout', workout=MINIMAL, write=True)['docId']
-        name = lambda: call('get_workout', doc_id=doc_id)['exercises'][0]['name']
-        ops = [{'op': 'set', 'exId': 'x1', 'fields': {'name': 'front squat'}}]
-        out = call('change_workout', doc_id=doc_id, ops=ops)
+        w = call('assign_workout', **MINIMAL, write=True)
+        ex = w['exercises'][0]['id']
+        name = lambda: call('get_workout', workout_id=w['id'])['exercises'][0]['name']
+        ops = [{'op': 'set', 'exercise_id': ex, 'name': 'front squat'}]
+        out = call('change_workout', workout_id=w['id'], ops=ops)
         self.assertTrue(out['ok'] and out['dryRun'])
-        self.assertEqual(out['exercises'], [{'exId': 'x1', 'name': 'front squat', 'sets': 1}])
+        self.assertEqual(out['exercises'], [{'id': ex, 'name': 'front squat', 'sets': 1}])
         self.assertEqual(name(), 'squats')
-        self.assertTrue(call('change_workout', doc_id=doc_id, ops=ops, write=True)['ok'])
+        self.assertTrue(call('change_workout', workout_id=w['id'], ops=ops, write=True)['ok'])
         self.assertEqual(name(), 'front squat')
 
     def test_recent_workouts_is_capped_at_7(self):
