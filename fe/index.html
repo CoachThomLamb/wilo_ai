@@ -1021,14 +1021,16 @@
     const el = document.getElementById('doneFlashback');
     el.hidden = true;
     let lines = [];
-    try { lines = await window.__store.flashback(state.docId, buildLog(), new Date().toLocaleDateString('en-CA')); }
+    // The workout's own day, so a past workout's card compares with two weeks before it, not before today.
+    const today = new Date().toLocaleDateString('en-CA'), day = (timeline[at] && timeline[at].key) || today;
+    try { lines = await window.__store.flashback(state.docId, buildLog(), day); }
     catch (err) { console.warn('flashback', err); return; }
     if (!lines || !lines.length || doneScreen.hidden) return;
     const when = d => new Date(d + 'T12:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
     el.textContent = '';
     el.append(Object.assign(document.createElement('b'), { textContent: '📸 Flashback' }));
     el.append(...lines.map(f => Object.assign(document.createElement('div'), {
-      textContent: `${f.name}${f.custom ? ' (' + f.custom + ')' : ''}: ${flashLb(f.then.lbs, f.then.reps, f.timed)} on ${when(f.then.day)} → ${flashLb(f.now.lbs, f.now.reps, f.timed)} today` })));
+      textContent: `${f.name}${f.custom ? ' (' + f.custom + ')' : ''}: ${flashLb(f.then.lbs, f.then.reps, f.timed)} on ${when(f.then.day)} → ${flashLb(f.now.lbs, f.now.reps, f.timed)} ${day === today ? 'today' : 'on ' + when(day)}` })));
     el.hidden = false;
   }
   document.getElementById('doneFaces').addEventListener('click', e => {
