@@ -15,6 +15,8 @@ Whose data: the uid in the token, never the request. Open to every signed-in acc
     POST /shortcut/next-set            the Shortcut, with Authorization: Bearer wilo_... (not a Google token): checks
                                        today's next set → {"text": "✓ Squat 225×5 (set 2/5). Next: ..."}; GET only
                                        says what's next. docs/iphone-shortcut.md
+    POST /account/delete               {"ok": true}: deletes the account and all its data (App Store), the owner's
+                                       refused (403). wilo/data.py delete_account
     GET  /tracker/events               server-sent events: "data: changed" whenever the user's workouts change,
                                        ": ping" every PING seconds so proxies keep it open
 
@@ -156,6 +158,22 @@ def add_tracker_routes(s):
     @s.custom_route('/shortcut/next-set', methods=['GET', 'POST'])
     async def next_set(request):
         return await shortcut(request, request.method == 'POST')
+
+    @route('/account/delete', 'POST')
+    async def delete_account(request, uid, headers):
+        """Delete the account and everything stored for it (App Store guideline 5.1.1(v)): Postgres, then
+        Firestore, then the Firebase sign-in itself. The owner's account is refused (403)."""
+        try:
+            await in_thread(wilo_data.delete_account, uid)
+            db = srv.db()
+            if db is not None:
+                await anyio.to_thread.run_sync(wilo_data.delete_account_firestore, db, uid)
+                from firebase_admin import auth as firebase_auth
+                await anyio.to_thread.run_sync(firebase_auth.delete_user, uid)
+        except PermissionError as err:
+            return JSONResponse({'error': str(err)}, status_code=403, headers=headers)
+        HUB.publish(uid)
+        return JSONResponse({'ok': True}, headers=headers)
 
     @route('/tracker/records', 'GET')
     async def records(request, uid, headers):

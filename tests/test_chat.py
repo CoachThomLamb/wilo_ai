@@ -53,16 +53,17 @@ class ChatTest(unittest.TestCase):
             f'users/{ME}/workouts/a': done('Bench press', [{'lbs': 135, 'reps': 10, 'done': True}], '2026-10-01T00:00:00Z'),
             f'users/{OTHER}/workouts/b': done('Bench press', [{'lbs': 225, 'reps': 5, 'done': True}], '2026-10-02T00:00:00Z'),
         })
-        self.saved = srv.db, firebase_admin.auth.verify_id_token, srv.AUTH, chat._client, chat.allowed_uids
+        self.saved = srv.db, firebase_admin.auth.verify_id_token, srv.AUTH, chat._client, chat.allowed_uids, chat.open_to_all
         srv.db = lambda: self.db
         firebase_admin.auth.verify_id_token = lambda tok: {'uid': TOKENS[tok]}
         srv.AUTH = True  # as hosted: outside /chat, tools would need an OAuth token
         chat.allowed_uids = lambda: {ME}
+        chat.open_to_all = lambda: False  # the invite list; test_open_to_every_account turns it on
         self.http = TestClient(srv.make_server().streamable_http_app()).__enter__()
 
     def tearDown(self):
         self.http.__exit__(None, None, None)
-        srv.db, firebase_admin.auth.verify_id_token, srv.AUTH, chat._client, chat.allowed_uids = self.saved
+        srv.db, firebase_admin.auth.verify_id_token, srv.AUTH, chat._client, chat.allowed_uids, chat.open_to_all = self.saved
 
     def claude(self, *responses):
         chat._client = FakeClaude(*responses)
@@ -270,6 +271,15 @@ class ChatTest(unittest.TestCase):
         self.claude()
         refused = self.post({'message': 'hi'}, token='other-token')  # trying to chat anyway: same words
         self.assertEqual((refused.status_code, refused.json()['error']), (403, chat.WAITLIST_REPLY))
+
+    def test_open_to_every_account(self):
+        """The default (WILO_CHAT_OPEN unset): any signed-in account chats, no invite list."""
+        chat.open_to_all = lambda: True
+        get = lambda token: self.http.get('/chat/access', headers={'Authorization': f'Bearer {token}', 'Origin': TRACKER})
+        self.assertEqual(get('other-token').json(), {'open': True})
+        self.assertEqual(get('forged').status_code, 401)
+        self.claude(message('end_turn', text('hi')))
+        self.assertEqual(self.post({'message': 'hi'}, token='other-token').status_code, 200)
 
     def test_feedback_is_saved_per_chat_for_its_owner_only(self):
         self.claude(message('end_turn', text('hi')))
