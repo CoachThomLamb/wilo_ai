@@ -3,46 +3,48 @@
 Read this before debugging or extending `wilo/` (the workout data engine, the MCP server, connector sign-in). It describes **how things work now** and what isn't obvious from the code. History lives in the PRs linked below, not here. Keep this file current when the code changes.
 
 ## What it is
-WILO's workouts live in Firestore under `users/{uid}/workouts`, one doc per workout from plan to done (#126). This package lets Claude read and write them:
+WILO's workouts and coaching profiles live in Postgres (`WILO_DATABASE_URL`, Render `wilo-db`, since 2026-12-08, #241): rows in `training.*` and `app.*` (`migrations/`). Days, events, todos and sign-in stay in Firestore. This package lets Claude read and write them:
 - **The connector (live since 2026-10-09, #31):** the server over HTTPS with OAuth sign-in at **`https://wilo-connector.onrender.com/mcp`** (Render, free tier), added in claude.ai as a custom connector. It's the **one path to the data** for every user and for Claude Code sessions too (#87).
 - **Locally (stdio):** the same server over stdio still works and the tests use it. As a Claude Code entry (`wilo` in `/mcp`) it's being removed (#87): it runs the checked-out branch with the admin key, so it can differ from what users get.
 
 ## Files
 | File | Role |
 |---|---|
-| `wilo/data.py` | **The engine.** All Firestore logic: `recent`, `get`, `summary`, `current` (short text answers, #143), `history`, `names`, `assign`, `change`, `apply_diffs`, `validate`, `diff`, `name_matches`; todos: `todos`, `add_todo`, `update_todo`, `delete_todo` (#64); days: `get_day`, `recent_days`, `update_day` (#156); events: `events`, `add_event`, `update_event`, `delete_event` (#168); coaching profile: `profile`, `update_profile` (#48). Also a CLI (`python -m wilo.data …`). Knows nothing about MCP |
+| `wilo/data.py` | **The engine.** Workouts and the profile on Postgres, the rest on Firestore: `recent`, `get`, `summary`, `current` (short text answers, #143), `history`, `names`, `assign`, `change`, `reopen`, `delete_workout`, `name_matches`; the tracker's docs and saves: `tracker_workouts`, `save_log`; todos: `todos`, `add_todo`, `update_todo`, `delete_todo` (#64); days: `get_day`, `recent_days`, `update_day` (#156); events: `events`, `add_event`, `update_event`, `delete_event` (#168); coaching profile: `profile`, `update_profile` (#48). Also a CLI (`python -m wilo.data …`). Knows nothing about MCP |
 | `wilo/mcp_server.py` | **The adapter.** 23 tools (3 coaching: method + profile, 9 workout, 4 todo, 3 day, 4 event), each a thin call into `data.py`; `current_uid()`; `make_server()`; login routes; `main()` (stdio / `--http` / `--auth`) |
 | `wilo/coach.md` | **The coaching method** for any user (principles, precedence, workflows), served by the `coaching_method` tool (#48). What's personal to a user is data: `users/{uid}/coach/profile` (sections `preferences`, `limitations`, `plan`, `notes`; free text), read and edited with `get_profile` / `update_profile` (dry run by default). coach.md is the only place with coaching instructions: the server instructions, tool descriptions and the tracker chat's ROLE only say what the tools do and point to it. claude.ai shows the model only tool descriptions, not server instructions, so the method lives behind a tool. Edit here; it deploys with the connector |
-| `wilo/tracker_api.py` | **The tracker on Postgres (#241):** `/tracker/config`, `/tracker/workouts`, `/tracker/save`, `/tracker/records`, `/tracker/events` (live updates: Postgres NOTIFY → server-sent events). Same Firebase ID token check and CORS as `/chat`; 409 unless `WILO_DATABASE_URL` is set. The tracker picks Firestore or this API in `fe/store.js` |
+| `wilo/tracker_api.py` | **The tracker's API (#241):** `/tracker/workouts`, `/tracker/save`, `/tracker/records`, `/tracker/flashback`, `/tracker/events` (live updates: Postgres NOTIFY → server-sent events). Same Firebase ID token check and CORS as `/chat`. `fe/store.js` is its client |
 | `wilo/traces.py` | A chat turn as `traces.*` rows, shared by the live chat on Postgres and the one-time loader |
 | `wilo/auth.py` | **Sign-in provider** (`WiloAuthProvider` + `Store`) behind the MCP SDK's OAuth endpoints |
 | `wilo/login.html` | Login page served at `/login`: Firebase Google sign-in (same as the tracker's `fe/auth.js`) |
-| `schema/workout.schema.json` | The workout shape (JSON Schema 2020-12). Validated on every write |
+| `migrations/` | The Postgres schema, applied in order by `wilo/pg.py`. The workout tables are `migrations/001_training.sql` |
+| `schema.sql` | The whole schema as `migrations/` builds it, in one file to read (`scripts/schema_snapshot.py`; `tests/test_schema_snapshot.py` fails when it's stale) |
 | `config/wilo.json` | Project `wilo2-1ee44`, database `wilo`, Thom's uid, key **path** (`~/wilo-claude/service-account.json`, laptop only; `GOOGLE_APPLICATION_CREDENTIALS` overrides) |
-| `pyproject.toml` | Package and dependencies (`firebase-admin`, `jsonschema`, `mcp`) |
+| `pyproject.toml` | Package and dependencies (`firebase-admin`, `mcp`, `psycopg`, `pydantic`, ...) |
 | `docs/connector-sign-in.md` | Sign-in design (#38); `docs/principles.md`: the layers |
 
 ## Rules that must hold
 - **Whose data is decided by code, never by Claude.** Every `data.py` function takes `uid` explicitly. Only two places choose it: the CLI's `main()` (config) and `current_uid()` in the server. **`uid` is never a tool argument.**
 - **`current_uid()`:** with sign-in on (`AUTH = True`), it's the access token's `subject`; no token → `PermissionError`. **Never fall back to the config uid when `AUTH` is on.** With sign-in off (stdio, plain `--http`), it's the config uid.
-- **Writes are dry runs by default.** `assign_workout` and `change_workout` (and the CLI's `assign` / `change`) write only with `write=True` / `--write`. The server instructions and tool descriptions tell Claude to show the user the dry run and write only after they approve.
+- **Writes are dry runs by default.** `assign_workout`, `change_workout`, `reopen_workout`, `delete_workout` and `update_profile` write only with `write=True`. A dry run makes the change in a transaction and rolls it back. The server instructions and tool descriptions tell Claude to show the user the dry run and write only after they approve.
 - **Bind to `127.0.0.1` only, unless hosted behind HTTPS with sign-in.** The only way to listen publicly (`0.0.0.0`) is `--public-url https://…`, which requires `--auth`.
 - **Secrets are never stored in plain text:** codes, tokens and pending sign-in IDs are stored only as sha256 hashes.
 
 ## Data model (decisions)
 Schema = what a workout means to a human, not a contract with the tracker's internals (#28 discussion):
-- **One doc per workout (#126):** `plan` (as first written, never changes), `diffs` (the coach's changes, each a list of ops), `exercises` (`apply_diffs(plan, diffs)`, written by the server with each diff), `log` (what the user did; only the tracker writes it), `status` (planned → in progress → done). The coach never touches the log and the tracker never touches the plan, so neither can overwrite the other. `logBase` = how many diffs the log has merged in.
-- `assign_workout` takes `{name, assignedFor, exercises}`. `assignedFor` = **the date the workout is for** (e.g. `"2026-10-08"`); `finishedAt` is set by the tracker's Finish. `change_workout` adds one diff: ops `add`, `remove`, `replace`, `move`, `set`, `workout`. Reads (`recent_workouts`, `get_workout`) return a trimmed view (the plan as it is now plus the log, no diffs); `get_workout(doc_id)` returns the whole doc.
-- Exercise requires `name`, `sets`. Names are **free text**: no exercise catalog. Each exercise has a stable `exId` (`x1`, `x2`, … from the server; `u-…` for one added in the tracker) that diffs and the tracker's merge match on. Order = array order. Optional: `timed` (true → `reps` are seconds), `cue` (coach), `note` (Thom), `custom_name` (one free-text column per set: `Risers`, `Side` R/L, `Direction`, `Assistance`).
-- Set requires `reps`, `done`. `lbs` and `reps` may be `""` (not set yet; blank doesn't mean bodyweight).
-- Extra fields are allowed (the tracker writes `instanceId`, `exId`, `swapped`, …).
-- **Short answers (#143):** `training_summary` (recent training, one line per workout) and `current_workout` (the workout the user is on, one line per exercise with its `exId`) return text built in Python, not JSON: JSON repeats `lbs`/`reps`/`done` on every set, and every result is resent on each later call of a chat. Plan and log are matched by `exId` (the log's order isn't the plan's), the plan's `timed` wins (#85), and blank or 0 weights are left out.
+- **Rows, not docs (#241, `migrations/001_training.sql`):** `training.workouts` → `workout_exercises` → `sets`. A set holds the plan (`planned_lbs`, `planned_reps`, `planned_seconds`, `planned_tags`) and what was done (`lbs`, `reps`, `seconds`, `tags`, `done`) side by side. The coach writes the plan's columns, the tracker what was done, so neither can overwrite the other. Nothing that holds training is deleted: a removed exercise stays with status `removed`. Every write goes through `wilo/training.py write()`, one `training.edits` line per changed field.
+- **The coach's tools take the columns they write.** `assign_workout(date, name, exercises: [{name, cue?, timed?, rest_seconds?, tag_keys?, sets: [{lbs?, reps?, seconds?, tags?}]}])` adds the rows in one transaction. `change_workout(workout_id, ops, name?, date?)` applies ops to the plan's exercises by their row ids: `add` (exercise, position?), `remove` (exercise_id), `move` (exercise_id, position), `set` (exercise_id and any of the exercise's columns, `sets` = its new planned sets). The tools' MCP parameter schemas (pydantic TypedDicts in `wilo/mcp_server.py`, also served by `workout_schema`) check the shapes; Postgres' constraints check the rest (e.g. `rest_seconds >= 0`). There is no JSON Schema file and no diffs doc.
+- **Reads return the rows**, trimmed: `get_workout(workout_id)` is the workout with every exercise (`status` when not active, `origin: user` for one added in the tracker) and every set's planned and logged columns; `recent_workouts` lists up to 7 the same way (a done workout's sets without the plan); `exercise_history` gives one entry per time an exercise was done, with its logged sets.
+- Names are **free text**: no exercise catalog yet (`training.lifts` is for later). `timed` → the sets are seconds. `tag_keys` = one free-text column per set the tracker shows (`Side` L/R, `Risers`, ...); a set's value for it is in `tags`.
+- **The tracker** keeps its own doc shape (`tracker_workouts`, built from the same rows): workouts by `doc_id`, exercises by `ex_key` (its `exId`: `x1`, `x2`, … for the plan's, `u-…` for the user's own). `changes` = how many `change_workout`s the plan has had; `logBase` = how many its log has merged in.
+- **Short answers (#143):** `training_summary` (recent training, one line per workout) and `current_workout` (the workout the user is on, one line per exercise with its id) return text built in Python, not JSON: JSON repeats `lbs`/`reps`/`done` on every set, and every result is resent on each later call of a chat. Plan and log are matched by `exId` (the log's order isn't the plan's), the plan's `timed` wins (#85), and blank or 0 weights are left out.
 - `history` matches names **loosely but only cosmetically** (case, spacing, punctuation, plurals, word order). Synonyms (`crane-plane` vs `Basic cranes`) are for Claude to judge using `exercise_names`.
 
 ## Run it
 ```bash
 .venv/bin/pip install -e .                                   # once; editable install
-.venv/bin/python -m unittest discover tests -v               # 88 tests, no Firestore
+WILO_TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:55432/postgres \
+  .venv/bin/python -m unittest discover -s tests              # a throwaway Postgres: see tests/pg_testdb.py
 .venv/bin/python -m wilo.data history bench                  # CLI (real data, read-only)
 .venv/bin/python -m wilo.mcp_server                           # stdio (tests; no longer a Claude Code entry, #87)
 .venv/bin/python -m wilo.mcp_server --http [--port N]         # HTTP, no sign-in (localhost)

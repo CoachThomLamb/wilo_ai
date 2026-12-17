@@ -1,4 +1,5 @@
-"""Tests for wilo/mcp_server.py: the tools as Claude calls them, through the MCP layer. No Firestore: a fake db.
+"""Tests for wilo/mcp_server.py: the tools as Claude calls them, through the MCP layer. Workouts and the profile on a
+throwaway Postgres (see tests/pg_testdb.py); todos, days and events on a fake Firestore.
 
     .venv/bin/python -m unittest discover tests
 """
@@ -8,6 +9,7 @@ import json
 import unittest
 
 from mcp.server.mcpserver.exceptions import ToolError
+from pg_testdb import DatabaseTestCase
 from test_wilo_data import FakeDB, MINIMAL, done
 
 from wilo import mcp_server as srv
@@ -28,18 +30,21 @@ def call(tool, **args):
     return getattr(res, 'structured_content', None) or json.loads(res.content[0].text)
 
 
-class ServerTest(unittest.TestCase):
+class ServerTest(DatabaseTestCase):
     def setUp(self):
-        self.db = FakeDB({
-            f'users/{ME}/workouts/a': done('Bench press', [{'lbs': 135, 'reps': 10, 'done': True}], '2026-10-01T00:00:00Z'),
-            f'users/{OTHER}/workouts/b': done('Bench press', [{'lbs': 225, 'reps': 5, 'done': True}], '2026-10-02T00:00:00Z'),
-        })
+        super().setUp()
+        self.seed({(ME, 'a'): done('Bench press', [{'lbs': 135, 'reps': 10, 'done': True}], '2026-10-01T00:00:00Z'),
+                   (OTHER, 'b'): done('Bench press', [{'lbs': 225, 'reps': 5, 'done': True}], '2026-10-02T00:00:00Z')})
+        self.db = FakeDB()
         self.uid = ME
-        self._saved = srv.db, srv.current_uid
-        srv.db, srv.current_uid = (lambda: self.db), (lambda: self.uid)
+        self._saved = srv.db, srv.store, srv.current_uid
+        srv.db, srv.store, srv.current_uid = (lambda: self.db), (lambda: self.conn), (lambda: self.uid)
 
     def tearDown(self):
-        srv.db, srv.current_uid = self._saved
+        srv.db, srv.store, srv.current_uid = self._saved
+
+    def workouts(self):
+        return self.conn.execute('SELECT uid, doc_id, name FROM training.workouts ORDER BY id').fetchall()
 
     def test_tools_listed_and_none_take_a_uid(self):
         tools = asyncio.run(srv.server.list_tools())
@@ -49,8 +54,8 @@ class ServerTest(unittest.TestCase):
             with self.subTest(t.name):
                 self.assertNotIn('uid', json.dumps(schema).lower())
 
-    def test_schema_tool_returns_the_schema_file(self):
-        self.assertEqual(call('workout_schema')['title'], 'WILO workout')
+    def test_schema_tool_returns_the_shapes_the_write_tools_take(self):
+        self.assertEqual(sorted(call('workout_schema')), ['exercise', 'op'])
 
     def test_coaching_method_returns_the_method_file(self):
         self.assertEqual(call('coaching_method')['method'], (srv.HERE / 'coach.md').read_text())
@@ -81,46 +86,47 @@ class ServerTest(unittest.TestCase):
             srv._today = saved
 
     def test_get_workout_found_and_not_found(self):
-        self.assertEqual(call('get_workout', doc_id='a')['docId'], 'a')
-        self.assertFalse(call('get_workout', doc_id='b')['ok'])  # b is OTHER's
+        a, b = (self.conn.execute('SELECT id FROM training.workouts WHERE doc_id = %s', [k]).fetchone()[0] for k in 'ab')
+        self.assertEqual(call('get_workout', workout_id=a)['id'], a)
+        self.assertFalse(call('get_workout', workout_id=b)['ok'])  # b is OTHER's
 
     def test_recent_workouts_by_status(self):
-        self.assertEqual([w['docId'] for w in call('recent_workouts', status='done')['workouts']], ['a'])
+        self.assertEqual([w['exercises'][0]['name'] for w in call('recent_workouts', status='done')['workouts']],
+                         ['Bench press'])
         self.assertEqual(call('recent_workouts', status='planned')['workouts'], [])
 
     def test_assign_is_a_dry_run_by_default(self):
-        before = dict(self.db.store)
-        out = call('assign_workout', workout=MINIMAL)
+        before = self.workouts()
+        out = call('assign_workout', **MINIMAL)
         self.assertTrue(out['ok'] and out['dryRun'])
-        self.assertEqual(self.db.store, before)
+        self.assertEqual(self.workouts(), before)
 
     def test_assign_write_lands_under_current_user(self):
         self.uid = OTHER
-        before = set(self.db.store)
-        self.assertTrue(call('assign_workout', workout=MINIMAL, write=True)['ok'])
-        written = [k for k in self.db.store if k not in before]
-        self.assertEqual(len(written), 1)
-        self.assertTrue(written[0].startswith(f'users/{OTHER}/workouts/'))
+        before = self.workouts()
+        out = call('assign_workout', **MINIMAL, write=True)
+        self.assertTrue(out['ok'])
+        self.assertEqual([w[0] for w in self.workouts()], [w[0] for w in before] + [OTHER])
+        self.assertEqual(self.conn.execute('SELECT uid FROM training.workouts WHERE id = %s', [out['id']]).fetchone()[0], OTHER)
 
     def test_assign_rejects_invalid_workout(self):
-        out = call('assign_workout', workout={'name': 'x', 'exercises': [{'sets': []}]}, write=True)
-        self.assertFalse(out['ok'])
-        self.assertTrue(any('name' in e for e in out['errors']))
+        with self.assertRaisesRegex(ToolError, 'name'):
+            asyncio.run(srv.server.call_tool('assign_workout', {**MINIMAL, 'exercises': [{'sets': []}], 'write': True}))
 
     def test_change_is_a_dry_run_by_default_then_writes(self):
-        path = call('assign_workout', workout=MINIMAL, write=True)['path']
-        doc_id = path.rsplit('/', 1)[1]
-        ops = [{'op': 'set', 'exId': 'x1', 'fields': {'name': 'front squat'}}]
-        out = call('change_workout', doc_id=doc_id, ops=ops)
+        w = call('assign_workout', **MINIMAL, write=True)
+        ex = w['exercises'][0]['id']
+        name = lambda: call('get_workout', workout_id=w['id'])['exercises'][0]['name']
+        ops = [{'op': 'set', 'exercise_id': ex, 'name': 'front squat'}]
+        out = call('change_workout', workout_id=w['id'], ops=ops)
         self.assertTrue(out['ok'] and out['dryRun'])
-        self.assertEqual(out['exercises'], [{'exId': 'x1', 'name': 'front squat', 'sets': 1}])
-        self.assertEqual(self.db.store[path]['exercises'][0]['name'], 'squats')
-        self.assertTrue(call('change_workout', doc_id=doc_id, ops=ops, write=True)['ok'])
-        self.assertEqual(self.db.store[path]['exercises'][0]['name'], 'front squat')
+        self.assertEqual(out['exercises'], [{'id': ex, 'name': 'front squat', 'sets': 1}])
+        self.assertEqual(name(), 'squats')
+        self.assertTrue(call('change_workout', workout_id=w['id'], ops=ops, write=True)['ok'])
+        self.assertEqual(name(), 'front squat')
 
     def test_recent_workouts_is_capped_at_7(self):
-        for i in range(10):
-            self.db.store[f'users/{ME}/workouts/d{i}'] = done('x', [], f'2026-10-1{i}T00:00:00Z')
+        self.seed({(ME, f'd{i}'): done('x', [{'reps': 1, 'done': True}], f'2026-10-1{i}T00:00:00Z') for i in range(10)})
         self.assertEqual(len(call('recent_workouts', status='done', limit=12)['workouts']), 7)
 
     def test_bad_status_is_rejected_by_mcp(self):
@@ -161,11 +167,10 @@ class ServerTest(unittest.TestCase):
         self.assertTrue(call('delete_event', doc_id=eid)['ok'])
 
     def test_profile_is_a_dry_run_by_default_and_per_user(self):
-        path = f'users/{ME}/coach/profile'
         self.assertFalse(call('get_profile')['exists'])
         dry = call('update_profile', preferences='- no cues')
         self.assertTrue(dry['dryRun'])
-        self.assertNotIn(path, self.db.store)
+        self.assertFalse(call('get_profile')['exists'])
         call('update_profile', preferences='- no cues', write=True)
         self.assertEqual(call('get_profile')['profile']['preferences'], '- no cues')
         self.uid = OTHER

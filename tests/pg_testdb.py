@@ -30,3 +30,9 @@ class DatabaseTestCase(unittest.TestCase):
         tables = [f'"{s}"."{t}"' for s, t in self.conn.execute(
             'SELECT schemaname, tablename FROM pg_tables WHERE schemaname = ANY(%s)', [list(SCHEMAS)])]
         self.conn.execute('TRUNCATE ' + ', '.join(tables) + ' RESTART IDENTITY CASCADE')
+
+    def seed(self, docs):
+        """Replace every workout with docs: {(uid, doc_id): a doc in the tracker's shape}, loaded as rows the way
+        wilo/training_load.py loaded Firestore's."""
+        from wilo import training_load
+        training_load.load(self.conn, [(u, k, d) for (u, k), d in docs.items()], lambda _: None)

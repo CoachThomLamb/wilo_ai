@@ -5,9 +5,8 @@
   - Sign-in required (Google, via auth.js). Signed out, a gate covers the
     app. All data is users/{uid}/...; no top-level collections (#15).
   - Storage (#241): every workout read and write goes through store.js
-    (window.__store): Firestore, or Postgres through the connector's
-    /tracker API once the server says so. Same docs either way; "Firestore"
-    below means whichever is on.
+    (window.__store): Postgres, through the connector's /tracker API.
+    "The server" below means that.
   - Boot: restores the draft; once signed in, a listener on
     users/{uid}/workouts (#126) loads the next workout: the earliest by
     assignedFor that isn't done, unless a draft is in progress.
@@ -28,7 +27,7 @@
     (at the end of the workout) opens a summary card (#237): sets, volume,
     time, new PRs (#236), a rating; Done saves the log to the workout doc,
     users/{uid}/workouts/{id}, with status "done"; "Saved ✓" only after
-    Firestore confirms, else "Save failed — retry". Keep going saves nothing.
+    the server confirms, else "Save failed — retry". Keep going saves nothing.
     Tapping Done ✓ puts a finished workout back in progress. At startup, a
     workout left in progress on an earlier day is saved as done. Only the log, logBase,
     status and timestamps are written: the plan is the coach's (#126).
@@ -53,7 +52,7 @@
 <head>
 <script type="module">
   import "./firebase.js";   // the app, the wilo database and sign-in (fe/firebase.js)
-  import "./store.js";      // window.__store: workouts in Firestore, or Postgres via the server's API (#241)
+  import "./store.js";      // window.__store: workouts in Postgres, via the server's API (#241)
 </script>
 <link rel="manifest" href="/manifest.json">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -426,8 +425,8 @@
     };
   }
 
-  // How many times the coach has changed the plan: Firestore keeps the diffs, Postgres counts them (#241).
-  const planVersion = w => w.diffs ? w.diffs.length : (w.changes || 0);
+  // How many times the coach has changed the plan, counted by the server from its edits log (#241).
+  const planVersion = w => w.changes || 0;
 
   // w: a doc from users/{uid}/workouts, plus its docId (#126).
   function loadWorkout(w) {
@@ -841,7 +840,7 @@
     try {
       localStorage.setItem(KEY, JSON.stringify({ savedAt: Date.now(), state }));
       if (Date.now() < noteUntil) return;   // don't stomp a visible message
-      // "Draft", not "Saved": this is only this phone's browser, not Firestore.
+      // "Draft", not "Saved": this is only this phone's browser, not the server.
       const t = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
       savedEl.textContent = 'Draft saved ' + t;
       savedEl.classList.remove('ok', 'err');
@@ -883,11 +882,11 @@
 
   // ---- personal records (#236) --------------------------------------
   // A set is a PR unless an earlier set of the same exercise was at least as heavy AND at least as many reps
-  // (Thom's rule: best 20x10, then 20x11 and 25x10 are PRs, 20x9 isn't). users/{uid}/coach/records keeps, per
-  // exercise, only the sets nothing beats: one read and one write on Finish. Left and right are tracked separately
+  // (Thom's rule: best 20x10, then 20x11 and 25x10 are PRs, 20x9 isn't). The server works out, per exercise, the
+  // sets nothing beats from every other workout; Finish folds this one in. Left and right are tracked separately
   // (a custom value of l / left / r / right); other custom values are ignored. A weighted set of over 100 reps is
   // a typo ("45x703") and skipped. First time doing an exercise: records it, no PR.
-  // Same rule as wilo/data.py merge_records (which backfills the doc from history).
+  // Same rule as wilo/data.py merge_records.
   function recordKey(name, custom) {
     const norm = s => String(s == null ? '' : s).trim().toLowerCase().replace(/\s+/g, ' ');
     return norm(name) + '|' + norm(custom);
@@ -924,16 +923,11 @@
     }
     return { records: out, prs };
   }
-  // After a confirmed Finish: fold this workout into the records and return its PRs. Quiet on failure.
-  // The records doc ({} if none yet) and saving it back. Both quiet on failure: records never block a save.
-  // On Postgres (#241) the records are worked out from the sets, leaving out the workout on screen, and saving is a no-op.
+  // The records ({} if none yet), worked out by the server from the sets, leaving out the workout on screen
+  // (#241). Quiet on failure: records never block a save.
   async function loadRecords() {
     try { return await window.__store.records(state.docId); }
     catch (err) { console.warn('records', err); return null; }
-  }
-  async function saveRecords(records) {
-    try { await window.__store.saveRecords(records); }
-    catch (err) { console.warn('records', err); }
   }
   const prLine = p => `🏆 ${p.name}${p.custom ? ' (' + p.custom + ')' : ''}: ` +
     (p.timed ? `${p.lbs ? p.lbs + ' lbs × ' : ''}${p.reps}s` : p.lbs ? `${p.lbs} × ${p.reps}` : `${p.reps} reps`);
@@ -963,7 +957,7 @@
     return `${pad(stamp.getDate())}-${month}-${pad(stamp.getHours())}:${pad(stamp.getMinutes())}-${nameSlug}-${rand}`;
   }
 
-  // Saves the log to the workout doc and resolves only once Firestore confirms.
+  // Saves the log to the workout and resolves only once the server confirms.
   // Only the log, status and timestamps: the plan is the coach's. A workout
   // logged with no plan gets its doc on the first save; the id is kept in state
   // (and the draft), so a retry or a second Finish never duplicates it.
@@ -990,7 +984,7 @@
     }
     if (create) {
       const base = { id: state.workoutId || 'log_' + stamp.getTime(), name: state.workoutName || 'Workout',
-        assignedFor: iso, createdAt: iso, plan: [], diffs: [], exercises: [] };
+        assignedFor: iso };
       await window.__store.create(state.docId, { ...base, ...fields });
     }
     return state.docId;
@@ -1095,7 +1089,7 @@
   // Finish opens the card; on a finished workout the button (Done ✓) reopens it instead.
   document.getElementById('finish').addEventListener('click', () => { if (state.finished) reopen(); else openCard(); });
 
-  // "Saved ✓" only after Firestore confirms. On failure the draft stays in
+  // "Saved ✓" only after the server confirms. On failure the draft stays in
   // this browser, so tapping Done again retries (same doc id).
   document.getElementById('doneBtn').addEventListener('click', async () => {
     persist();
@@ -1116,13 +1110,11 @@
       else note('Save failed (' + (err.code || err.message || err) + ') — tap Done to retry', 'err');
       return;
     }
-    const records = card.records || await loadRecords();
-    if (records) await saveRecords(mergeRecords(records, buildLog()).records);
     if (card.rating) window.__store.save(state.docId, { rating: card.rating })
       .catch(err => console.warn('rating', err));
   });
 
-  // Reopen: back to in progress, so Finish (and the card) works again. Records are idempotent.
+  // Reopen: back to in progress, so Finish (and the card) works again.
   async function reopen() {
     state.finished = false;
     persist();
@@ -1131,22 +1123,19 @@
     catch (err) { note('Reopen failed (' + (err.code || err.message || err) + ')', 'err'); }
   }
 
-  // Auto-close (#237): a workout left in progress on an earlier day is finished as it was, once, at startup,
-  // and its sets go into the records. No server job.
+  // Auto-close (#237): a workout left in progress on an earlier day is finished as it was, once, at startup.
+  // No server job.
   async function closeStale(workouts) {
     const today = dayOf(new Date().toISOString());
     const stale = workouts.filter(w => w.doc.status === 'in progress' && dayOf(w.doc.updatedAt || w.doc.assignedFor) < today
       && (w.doc.log || []).some(x => (x.sets || []).some(s => s.done)));
     if (!stale.length) return;
-    let records = await loadRecords();
     for (const w of stale) {
       const at = w.doc.updatedAt || new Date().toISOString();
       try { await window.__store.save(w.docId, { status: 'done', finishedAt: at }); }
       catch (err) { console.warn('auto-close', err); continue; }
-      if (records) records = mergeRecords(records, w.doc.log).records;
       if (w.docId === state.docId) { state.finished = true; state.finishedAt = at; persist(); }
     }
-    if (records) await saveRecords(records);
     note(stale.length === 1 ? 'Your last workout was saved as done' : `${stale.length} unfinished workouts were saved as done`, 'ok');
   }
 

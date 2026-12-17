@@ -1,4 +1,5 @@
-"""Tests for wilo/media.py (#152): who may upload and see exercise videos. Fake db, fake S3 (no network, no keys).
+"""Tests for wilo/media.py (#152): who may upload and see exercise videos. A throwaway Postgres for the demos (see
+tests/pg_testdb.py), fake S3 (no network, no keys).
 
     .venv/bin/python -m unittest discover tests
 """
@@ -7,8 +8,8 @@ import os
 import unittest
 
 import firebase_admin.auth
+from pg_testdb import DatabaseTestCase
 from starlette.testclient import TestClient
-from test_wilo_data import FakeDB
 
 from wilo import chat, media
 from wilo import mcp_server as srv
@@ -35,12 +36,13 @@ class FakeS3:
         self.objects.pop(Key, None)
 
 
-class MediaTest(unittest.TestCase):
+class MediaTest(DatabaseTestCase):
     def setUp(self):
-        self.db = FakeDB()
+        super().setUp()
         self.s3 = FakeS3()
-        self.saved = srv.db, firebase_admin.auth.verify_id_token, chat.allowed_uids, media._s3, dict(os.environ)
-        srv.db = lambda: self.db
+        self.saved = (srv.db, srv.store, firebase_admin.auth.verify_id_token, chat.allowed_uids, media._s3,
+                      dict(os.environ))
+        srv.db, srv.store = (lambda: None), (lambda: self.conn)  # db(): only the Firebase app for the token check
         firebase_admin.auth.verify_id_token = lambda tok: {'uid': TOKENS[tok]}
         chat.allowed_uids = lambda: {CLIENT}
         media._s3 = self.s3
@@ -49,7 +51,7 @@ class MediaTest(unittest.TestCase):
 
     def tearDown(self):
         self.http.__exit__(None, None, None)
-        srv.db, firebase_admin.auth.verify_id_token, chat.allowed_uids, media._s3, env = self.saved
+        srv.db, srv.store, firebase_admin.auth.verify_id_token, chat.allowed_uids, media._s3, env = self.saved
         os.environ.clear()
         os.environ.update(env)
 
@@ -78,6 +80,8 @@ class MediaTest(unittest.TestCase):
         self.assertTrue(key.startswith('demos/goblet-squat/') and key.endswith('.mov'), key)
         self.uploaded(key, 'video/quicktime')
         self.assertEqual(self.post('/media/done', {'key': key, 'exercise': 'Goblet Squat'}, token='coach').status_code, 200)
+        self.assertEqual(self.conn.execute('SELECT slug, name, key, type, uploaded_by FROM app.exercise_media').fetchall(),
+                         [('goblet-squat', 'Goblet Squat', key, 'video', COACH)])
         # Every client sees it, under any spelling of the name.
         demos = self.post('/media/urls', {'demos': ['goblet  squat', 'Leg Extension']}).json()['demos']
         self.assertEqual(list(demos), ['goblet  squat'])
