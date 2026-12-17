@@ -1,6 +1,6 @@
-"""Tests for wilo/data.py that need no database: the workout schema, views and name matching, the records rule, and
-todos, days and events (still on Firestore: they get a fake db). The workout and profile functions run on Postgres:
-tests/test_data_pg.py.
+"""Tests for wilo/data.py that need no database: name matching, the records rule, and todos, days and events (still
+on Firestore: they get a fake db). Workouts and the profile run on Postgres: tests/test_data_pg.py. The shared
+workouts and helpers for those tests are here.
 
     .venv/bin/python -m unittest discover tests
 """
@@ -8,20 +8,23 @@ tests/test_data_pg.py.
 import json
 import unittest
 from pathlib import Path
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
 
 from wilo import data as wilo_data
 
 NOW = datetime(2026, 10, 6, 11, 11, 56, 820000, tzinfo=timezone.utc)
 
-MINIMAL = {'id': 'w1', 'name': 'legs', 'exercises': [
-    {'name': 'squats', 'sets': [{'reps': 8, 'done': False}]}]}
+# Workouts as assign_workout takes them.
+MINIMAL = {'date': '2026-10-06', 'name': 'legs', 'exercises': [{'name': 'squats', 'sets': [{'reps': 8}]}]}
+LEGS = {'date': '2026-10-08', 'name': 'legs', 'exercises': [
+    {'name': 'squat', 'cue': 'deep', 'sets': [{'lbs': 135, 'reps': 5}] * 3},
+    {'name': 'leg curl', 'sets': [{'lbs': 50, 'reps': 10}] * 2},
+    {'name': 'calf raise', 'sets': [{'reps': 15}] * 2}]}
 
-# An exercise list the tracker writes as its log, extra fields included.
-TRACKER = {'id': 'prog_1', 'name': 'legs-oct-6', 'finishedAt': '2026-10-06T13:16:29.498Z', 'exercises': [
-    {'instanceId': 'ex1', 'exId': 'step-up', 'name': 'step up', 'timed': False, 'cue': '', 'note': 'felt good',
-     'custom_name': 'Risers', 'fallback': None, 'swapped': False,
-     'sets': [{'lbs': '', 'reps': 8, 'done': True, 'custom': '3'}, {'lbs': 30, 'reps': 6, 'done': False, 'custom': '4'}]}]}
+
+def assign(conn, uid, w, write=True, now=NOW):
+    """wilo_data.assign with a workout as above."""
+    return wilo_data.assign(conn, uid, w['date'], w['name'], w['exercises'], write, now)
 
 
 class Snap:
@@ -80,68 +83,15 @@ OTHER = 'someone-else'
 
 
 def done(name, sets, finished):
-    """A finished workout logged with no plan: what history and names read."""
+    """A finished workout logged with no plan, in the tracker's shape (tests/pg_testdb.py seed() loads it as rows)."""
     return {'id': finished, 'name': 'w', 'status': 'done', 'finishedAt': finished, 'plan': [], 'diffs': [],
             'exercises': [], 'log': [{'exId': 'u-1', 'name': name, 'sets': sets}]}
 
 
-class SchemaTest(unittest.TestCase):
-    def test_accepts_planned_workout_and_a_stored_doc_with_a_tracker_log(self):
-        self.assertEqual(wilo_data.validate(MINIMAL, 'plannedWorkout'), [])
-        doc = {'id': 'w1', 'name': 'legs', 'status': 'in progress', 'plan': [], 'diffs': [], 'exercises': [],
-               'log': TRACKER['exercises']}
-        self.assertEqual(wilo_data.validate(doc), [])
-
-    def test_accepts_blank_lbs_and_reps(self):
-        doc = {**MINIMAL, 'exercises': [{'name': 'x', 'sets': [{'lbs': '', 'reps': '', 'done': False}]}]}
-        self.assertEqual(wilo_data.validate(doc, 'plannedWorkout'), [])
-
-    def test_rejects_broken_workouts(self):
-        broken = {
-            'missing exercise name': {**MINIMAL, 'exercises': [{'sets': []}]},
-            'set without reps': {**MINIMAL, 'exercises': [{'name': 'x', 'sets': [{'done': False}]}]},
-            'text weight': {**MINIMAL, 'exercises': [{'name': 'x', 'sets': [{'lbs': 'heavy', 'reps': 8, 'done': False}]}]},
-            'negative reps': {**MINIMAL, 'exercises': [{'name': 'x', 'sets': [{'reps': -5, 'done': False}]}]},
-            'done not boolean': {**MINIMAL, 'exercises': [{'name': 'x', 'sets': [{'reps': 8, 'done': 'yes'}]}]},
-            'old nested shape': {'id': 'p', 'name': 'old', 'sessions': [{'blocks': []}]},
-        }
-        for label, doc in broken.items():
-            with self.subTest(label):
-                self.assertNotEqual(wilo_data.validate(doc, 'plannedWorkout'), [])
-
-    def test_rejects_bad_ops(self):
-        for op in [{'op': 'explode'}, {'op': 'remove'}, {'op': 'set', 'exId': 'x1', 'fields': {'log': []}},
-                   {'op': 'move', 'exId': 'x1', 'to': -1}]:
-            with self.subTest(op=op):
-                self.assertNotEqual(wilo_data.validate(op, 'op'), [])
-
 class DocIdTest(unittest.TestCase):
     def test_doc_id_is_tracker_style(self):
-        self.assertRegex(wilo_data.doc_id({'name': 'Pull Press'}, NOW), r'^\d{2}-[a-z]{3}-\d{2}:\d{2}-pull-$')
+        self.assertRegex(wilo_data.doc_id('Pull Press', NOW), r'^\d{2}-[a-z]{3}-\d{2}:\d{2}-pull-$')
 
-LEGS = {'name': 'legs', 'assignedFor': '2026-10-08', 'exercises': [
-    {'name': 'squat', 'cue': 'deep', 'sets': [{'lbs': 135, 'reps': 5, 'done': False}] * 3},
-    {'name': 'leg curl', 'sets': [{'lbs': 50, 'reps': 10, 'done': False}] * 2},
-    {'name': 'calf raise', 'sets': [{'reps': 15, 'done': False}] * 2}]}
-
-
-
-class ViewTest(unittest.TestCase):
-    """What the coach reads in a list (#143: every result is resent on each later call of a chat)."""
-
-    def test_a_list_row_is_trimmed_and_keeps_exid_and_zero(self):
-        w = {'name': 'a', 'status': 'planned', 'assignedFor': '2026-11-05', 'log': [], 'changes': 1,
-             'exercises': [{'exId': 'x1', 'name': 'squat', 'cue': 'brace', 'instanceId': None,
-                            'sets': [{'reps': 5, 'lbs': 0, 'done': False}]}]}
-        row = wilo_data.view({'docId': 'a', **w})
-        self.assertEqual(row, {'docId': 'a', 'name': 'a', 'status': 'planned', 'assignedFor': '2026-11-05', 'date': '2026-11-05',
-                               'exercises': [{'exId': 'x1', 'name': 'squat', 'cue': 'brace', 'sets': [{'reps': 5, 'lbs': 0}]}],
-                               'changes': 1})
-
-    def test_a_done_row_has_the_log_but_not_the_plan(self):
-        row = wilo_data.view({'docId': 'd', **done('bench', [{'reps': 5, 'lbs': 135, 'done': True}], '2026-11-01T00:00:00Z')})
-        self.assertNotIn('exercises', row)
-        self.assertEqual(row['log'], [{'exId': 'u-1', 'name': 'bench', 'sets': [{'reps': 5, 'lbs': 135, 'done': True}]}])
 
 class MatchTest(unittest.TestCase):
     def test_cosmetic_differences_match(self):

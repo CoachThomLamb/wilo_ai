@@ -1,15 +1,15 @@
 [project]
 name = "wilo"
 version = "0.1.0"
-description = "WILO: workout data in Firestore, exposed to Claude as an MCP server."
+description = "WILO: workout data in Postgres, exposed to Claude as an MCP server."
 requires-python = ">=3.12"
 dependencies = [
     "anthropic",
     "boto3",
     "firebase-admin",
-    "jsonschema",
     "mcp",
-    "psycopg[binary]",  # Postgres (#241): used only when WILO_DATABASE_URL is set
+    "psycopg[binary]",  # Postgres (#241): workouts, the profile, the chat
+    "pydantic",  # the tools' parameter shapes (comes with mcp)
 ]
 
 [project.optional-dependencies]

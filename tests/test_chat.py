@@ -55,6 +55,7 @@ class ChatTest(DatabaseTestCase):
                    (OTHER, 'b'): done('Bench press', [{'lbs': 225, 'reps': 5, 'done': True}], '2026-10-02T00:00:00Z')})
         self.saved = srv.db, srv.store, firebase_admin.auth.verify_id_token, srv.AUTH, chat._client, chat.allowed_uids
         srv.db, srv.store = (lambda: None), (lambda: self.conn)  # db(): only the Firebase app for the token check
+        self.a = self.conn.execute("SELECT id FROM training.workouts WHERE doc_id = 'a'").fetchone()[0]
         firebase_admin.auth.verify_id_token = lambda tok: {'uid': TOKENS[tok]}
         srv.AUTH = True  # as hosted: outside /chat, tools would need an OAuth token
         chat.allowed_uids = lambda: {ME}
@@ -98,17 +99,22 @@ class ChatTest(DatabaseTestCase):
 
     def test_the_workout_on_screen_goes_before_the_message(self):
         fake = self.claude(message('end_turn', text('Go.')))
-        screen = {'docId': 'legs-1', 'name': 'Legs', 'finished': False, 'exercises': 4, 'sets': 12, 'done': 4,
+        screen = {'docId': 'a', 'name': 'Legs', 'finished': False, 'exercises': 4, 'sets': 12, 'done': 4,
                   'at': {'index': 2, 'name': 'Back Squat', 'set': 2, 'sets': 3}}
         self.post({'message': 'too heavy?', 'screen': screen})
         self.assertEqual(fake.requests[0]['messages'][0]['content'],
-                         '[Tracker app, not typed by the user: workout "Legs" (docId legs-1); next up: exercise 2 of 4, '
+                         f'[Tracker app, not typed by the user: workout "Legs" (workout {self.a}); next up: exercise 2 of 4, '
                          'Back Squat, set 2 of 3; 4 of 12 sets done]\ntoo heavy?')
 
     def test_screen_line(self):
         done = {'docId': 'd', 'name': 'Push\nDay', 'finished': True, 'exercises': 3, 'sets': 9, 'done': 9, 'at': None}
-        self.assertEqual(chat.screen_line(done),
-                         '[Tracker app, not typed by the user: workout "Push Day" (docId d); finished; 9 of 9 sets done]')
+        self.assertEqual(chat.screen_line(done, 12),
+                         '[Tracker app, not typed by the user: workout "Push Day" (workout 12); finished; 9 of 9 sets done]')
+        self.assertIn('(not saved yet)', chat.screen_line(done))  # logged with no plan, before its first save
+        # The tracker knows a workout by its docId; the coach's tools by its id, and only the user's own.
+        self.assertEqual(chat.screen_workout(self.conn, ME, {'docId': 'a'}), self.a)
+        self.assertIsNone(chat.screen_workout(self.conn, ME, {'docId': 'b'}))
+        self.assertIsNone(chat.screen_workout(self.conn, ME, 'x'))
         # No workout, or junk: no line, and the message still goes through.
         for junk in (None, {}, 'x', {'docId': 'd'}, {**done, 'sets': 'many'}, {**done, 'finished': False, 'at': {'index': 1}}):
             self.assertEqual(chat.screen_line(junk), '', junk)
@@ -138,7 +144,7 @@ class ChatTest(DatabaseTestCase):
         self.assertEqual(self.post({'message': 'move legs'}).json()['reply'], 'Moved legs to Sunday.')
 
     def test_writes_stay_dry_runs_unless_claude_passes_write(self):
-        self.claude(message('tool_use', tool_use('assign_workout', {'workout': MINIMAL})), message('end_turn', text('Plan ready.')))
+        self.claude(message('tool_use', tool_use('assign_workout', MINIMAL)), message('end_turn', text('Plan ready.')))
         count = lambda: self.rows('SELECT count(*) FROM training.edits')
         before = count()
         self.post({'message': 'plan legs'})

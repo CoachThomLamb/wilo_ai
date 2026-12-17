@@ -12,7 +12,8 @@ Over HTTP (local test of the remote transport; localhost only):
 Same config and key as the script (config/wilo.json; GOOGLE_APPLICATION_CREDENTIALS overrides). Workouts, the
 profile, the chat's records (wilo/chat.py) and the tracker's workouts (/tracker, wilo/tracker_api.py) live in the
 Postgres at WILO_DATABASE_URL (#241, store()); days, events, todos and sign-in in Firestore (db()).
-Workout and profile writes (assign_workout, change_workout, reopen_workout, update_profile) are dry runs unless write=True.
+Workout and profile writes (assign_workout, change_workout, reopen_workout, delete_workout, update_profile) are dry runs
+unless write=True.
 Todo, day and event writes save immediately.
 """
 
@@ -22,13 +23,15 @@ import re
 import sys
 import threading
 from contextvars import ContextVar
+from datetime import date as datetime_date
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 from zoneinfo import ZoneInfo
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.mcpserver import MCPServer
+from pydantic import Field
 
 from wilo import data as wilo_data
 
@@ -106,25 +109,90 @@ def update_profile(preferences: str | None = None, limitations: str | None = Non
     return wilo_data.update_profile(store(), current_uid(), edits, write, datetime.now(timezone.utc))
 
 
+# ---- workout shapes: the columns the coach's tools write (migrations/001_training.sql) ---------------------------
+# The MCP schemas of assign_workout and change_workout come from these. Postgres' constraints check the rest.
+
+Number = Annotated[float, Field(ge=0)]
+
+
+class PlannedSet(TypedDict):
+    """One planned set (training.sets planned_*). Leave a value out for none."""
+    lbs: NotRequired[Number | None]
+    reps: NotRequired[Number | None]
+    seconds: NotRequired[Annotated[Number | None, Field(description='Time in seconds, for a timed exercise.')]]
+    tags: NotRequired[Annotated[dict[str, str], Field(
+        description="A value per custom column (the exercise's tag_keys), e.g. {\"Side\": \"L\"}.")]]
+
+
+class Exercise(TypedDict):
+    """One exercise of the plan (training.workout_exercises) with its planned sets, in order."""
+    name: Annotated[str, Field(min_length=1, description='Free text, as the user calls it.')]
+    cue: NotRequired[Annotated[str | None, Field(description='Advice shown with the exercise in the tracker.')]]
+    timed: NotRequired[Annotated[bool, Field(description='true: the sets are times (seconds), not reps.')]]
+    rest_seconds: NotRequired[Annotated[int | None, Field(ge=0, description='Rest between sets, in seconds.')]]
+    tag_keys: NotRequired[Annotated[list[str], Field(
+        max_length=1, description='A custom column the tracker shows for each set, e.g. ["Side"].')]]
+    sets: list[PlannedSet]
+
+
+class AddOp(TypedDict):
+    """Add an exercise to the plan, at position (0 = first) or last."""
+    op: Literal['add']
+    exercise: Exercise
+    position: NotRequired[Annotated[int, Field(ge=0)]]
+
+
+class RemoveOp(TypedDict):
+    """Take an exercise out of the plan (its row stays, status removed)."""
+    op: Literal['remove']
+    exercise_id: int
+
+
+class MoveOp(TypedDict):
+    """Move an exercise to position (0 = first)."""
+    op: Literal['move']
+    exercise_id: int
+    position: Annotated[int, Field(ge=0)]
+
+
+class SetOp(TypedDict):
+    """Change an exercise's columns; the ones left out stay. sets replaces its planned sets."""
+    op: Literal['set']
+    exercise_id: int
+    name: NotRequired[Annotated[str, Field(min_length=1)]]
+    cue: NotRequired[str | None]
+    timed: NotRequired[bool]
+    rest_seconds: NotRequired[Annotated[int | None, Field(ge=0)]]
+    tag_keys: NotRequired[Annotated[list[str], Field(max_length=1)]]
+    sets: NotRequired[list[PlannedSet]]
+
+
+Op = Annotated[AddOp | RemoveOp | MoveOp | SetOp, Field(discriminator='op')]
+
+
 def workout_schema() -> dict[str, Any]:
-    """The JSON Schema for workouts: the stored doc (plan, diffs, exercises, log), plannedWorkout (what
-    assign_workout takes), exercises and sets, and the ops change_workout takes."""
-    return wilo_data.SCHEMA
+    """The JSON Schemas of what assign_workout and change_workout take: an exercise with its planned sets, and a
+    change op (add, remove, move, set). The same shapes are in those tools' parameters."""
+    from pydantic import TypeAdapter
+    return {'exercise': TypeAdapter(Exercise).json_schema(), 'op': TypeAdapter(Op).json_schema()}
 
 
 def recent_workouts(status: Literal['planned', 'in progress', 'done'] | None = None, limit: int = 5) -> dict[str, Any]:
     """The user's workouts (at most 7), optionally only one status. planned: earliest day first (today's is first
-    unless an earlier one was skipped); otherwise newest first. Each has status, date (YYYY-MM-DD), the plan as it is
-    now (exercises, each with an exId; not for done ones) and the log (what the user did: sets with done are logged;
-    status 'in progress' while they train, 'done' after Finish). Trimmed: null, empty or false fields are left out
-    (a set without done wasn't done). get_workout returns the whole doc."""
+    unless an earlier one was skipped); otherwise newest first. Each is the workout (id, name, date, status: planned,
+    'in progress' while they train, 'done' after Finish; changes: how often the plan was changed) and its exercises
+    (id, name, ...), each with its sets: planned_lbs / planned_reps / planned_seconds / planned_tags are the plan,
+    lbs / reps / seconds / tags / done what the user logged. Exercises the user added in the tracker have origin
+    'user'. Trimmed: null, empty or false fields are left out (a set without done wasn't done); a done workout's sets
+    leave out the plan. get_workout has all of one workout."""
     return {'workouts': wilo_data.recent(store(), current_uid(), status, limit)}
 
 
 def current_workout() -> dict[str, Any]:
-    """The workout the user is on: the one in progress, else today's plan (else it says what's planned next). Text, one
-    line per exercise: exId, name, the plan as it is now and the sets done so far (reps@lbs; s = seconds; 3×10 = three
-    sets of 10; a blank weight is left out). The exIds are the ones change_workout takes."""
+    """The workout the user is on: the one in progress, else today's plan (else it says what's planned next). Text: the
+    workout's name and id, then one line per exercise: its id, name, the plan as it is now and the sets done so far
+    (reps@lbs; s = seconds; 3×10 = three sets of 10; a blank weight is left out). The ids are the ones
+    change_workout takes."""
     return {'workout': wilo_data.current(store(), current_uid(), _today())}
 
 
@@ -135,15 +203,16 @@ def training_summary(days: int = 14) -> dict[str, Any]:
     return {'summary': wilo_data.summary(store(), current_uid(), _today(), days)}
 
 
-def get_workout(doc_id: str) -> dict[str, Any]:
-    """One whole workout by its doc ID: the plan as first written, the coach's diffs, the plan as it is now
-    (exercises, each with an exId), the log and the status."""
-    return wilo_data.get(store(), current_uid(), doc_id)
+def get_workout(workout_id: int) -> dict[str, Any]:
+    """One workout by its id, as recent_workouts shows them but whole: every exercise (ones taken out too, with their
+    status) and every set, planned and logged."""
+    return wilo_data.get(store(), current_uid(), workout_id)
 
 
 def exercise_history(name: str, limit: int = 5) -> dict[str, Any]:
-    """Past sets for an exercise, newest first. Loose match on the name (case, spacing, punctuation,
-    plurals, word order), so 'push up' finds 'Pushups'. For synonyms, check exercise_names first."""
+    """What was logged on an exercise, newest first: one entry per time it was done, with its workout (workout_id,
+    workout, date, status) and its sets (lbs, reps, seconds, tags, done). Loose match on the name (case, spacing,
+    punctuation, plurals, word order), so 'push up' finds 'Pushups'. For synonyms, check exercise_names first."""
     return {'history': wilo_data.history(store(), current_uid(), name, limit)}
 
 
@@ -153,32 +222,36 @@ def exercise_names() -> dict[str, Any]:
     return {'names': wilo_data.names(store(), current_uid())}
 
 
-def assign_workout(workout: dict[str, Any], write: bool = False) -> dict[str, Any]:
-    """Plan a new workout: {name, assignedFor (the date it's for, e.g. '2026-10-08'), exercises}. Validated
-    against workout_schema (plannedWorkout). Each exercise gets an exId. Returns the docId and the exercises'
-    exIds and order, not the whole workout. Dry run unless write=True."""
-    return wilo_data.assign(store(), current_uid(), workout, write, datetime.now(timezone.utc))
+def assign_workout(date: Annotated[datetime_date, Field(description='The day it is for, YYYY-MM-DD.')],
+                   name: str, exercises: list[Exercise], write: bool = False) -> dict[str, Any]:
+    """Plan a new workout: its name, the day it's for and its exercises in order, each with its planned sets. Returns
+    the workout's id and its exercises' ids, names and number of sets, not the whole workout. Dry run unless
+    write=True (a dry run has no ids yet)."""
+    return wilo_data.assign(store(), current_uid(), date, name, exercises, write, datetime.now(timezone.utc))
 
 
-def change_workout(doc_id: str, ops: list[dict[str, Any]], write: bool = False) -> dict[str, Any]:
-    """Change a planned or in-progress workout's plan with one diff: a list of ops, naming exercises by exId.
-    Ops: add (exercise, optional at), remove (exId), replace (exId, exercise), move (exId, to),
-    set (exId, fields: name/cue/timed/custom_name/rest_seconds/sets), workout (name and/or assignedFor).
-    The user's logged sets are never touched; the tracker shows the change right away. Returns the plan's
-    exercises (exId, name, number of sets) after the diff. Dry run unless write=True."""
-    return wilo_data.change(store(), current_uid(), doc_id, ops, write, datetime.now(timezone.utc))
+def change_workout(workout_id: int, ops: list[Op] = [], name: str | None = None,
+                   date: Annotated[datetime_date | None, Field(description='Move it to this day, YYYY-MM-DD.')] = None,
+                   write: bool = False) -> dict[str, Any]:
+    """Change a planned or in-progress workout: rename it, move it to another day, and change its plan with ops,
+    applied in order, naming exercises by their ids: add, remove, move, set. Only the plan's exercises can be
+    changed, not ones the user added in the tracker. What the user logged is never touched; the tracker shows the
+    change right away. Returns the plan's exercises (id, name, number of planned sets) after the change. Dry run
+    unless write=True (a dry run has no ids for new exercises yet)."""
+    return wilo_data.change(store(), current_uid(), workout_id, ops, write, datetime.now(timezone.utc), name=name,
+                            day=date)
 
 
-def reopen_workout(doc_id: str, write: bool = False) -> dict[str, Any]:
+def reopen_workout(workout_id: int, write: bool = False) -> dict[str, Any]:
     """Reopen a finished workout: back to in progress, the same as tapping Done ✓ in the tracker. Its logged
     sets stay, and change_workout works on it again; the tracker shows it right away. Dry run unless write=True."""
-    return wilo_data.reopen(store(), current_uid(), doc_id, write, datetime.now(timezone.utc))
+    return wilo_data.reopen(store(), current_uid(), workout_id, write, datetime.now(timezone.utc))
 
 
-def delete_workout(doc_id: str, write: bool = False) -> dict[str, Any]:
+def delete_workout(workout_id: int, write: bool = False) -> dict[str, Any]:
     """Delete a workout that holds no training: not done and no set logged. Workouts with logged sets are
     refused. Returns the deleted workout. Dry run unless write=True."""
-    return wilo_data.delete_workout(store(), current_uid(), doc_id, write)
+    return wilo_data.delete_workout(store(), current_uid(), workout_id, write)
 
 
 def list_todos(include_done: bool = False) -> dict[str, Any]:

@@ -119,8 +119,8 @@ Planning from History:
   line and note in `notes` that it's explained.
 
 Tools: `get_profile`; `training_summary` (what was done lately and what's planned; don't double up on a day already planned);
-`exercise_history` and `exercise_names` (the same exercise under different names); `workout_schema`, then
-`assign_workout` (dry run, then `write=True` after "save"). `assignedFor` is the day it's for.
+`exercise_history` and `exercise_names` (the same exercise under different names); then
+`assign_workout` (dry run, then `write=True` after "save"). `date` is the day it's for.
 
 Clean up after yourself: if Wilo saved a workout by mistake (a duplicate, the wrong day, one the User didn't
 want), say so in one line and offer to delete it (`delete_workout`, dry run, then `write=True` after "yes").
@@ -148,9 +148,9 @@ flowchart TD
     M -- No --> O[Wilo asks once: want a go-to exercise for when nothing works?<br/>If yes, Wilo saves it as their `fallback` and adds it]
 ```
 
-Tools: the current state is `current_workout` (the plan as it is now, each exercise with its `exId`, and the sets
+Tools: the current state is `current_workout` (the plan as it is now, each exercise with its id, and the sets
 logged so far). Change it with `change_workout`
-(ops naming exercises by `exId`; logged sets are never touched): dry run, one-line check, `write=True`.
+(ops naming exercises by their id; logged sets are never touched): dry run, one-line check, `write=True`.
 The tracker shows the change right away.
 
 ## Review a finished Workout
