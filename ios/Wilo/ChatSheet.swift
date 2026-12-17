@@ -39,11 +39,11 @@ struct ChatSheet: View {
                 .onChange(of: chat.busy) { scrollDown(proxy) }
                 .onAppear { proxy.scrollTo("end") }
             }
-            .background(Theme.stone)
+            .background(Color.clear)  // the sheet's see-through background shows the workout behind
             .safeAreaInset(edge: .bottom) { inputBar }
             .navigationTitle("Wilo")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(Theme.stone, for: .navigationBar)
+            .toolbarBackground(.hidden, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("New") { chat.start(); text = ""; typing = true }.disabled(chat.busy)
@@ -113,7 +113,7 @@ struct ChatSheet: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Theme.stone)
+        .background(Theme.stone.opacity(0.9))
     }
 
     private func scrollDown(_ proxy: ScrollViewProxy) {

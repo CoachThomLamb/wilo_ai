@@ -14,6 +14,10 @@ struct WorkoutView: View {
     @State private var confirmDelete = false
     @State private var deleteError: String?
     @FocusState private var typing: Bool
+    @Environment(\.scenePhase) private var phase
+    /// Bumped to scroll the workout to the set you're on: opening the app (or its lock screen card), a new workout,
+    /// the chat opening over the bottom half.
+    @State private var jump = 0
 
     var body: some View {
         NavigationStack {
@@ -35,8 +39,10 @@ struct WorkoutView: View {
                 // Pulling down steps it smaller (full, half, then just the title and the message box) before it closes.
                 .presentationDetents([.height(190), .medium, .large], selection: $chatSize)
                 .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-                .presentationBackground(Theme.stone)
+                // See-through, so the workout shows under the chat while you talk.
+                .presentationBackground(Theme.stone.opacity(0.72))
         }
+        .onChange(of: phase) { _, now in if now == .active { jump += 1 } }
         // Chat-first (#222): a day with nothing on it opens with Wilo's chat, full, Wilo speaking first.
         .onChange(of: tracker.loaded) { _, loaded in
             if loaded && tracker.current == nil && chat.waitlist == nil && !chatting {
@@ -48,6 +54,7 @@ struct WorkoutView: View {
         // A workout for today just landed (the coach planned it): drop the chat to half so you see it.
         .onChange(of: tracker.current?.docId) { old, new in
             if chatting && old == nil && new != nil { chatSize = .medium }
+            jump += 1
         }
         .sheet(isPresented: $finishing) { FinishSheet().presentationDetents([.medium]).presentationBackground(Theme.stone) }
         // App Store 5.1.1(v): the account and everything in it can be deleted from the app.
@@ -77,6 +84,7 @@ struct WorkoutView: View {
     @ViewBuilder private var content: some View {
         if let c = tracker.current {
             let next = nextSet(c.exercises)
+            ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     titleBlock(c)
@@ -84,6 +92,7 @@ struct WorkoutView: View {
                         if !x.removed {
                             ExerciseSection(exercise: x, index: e, next: next?.exercise == e ? next?.set : nil,
                                             typing: $typing)
+                            .id(e)
                         }
                     }
                     if c.isActive {
@@ -104,6 +113,9 @@ struct WorkoutView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .background(Theme.stone)
+            .onAppear { goToNext(proxy, c, animated: false) }
+            .onChange(of: jump) { goToNext(proxy, c, animated: true) }
+            }
         } else if tracker.loaded {
             ContentUnavailableView {
                 Label("No workout today", systemImage: "figure.walk")
@@ -192,6 +204,17 @@ struct WorkoutView: View {
         chat.refreshDay()
         chatSize = size
         chatting = true
+        if size != .large { jump += 1 }  // the set you're on, in the half the chat leaves
+    }
+
+    /// Scroll so the exercise with the next set to do sits at the top. Not on a finished workout or another day.
+    private func goToNext(_ proxy: ScrollViewProxy, _ c: TrackerModel.Current, animated: Bool) {
+        guard !c.finished, !tracker.browsing, let n = nextSet(c.exercises), n.exercise > 0 else { return }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(150))  // after the list lays out
+            if animated { withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(n.exercise, anchor: .top) } }
+            else { proxy.scrollTo(n.exercise, anchor: .top) }
+        }
     }
 
     /// ‹ day › and, while resting, the rest countdown right under it: readable at a glance.
