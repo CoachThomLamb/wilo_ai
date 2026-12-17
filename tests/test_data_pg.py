@@ -1,22 +1,18 @@
-"""wilo/data.py on Postgres (#241): the same functions as tests/test_wilo_data.py, given a Postgres connection
-instead of Firestore, return the same shapes. Workouts are seeded through the loader (wilo/training_load.py) from
-the same made-up docs the Firestore tests use. On a throwaway Postgres (see tests/pg_testdb.py)."""
+"""wilo/data.py's workouts and profile on Postgres (#241). Workouts are seeded as rows through the loader
+(wilo/training_load.py) from made-up docs in the tracker's shape. On a throwaway Postgres (see tests/pg_testdb.py)."""
 
 import asyncio
 import json
+from datetime import date
 
 from pg_testdb import DatabaseTestCase
 from test_wilo_data import LEGS, MINIMAL, NOW, OTHER, UID, done, real_shape
 from wilo import data as wilo_data
 from wilo import mcp_server as srv
-from wilo import training, training_load
+from wilo import training
 
 
 class PgTestCase(DatabaseTestCase):
-    def seed(self, docs):
-        """docs: {(uid, doc_id): Firestore-shaped workout doc}, loaded the way pg_load loads Firestore."""
-        training_load.load(self.conn, [(u, k, d) for (u, k), d in docs.items()], lambda _: None)
-
     def count(self, table):
         return self.conn.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
 
@@ -63,6 +59,24 @@ class AssignTest(PgTestCase):
         self.assertEqual(self.count('training.workouts'), 0)
         self.assertTrue(wilo_data.assign(self.conn, UID, MINIMAL, True, NOW)['ok'])
         self.assertIn('already exists', wilo_data.assign(self.conn, UID, MINIMAL, True, NOW)['errors'][0])
+
+    def test_same_name_same_minute_for_another_day_gets_its_own_id(self):
+        a = wilo_data.assign(self.conn, UID, {**MINIMAL, 'assignedFor': '2026-10-08'}, write=True, now=NOW)
+        b = wilo_data.assign(self.conn, UID, {**MINIMAL, 'assignedFor': '2026-10-10'}, write=True, now=NOW)
+        self.assertTrue(a['ok'] and b['ok'])  # three days planned at once (#287)
+        self.assertEqual(b['docId'], a['docId'] + '-2')
+        self.assertEqual(self.count('training.workouts'), 2)
+
+    def test_loose_sets_are_accepted(self):
+        w = {'name': 'core', 'exercises': [{'name': 'plank', 'timed': True, 'sets': [{'seconds': 30}, {'reps': 30}]}]}
+        out = wilo_data.assign(self.conn, UID, w, write=True, now=NOW)  # done left out, seconds for a timed set (#287)
+        self.assertTrue(out['ok'], out)
+        self.assertEqual(wilo_data.get(self.conn, UID, out['docId'])['exercises'][0]['sets'],
+                         [{'lbs': '', 'reps': 30, 'done': False}] * 2)
+
+    def test_writes_only_under_own_uid(self):
+        wilo_data.assign(self.conn, OTHER, MINIMAL, write=True, now=NOW)
+        self.assertEqual(self.conn.execute('SELECT uid FROM training.workouts').fetchall(), [(OTHER,)])
 
 
 class ChangeTest(PgTestCase):
@@ -114,7 +128,16 @@ class ChangeTest(PgTestCase):
             with self.subTest(ops=ops):
                 self.assertFalse(self.change(ops)['ok'])
         self.assertFalse(self.change([{'op': 'remove', 'exId': 'x1'}], uid=OTHER)['ok'])  # not theirs
+        self.assertFalse(wilo_data.change(self.conn, UID, 'nope', [{'op': 'remove', 'exId': 'x1'}], True, NOW)['ok'])
         self.assertEqual((self.doc(), self.count('training.edits')), before)
+
+    def test_loose_op_shapes_are_accepted(self):
+        out = self.change([{'workout': {'assignedFor': '2026-10-09'}},  # the shape Claude tries first (#287)
+                           {'op': 'add', 'exercise': {'name': 'plank', 'timed': True, 'sets': [{'seconds': 30}]}}])
+        self.assertTrue(out['ok'], out)
+        doc = self.doc()
+        self.assertEqual(doc['assignedFor'], '2026-10-09')
+        self.assertEqual(doc['exercises'][-1]['sets'], [{'lbs': '', 'reps': 30, 'done': False}])
 
     def test_never_touches_the_log_and_refuses_a_done_workout(self):
         self.log_a_set()
@@ -225,12 +248,80 @@ class ReadTest(PgTestCase):
         self.assertEqual(wilo_data.get(self.conn, OTHER, 'legs')['name'], 'their legs')
         self.assertIs(wilo_data.get(self.conn, OTHER, 'next')['ok'], False)
 
+    def test_history_leaves_out_removed_exercises_and_recent_filters_by_status(self):
+        self.assertEqual([w['docId'] for w in wilo_data.recent(self.conn, UID, 'planned', 5)], ['next'])
+        self.assertEqual(len(wilo_data.recent(self.conn, UID, 'done', 2)), 2)
+        self.assertEqual(len(wilo_data.history(self.conn, UID, 'leg press', 1)), 1)
+        gone = done('Push-ups', [{'reps': 12, 'done': True}], '2026-10-08T17:00:00Z')
+        gone['log'][0]['removed'] = True
+        self.seed({(UID, 'pushups'): done('Pushups ', [{'reps': 10, 'done': True}], '2026-10-02T22:36:00Z'),
+                   (UID, 'gone'): gone})
+        self.assertEqual([x['docId'] for x in wilo_data.history(self.conn, UID, 'push up', 5)], ['pushups'])
+
     def test_records_from_history_agrees_with_the_view(self):
         mine = wilo_data.records_from_history(self.conn, UID)
         view = {}
         for key, lbs, reps in self.conn.execute('SELECT record_key, lbs, reps FROM training.records WHERE uid = %s', [UID]):
             view.setdefault(key, set()).add((float(lbs), float(reps)))
         self.assertEqual({k: {(float(p['lbs']), float(p['reps'])) for p in v} for k, v in mine.items()}, view)
+
+
+class ListTest(PgTestCase):
+    def planned(self, day):
+        return {'name': day, 'status': 'planned', 'assignedFor': day, 'diffs': [], 'log': [],
+                'plan': [{'exId': 'x1', 'name': 'squat', 'sets': [{'reps': 5, 'done': False}]}]}
+
+    def test_planned_comes_earliest_day_first_so_today_is_first(self):
+        # #138: newest first plus a small limit hid today behind a week of later plans
+        self.seed({(UID, k): {**self.planned(d), 'exercises': self.planned(d)['plan']}
+                   for k, d in (('sun', '2026-11-09'), ('today', '2026-11-05'), ('sat', '2026-11-08'))})
+        self.assertEqual([w['docId'] for w in wilo_data.recent(self.conn, UID, 'planned', 2)], ['today', 'sat'])
+
+    def test_lists_are_capped(self):
+        self.seed({(UID, f'd{i}'): done('x', [{'reps': 1, 'done': True}], f'2026-10-1{i}T00:00:00Z') for i in range(10)})
+        self.assertEqual(len(wilo_data.recent(self.conn, UID, None, 12)), wilo_data.MAX_LIST)
+
+
+class FlashbackTest(PgTestCase):
+    """The Finish card's flashback: only where today beats the latest workout 2+ weeks old."""
+
+    def setUp(self):
+        super().setUp()
+        self.docs = {(UID, f'{day}-{name}'): done(name, [{'lbs': lbs, 'reps': reps, 'done': True}], day + 'T12:00:00Z')
+                     for day, name, lbs, reps in [('2026-09-01', 'Lat pulldown', 40, 12), ('2026-09-10', 'Lat pulldown', 45, 12),
+                                                  ('2026-09-10', 'Leg press', 140, 10), ('2026-10-01', 'Lat pulldown', 50, 12),
+                                                  ('2026-09-25', 'Lat pulldown', 30, 12)]}
+        self.seed(self.docs)
+
+    def fb(self, log, today='2026-10-10'):
+        return wilo_data.flashback(self.conn, UID, log, 'today', date.fromisoformat(today))
+
+    def test_compares_with_the_latest_workout_at_least_two_weeks_old(self):
+        log = [{'name': 'lat pulldown ', 'sets': [{'lbs': 55, 'reps': 12, 'done': True}, {'lbs': 60, 'reps': 3}]}]
+        (f,) = self.fb(log)   # Sep 25, not Oct 1 (under two weeks) or Sep 10 (older); the undone 60 doesn't count
+        self.assertEqual((f['then'], f['now']), ({'day': '2026-09-25', 'lbs': 30, 'reps': 12}, {'lbs': 55, 'reps': 12}))
+
+    def test_nothing_when_nothing_went_up(self):
+        self.assertEqual(self.fb([{'name': 'Leg press', 'sets': [{'lbs': 100, 'reps': 10, 'done': True}]}]), [])
+        self.assertEqual(self.fb([{'name': 'Squat', 'sets': [{'lbs': 100, 'reps': 10, 'done': True}]}]), [])  # new
+
+    def test_compares_with_the_strongest_set_then_not_a_warm_up(self):
+        self.seed({**self.docs, (UID, '2026-09-25-Lat pulldown'): done(
+            'Lat pulldown', [{'lbs': 10, 'reps': 12, 'done': True}, {'lbs': 30, 'reps': 12, 'done': True}], '2026-09-25T12:00:00Z')})
+        (f,) = self.fb([{'name': 'Lat pulldown', 'sets': [{'lbs': 50, 'reps': 12, 'done': True}]}])
+        self.assertEqual(f['then']['lbs'], 30)   # the 30, not the 10 warm-up
+
+    def test_heavier_for_fewer_reps_does_not_count_but_a_lighter_set_that_beats_it_does(self):
+        log = [{'name': 'Leg press', 'sets': [{'lbs': 160, 'reps': 8, 'done': True}]}]
+        self.assertEqual(self.fb(log), [])   # 140 x 10 -> 160 x 8: arguable, so nothing
+        log[0]['sets'].append({'lbs': 145, 'reps': 10, 'done': True})
+        (f,) = self.fb(log)
+        self.assertEqual((f['then']['lbs'], f['now']), (140, {'lbs': 145, 'reps': 10}))
+
+    def test_more_reps_at_the_same_weight_counts_and_biggest_gain_first(self):
+        log = [{'name': 'Leg press', 'sets': [{'lbs': 140, 'reps': 12, 'done': True}]},
+               {'name': 'Lat pulldown', 'sets': [{'lbs': 55, 'reps': 12, 'done': True}]}]
+        self.assertEqual([f['name'] for f in self.fb(log)], ['Lat pulldown', 'Leg press'])
 
 
 class ProfileTest(PgTestCase):

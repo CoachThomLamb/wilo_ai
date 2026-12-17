@@ -1,9 +1,8 @@
 """
-The tracker's API (#241): with WILO_DATABASE_URL set, fe/index.html (through fe/store.js) reads and writes its
-workouts here instead of in Firestore. Same server as /chat, same sign-in check (the Firebase ID token) and CORS.
+The tracker's API (#241): fe/index.html (through fe/store.js) reads and writes its workouts here, in Postgres
+(WILO_DATABASE_URL). Same server as /chat, same sign-in check (the Firebase ID token) and CORS.
 Whose data: the uid in the token, never the request. Open to every signed-in account, like the tracker itself.
 
-    GET  /tracker/config               {"postgres": bool}: where the tracker keeps workouts (no sign-in)
     GET  /tracker/workouts             {"workouts": [{docId, ...doc}]}: every workout, as wilo/data.py builds it
     POST /tracker/save                 {docId, status?, log?, rating?, finishedAt?, name?, assignedFor?}
                                     →  {"ok": true}; 404 for a doc id the user doesn't have, unless it has a log
@@ -17,8 +16,7 @@ Whose data: the uid in the token, never the request. Open to every signed-in acc
 Live updates: every write to a user's workouts (the tracker, the coach, anyone) sends NOTIFY wilo_workouts with
 their uid (a trigger, migrations/006). One LISTEN connection per server process (Hub, started by the first stream)
 passes it to that user's open /tracker/events streams; the tracker refetches the list. Each time that connection
-(re)starts, every stream gets one "changed", since notices sent before are lost. Off Postgres, everything but config
-is 409.
+(re)starts, every stream gets one "changed", since notices sent before are lost.
 
 Database work runs in a worker thread (srv.store() gives each thread its own connection), so a slow query never
 stalls the event streams.
@@ -77,16 +75,12 @@ class Hub:
 HUB = Hub()
 
 
-def postgres():
-    return bool(os.environ.get('WILO_DATABASE_URL'))
-
-
 def add_tracker_routes(s):
     from starlette.responses import JSONResponse, Response, StreamingResponse
     from wilo import chat, mcp_server as srv
 
     def route(path, method):
-        """A signed-in tracker route on Postgres: handler(request, uid, headers) -> a response."""
+        """A signed-in tracker route: handler(request, uid, headers) -> a response."""
         def wrap(handler):
             @s.custom_route(path, methods=[method, 'OPTIONS'])
             async def endpoint(request):
@@ -96,21 +90,12 @@ def add_tracker_routes(s):
                 uid = chat.verified_uid(request)
                 if uid is None:
                     return JSONResponse({'error': 'sign in again'}, status_code=401, headers=headers)
-                if not postgres():
-                    return JSONResponse({'error': 'the tracker uses Firestore'}, status_code=409, headers=headers)
                 return await handler(request, uid, headers)
             return endpoint
         return wrap
 
     def in_thread(fn, *args):
         return anyio.to_thread.run_sync(lambda: fn(srv.store(), *args))
-
-    @s.custom_route('/tracker/config', methods=['GET', 'OPTIONS'])
-    async def config(request):
-        headers = chat.cors(request)
-        if request.method == 'OPTIONS':
-            return Response(status_code=204, headers=headers)
-        return JSONResponse({'postgres': postgres()}, headers=headers)
 
     @route('/tracker/workouts', 'GET')
     async def workouts(request, uid, headers):

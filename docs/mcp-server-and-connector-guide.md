@@ -3,17 +3,17 @@
 Read this before debugging or extending `wilo/` (the workout data engine, the MCP server, connector sign-in). It describes **how things work now** and what isn't obvious from the code. History lives in the PRs linked below, not here. Keep this file current when the code changes.
 
 ## What it is
-WILO's workouts live in Firestore under `users/{uid}/workouts`, one doc per workout from plan to done (#126). This package lets Claude read and write them:
+WILO's workouts and coaching profiles live in Postgres (`WILO_DATABASE_URL`, Render `wilo-db`, since 2026-12-08, #241): rows in `training.*` and `app.*` (`migrations/`). Days, events, todos and sign-in stay in Firestore. This package lets Claude read and write them:
 - **The connector (live since 2026-10-09, #31):** the server over HTTPS with OAuth sign-in at **`https://wilo-connector.onrender.com/mcp`** (Render, free tier), added in claude.ai as a custom connector. It's the **one path to the data** for every user and for Claude Code sessions too (#87).
 - **Locally (stdio):** the same server over stdio still works and the tests use it. As a Claude Code entry (`wilo` in `/mcp`) it's being removed (#87): it runs the checked-out branch with the admin key, so it can differ from what users get.
 
 ## Files
 | File | Role |
 |---|---|
-| `wilo/data.py` | **The engine.** All Firestore logic: `recent`, `get`, `summary`, `current` (short text answers, #143), `history`, `names`, `assign`, `change`, `apply_diffs`, `validate`, `diff`, `name_matches`; todos: `todos`, `add_todo`, `update_todo`, `delete_todo` (#64); days: `get_day`, `recent_days`, `update_day` (#156); events: `events`, `add_event`, `update_event`, `delete_event` (#168); coaching profile: `profile`, `update_profile` (#48). Also a CLI (`python -m wilo.data …`). Knows nothing about MCP |
+| `wilo/data.py` | **The engine.** Workouts and the profile on Postgres, the rest on Firestore: `recent`, `get`, `summary`, `current` (short text answers, #143), `history`, `names`, `assign`, `change`, `apply_diffs`, `validate`, `diff`, `name_matches`; todos: `todos`, `add_todo`, `update_todo`, `delete_todo` (#64); days: `get_day`, `recent_days`, `update_day` (#156); events: `events`, `add_event`, `update_event`, `delete_event` (#168); coaching profile: `profile`, `update_profile` (#48). Also a CLI (`python -m wilo.data …`). Knows nothing about MCP |
 | `wilo/mcp_server.py` | **The adapter.** 23 tools (3 coaching: method + profile, 9 workout, 4 todo, 3 day, 4 event), each a thin call into `data.py`; `current_uid()`; `make_server()`; login routes; `main()` (stdio / `--http` / `--auth`) |
 | `wilo/coach.md` | **The coaching method** for any user (principles, precedence, workflows), served by the `coaching_method` tool (#48). What's personal to a user is data: `users/{uid}/coach/profile` (sections `preferences`, `limitations`, `plan`, `notes`; free text), read and edited with `get_profile` / `update_profile` (dry run by default). coach.md is the only place with coaching instructions: the server instructions, tool descriptions and the tracker chat's ROLE only say what the tools do and point to it. claude.ai shows the model only tool descriptions, not server instructions, so the method lives behind a tool. Edit here; it deploys with the connector |
-| `wilo/tracker_api.py` | **The tracker on Postgres (#241):** `/tracker/config`, `/tracker/workouts`, `/tracker/save`, `/tracker/records`, `/tracker/events` (live updates: Postgres NOTIFY → server-sent events). Same Firebase ID token check and CORS as `/chat`; 409 unless `WILO_DATABASE_URL` is set. The tracker picks Firestore or this API in `fe/store.js` |
+| `wilo/tracker_api.py` | **The tracker's API (#241):** `/tracker/workouts`, `/tracker/save`, `/tracker/records`, `/tracker/flashback`, `/tracker/events` (live updates: Postgres NOTIFY → server-sent events). Same Firebase ID token check and CORS as `/chat`. `fe/store.js` is its client |
 | `wilo/traces.py` | A chat turn as `traces.*` rows, shared by the live chat on Postgres and the one-time loader |
 | `wilo/auth.py` | **Sign-in provider** (`WiloAuthProvider` + `Store`) behind the MCP SDK's OAuth endpoints |
 | `wilo/login.html` | Login page served at `/login`: Firebase Google sign-in (same as the tracker's `fe/auth.js`) |
@@ -42,7 +42,8 @@ Schema = what a workout means to a human, not a contract with the tracker's inte
 ## Run it
 ```bash
 .venv/bin/pip install -e .                                   # once; editable install
-.venv/bin/python -m unittest discover tests -v               # 88 tests, no Firestore
+WILO_TEST_DATABASE_URL=postgresql://postgres:test@127.0.0.1:55432/postgres \
+  .venv/bin/python -m unittest discover -s tests              # a throwaway Postgres: see tests/pg_testdb.py
 .venv/bin/python -m wilo.data history bench                  # CLI (real data, read-only)
 .venv/bin/python -m wilo.mcp_server                           # stdio (tests; no longer a Claude Code entry, #87)
 .venv/bin/python -m wilo.mcp_server --http [--port N]         # HTTP, no sign-in (localhost)

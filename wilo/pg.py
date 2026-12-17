@@ -1,11 +1,11 @@
 """
 Postgres for WILO (#241). The schema is modeled tables only, no JSON copy of Firestore (migrations/):
 training (workouts, exercises, sets, edits, lifts, records view), traces (the coach chat) and app (users, coach
-profiles, exercise media). wilo/pg_load.py fills them straight from Firestore, read-only.
+profiles, exercise media). wilo/pg_load.py filled them once from Firestore, read-only.
 
-The app runs on Firestore unless WILO_DATABASE_URL is set: then wilo/data.py reads and writes workouts and the
-profile here (store() in wilo/mcp_server.py), the chat keeps its threads and turns in traces (wilo/chat.py) and the
-tracker goes through the server's API (wilo/tracker_api.py). Days, events, todos and sign-in stay on Firestore.
+The app's Postgres is WILO_DATABASE_URL: wilo/data.py reads and writes workouts and the profile here (store() in
+wilo/mcp_server.py), the chat keeps its threads and turns in traces (wilo/chat.py) and the tracker goes through the
+server's API (wilo/tracker_api.py). Days, events, todos and sign-in stay on Firestore.
 
     connect(url)   a psycopg connection with the migrations applied
     migrate(conn)  apply each migrations/NNN_*.sql not applied yet, once, in order

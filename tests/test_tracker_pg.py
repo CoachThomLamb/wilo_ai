@@ -1,4 +1,4 @@
-"""The tracker on Postgres (#241): its API (wilo/tracker_api.py) over HTTP in-process, the log -> rows save
+"""The tracker (#241): its API (wilo/tracker_api.py) over HTTP in-process, the log -> rows save
 (wilo/data.py save_log), live updates (NOTIFY trigger, LISTEN hub, the event stream) and the chat's own records in
 traces (wilo/chat.py). Stubbed Firebase token check and Claude; on a throwaway Postgres (see tests/pg_testdb.py).
 Every name here is made up."""
@@ -25,7 +25,7 @@ TRACKER = 'https://hiwilo.com'
 
 
 class ServerTestCase(DatabaseTestCase):
-    """The connector's HTTP app with WILO_DATABASE_URL set: store() is the test database, Firestore is off limits."""
+    """The connector's HTTP app: store() is the test database, Firestore is off limits."""
 
     def setUp(self):
         super().setUp()
@@ -68,8 +68,7 @@ def tick(log, ex=0, i=0, **values):
 
 
 class TrackerApiTest(ServerTestCase):
-    def test_config_says_postgres_and_everything_else_needs_sign_in(self):
-        self.assertEqual(self.http.get('/tracker/config', headers={'Origin': TRACKER}).json(), {'postgres': True})
+    def test_everything_needs_sign_in(self):
         for method, path in (('get', '/tracker/workouts'), ('post', '/tracker/save'), ('get', '/tracker/records'),
                              ('get', '/tracker/events')):
             with self.subTest(path=path):
@@ -79,9 +78,6 @@ class TrackerApiTest(ServerTestCase):
         self.assertEqual(self.http.options('/tracker/save', headers={'Origin': TRACKER}).status_code, 204)
         self.assertNotIn('access-control-allow-origin',
                          self.http.options('/tracker/save', headers={'Origin': 'https://evil.example'}).headers)
-        os.environ.pop('WILO_DATABASE_URL')
-        self.assertEqual(self.http.get('/tracker/config').json(), {'postgres': False})
-        self.assertEqual(self.http.get('/tracker/workouts', headers=self.h()).status_code, 409)
 
     def test_a_workout_from_plan_to_done(self):
         doc_id = self.plan()

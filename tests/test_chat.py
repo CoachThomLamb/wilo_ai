@@ -1,5 +1,5 @@
-"""Tests for wilo/chat.py: POST /chat over HTTP, in-process. Fake db, stubbed Firebase token check, and a scripted
-stand-in for the Claude API (no network, no key).
+"""Tests for wilo/chat.py: POST /chat over HTTP, in-process. A throwaway Postgres (see tests/pg_testdb.py), a stubbed
+Firebase token check, and a scripted stand-in for the Claude API (no network, no key).
 
     .venv/bin/python -m unittest discover tests
 """
@@ -9,10 +9,11 @@ import unittest
 
 import firebase_admin.auth
 from anthropic.types.beta import BetaMessage
+from pg_testdb import DatabaseTestCase
 from starlette.testclient import TestClient
-from test_wilo_data import FakeDB, MINIMAL, done
+from test_wilo_data import MINIMAL, done
 
-from wilo import chat
+from wilo import chat, token_cost
 from wilo import mcp_server as srv
 
 ME, OTHER = 'thom', 'someone-else'
@@ -47,14 +48,13 @@ class FakeClaude:
         return self.responses.pop(0)
 
 
-class ChatTest(unittest.TestCase):
+class ChatTest(DatabaseTestCase):
     def setUp(self):
-        self.db = FakeDB({
-            f'users/{ME}/workouts/a': done('Bench press', [{'lbs': 135, 'reps': 10, 'done': True}], '2026-10-01T00:00:00Z'),
-            f'users/{OTHER}/workouts/b': done('Bench press', [{'lbs': 225, 'reps': 5, 'done': True}], '2026-10-02T00:00:00Z'),
-        })
-        self.saved = srv.db, firebase_admin.auth.verify_id_token, srv.AUTH, chat._client, chat.allowed_uids
-        srv.db = lambda: self.db
+        super().setUp()
+        self.seed({(ME, 'a'): done('Bench press', [{'lbs': 135, 'reps': 10, 'done': True}], '2026-10-01T00:00:00Z'),
+                   (OTHER, 'b'): done('Bench press', [{'lbs': 225, 'reps': 5, 'done': True}], '2026-10-02T00:00:00Z')})
+        self.saved = srv.db, srv.store, firebase_admin.auth.verify_id_token, srv.AUTH, chat._client, chat.allowed_uids
+        srv.db, srv.store = (lambda: None), (lambda: self.conn)  # db(): only the Firebase app for the token check
         firebase_admin.auth.verify_id_token = lambda tok: {'uid': TOKENS[tok]}
         srv.AUTH = True  # as hosted: outside /chat, tools would need an OAuth token
         chat.allowed_uids = lambda: {ME}
@@ -62,7 +62,10 @@ class ChatTest(unittest.TestCase):
 
     def tearDown(self):
         self.http.__exit__(None, None, None)
-        srv.db, firebase_admin.auth.verify_id_token, srv.AUTH, chat._client, chat.allowed_uids = self.saved
+        srv.db, srv.store, firebase_admin.auth.verify_id_token, srv.AUTH, chat._client, chat.allowed_uids = self.saved
+
+    def rows(self, query, *args):
+        return self.conn.execute(query, args).fetchall()
 
     def claude(self, *responses):
         chat._client = FakeClaude(*responses)
@@ -136,10 +139,10 @@ class ChatTest(unittest.TestCase):
 
     def test_writes_stay_dry_runs_unless_claude_passes_write(self):
         self.claude(message('tool_use', tool_use('assign_workout', {'workout': MINIMAL})), message('end_turn', text('Plan ready.')))
-        before = dict(self.db.store)
+        count = lambda: self.rows('SELECT count(*) FROM training.edits')
+        before = count()
         self.post({'message': 'plan legs'})
-        workouts = lambda store: {k: v for k, v in store.items() if '/workouts/' in k}  # chat usage and threads do change
-        self.assertEqual(workouts(self.db.store), workouts(before))
+        self.assertEqual(count(), before)
 
     def test_tool_errors_go_back_to_claude(self):
         self.claude(message('tool_use', tool_use('recent_workouts', {'status': 'nope'})),
@@ -225,14 +228,13 @@ class ChatTest(unittest.TestCase):
         # #143: after an hour the cache has expired, so carrying the chat would rewrite it all at 2x
         self.claude(message('end_turn', text('Hi.')))
         old = self.post({'message': 'hello'}).json()['chatId']
-        for k, v in self.db.store.items():
-            if k.startswith(f'chat_threads/{old}/turns/'):
-                v['at'] = '2026-01-01T09:00:00+00:00'
+        self.conn.execute("UPDATE traces.turns SET at = at - interval '2 hours'")
+        self.conn.execute("UPDATE traces.threads SET created_at = created_at - interval '2 hours'")
         nxt = self.claude(message('end_turn', text('Hi again.')))
         new = self.post({'message': 'back', 'chatId': old}).json()['chatId']
         self.assertNotEqual(new, old)
         self.assertEqual(nxt.requests[0]['messages'], [{'role': 'user', 'content': 'back'}])
-        self.assertEqual(self.db.store[f'chat_threads/{new}']['uid'], ME)
+        self.assertEqual(self.rows('SELECT uid FROM traces.threads WHERE id = %s', new), [(ME,)])
 
     def test_refusal_stores_nothing(self):
         self.claude(message('refusal'))
@@ -242,20 +244,17 @@ class ChatTest(unittest.TestCase):
         self.assertEqual(nxt.requests[0]['messages'], [{'role': 'user', 'content': 'y'}])
 
     def test_usage_is_saved_per_request_refusals_too(self):
-        # #143: the real token counts, one doc per request with every model call, next to its chat
+        # #143: the real token counts, a row per model call, under the request's turn
         self.claude(message('tool_use', tool_use('exercise_history', {'name': 'bench'})), message('end_turn', text('ok')))
         chat_id = self.post({'message': 'bench?'}).json()['chatId']
         self.claude(message('refusal'))
         self.post({'message': 'x', 'chatId': chat_id})
-        docs = sorted((k, v) for k, v in self.db.store.items() if k.startswith(f'chat_threads/{chat_id}/usage/'))
-        self.assertEqual(len(docs), 2)
-        first, refused = docs[0][1], docs[1][1]
-        self.assertEqual(first['uid'], ME)
-        self.assertEqual([c['stop'] for c in first['calls']], ['tool_use', 'end_turn'])
-        self.assertEqual(first['calls'][0]['tools'], ['exercise_history'])
-        self.assertEqual(first['calls'][0]['usage']['input_tokens'], 10)
-        self.assertEqual(first['calls'][0]['model'], chat.MODEL)
-        self.assertEqual([c['stop'] for c in refused['calls']], ['refusal'])
+        calls = self.rows('SELECT t.id, c.uid, c.finish_reason, c.input_tokens, c.response_model FROM traces.llm_calls c '
+                          'JOIN traces.turns t ON t.id = c.turn_id WHERE t.thread_id = %s ORDER BY t.id, c.seq', chat_id)
+        self.assertEqual([c[1:] for c in calls], [(ME, 'tool_use', 10, chat.MODEL), (ME, 'end_turn', 10, chat.MODEL),
+                                                  (ME, 'refusal', 10, chat.MODEL)])
+        self.assertEqual(len({c[0] for c in calls}), 2)  # two requests
+        self.assertEqual(self.rows('SELECT tool_name FROM traces.tool_calls'), [('exercise_history',)])
 
     def test_someone_elses_chat_is_not_found(self):
         self.claude(message('end_turn', text('hi')))
@@ -289,14 +288,14 @@ class ChatTest(unittest.TestCase):
             '/chat/feedback', json=body, headers={'Authorization': f'Bearer {token}', 'Origin': TRACKER})
         self.assertEqual(rate({'chatId': chat_id, 'rating': 'good'}).status_code, 200)
         self.assertEqual(rate({'chatId': chat_id, 'rating': 'good', 'note': ' knew my last leg day '}).status_code, 200)
-        doc = self.db.store[f'chat_feedback/{chat_id}']
-        self.assertEqual((doc['uid'], doc['rating'], doc['note']), (ME, 'good', 'knew my last leg day'))
+        feedback = lambda: self.rows('SELECT uid, rating, note FROM traces.feedback WHERE thread_id = %s', chat_id)
+        self.assertEqual(feedback(), [(ME, 'good', 'knew my last leg day')])
         self.assertEqual(rate({'chatId': chat_id, 'rating': 'meh'}).status_code, 400)  # not one of the three
         self.assertEqual(rate({'chatId': chat_id, 'rating': 'great'}).status_code, 400)  # the old top choice
         self.assertEqual(rate({'chatId': chat_id, 'rating': 'bad'}, token='other-token').status_code, 404)
         self.assertEqual(rate({'chatId': 'nope', 'rating': 'bad'}).status_code, 404)
         self.assertEqual(rate({'chatId': chat_id, 'rating': 'bad'}, token='forged').status_code, 401)
-        self.assertEqual(self.db.store[f'chat_feedback/{chat_id}']['rating'], 'good')
+        self.assertEqual(feedback(), [(ME, 'good', 'knew my last leg day')])
 
     def test_daily_cap(self):
         saved, chat.DAILY_LIMIT = chat.DAILY_LIMIT, 1
@@ -314,7 +313,7 @@ class ChatTest(unittest.TestCase):
         try:
             self.claude(message('end_turn', text('hi')))
             self.assertEqual(self.post({'message': 'one'}).status_code, 200)
-            self.assertGreater(self.db.store[f'chat_spend/{ME}']['usd'], 0)
+            self.assertGreater(chat.spent(self.conn, ME), 0)
             r = self.post({'message': 'two'})
             self.assertEqual(r.status_code, 402)
             self.assertEqual(r.json()['error'], chat.SPEND_LIMIT_REPLY)
@@ -330,15 +329,15 @@ class ChatTest(unittest.TestCase):
         try:
             self.claude(message('end_turn', text('a')), message('end_turn', text('b')))
             self.post({'message': 'one'})
-            once = self.db.store[f'chat_spend/{ME}']['usd']
+            once = chat.spent(self.conn, ME)
             self.post({'message': 'two'})
-            self.assertAlmostEqual(self.db.store[f'chat_spend/{ME}']['usd'], 2 * once)
+            self.assertAlmostEqual(chat.spent(self.conn, ME), 2 * once)
         finally:
             chat.uncapped_uids = saved
 
     def test_unpriced_model_counts_at_the_dearest_price(self):
         call = {'model': 'claude-unknown', 'usage': {'input_tokens': 1_000_000}}
-        self.assertEqual(chat.token_cost.call_cost(call), max(p[0] for p in chat.token_cost.PRICES.values()))
+        self.assertEqual(token_cost.call_cost(call), max(p[0] for p in token_cost.PRICES.values()))
 
     def test_cors_preflight_only_for_tracker_hosts(self):
         ok = self.http.options('/chat', headers={'Origin': 'https://wilo2-1ee44--pr-12-abc.web.app'})
