@@ -12,8 +12,9 @@ handed to the tools through mcp_server.CHAT_UID.
               →  {"chatId": "...", "reply": "...", "tools": ["recent_workouts", ...],
                   "choices": ["Yes", "No"] (only when the coach called offer_choices: the tracker shows buttons, #246)}
 
-Who may use it: WILO_CHAT_UIDS (comma-separated), default the uid in config/wilo.json. It spends our API key,
-so it is not open to every Google account that can sign in. Each user also has a daily cap (WILO_CHAT_DAILY_LIMIT).
+Who may use it: every signed-in account (Firebase Auth), for the App Store app. WILO_CHAT_OPEN=0 closes it to the
+invite list again: WILO_CHAT_UIDS (comma-separated), default the uid in config/wilo.json. It spends our API key, so
+each user has a daily cap (WILO_CHAT_DAILY_LIMIT) and a total spend cap (WILO_CHAT_SPEND_LIMIT).
 
 Storage: Postgres rows (#241, migrations/003_traces.sql, 006); nothing here touches Firestore but the sign-in check.
 (The Firestore chat_threads / chat_usage / chat_spend / chat_feedback docs from before 2026-12-08 are a backup.)
@@ -55,7 +56,7 @@ DAILY_LIMIT = int(os.environ.get('WILO_CHAT_DAILY_LIMIT', 100))
 # Total a user's chat may cost us, in dollars, before the coach stops answering. A setting, not code: change it on
 # Render. The owner (WILO_CHAT_UNCAPPED, default the uid in config/wilo.json) has no cap.
 SPEND_LIMIT = float(os.environ.get('WILO_CHAT_SPEND_LIMIT', 5))
-# What a signed-in account that isn't on WILO_CHAT_UIDS sees, right after sign-in and if it tries to chat.
+# What a signed-in account that isn't on WILO_CHAT_UIDS sees (only with WILO_CHAT_OPEN=0), right after sign-in and if it tries to chat.
 WAITLIST_REPLY = ("Thanks for signing up! If you're on the invite list, your account will be activated shortly. "
                   "If you aren't, stay tuned: we'll email you once Wilo goes into public beta.")
 SPEND_LIMIT_REPLY = ("You've used up the free coaching for now. Your workouts are all saved. "
@@ -112,6 +113,16 @@ def client():
 
 def allowed_uids():
     return {u.strip() for u in os.environ.get('WILO_CHAT_UIDS', wilo_data.CONFIG['uid']).split(',') if u.strip()}
+
+
+def open_to_all():
+    """True (the default): any signed-in account may chat, within the daily and spend caps. WILO_CHAT_OPEN=0: only
+    WILO_CHAT_UIDS, the rest see the waitlist."""
+    return os.environ.get('WILO_CHAT_OPEN', '1') != '0'
+
+
+def chat_open(uid):
+    return open_to_all() or uid in allowed_uids()
 
 
 def uncapped_uids():
@@ -390,7 +401,7 @@ def add_chat_routes(s):
         uid = verified_uid(request)
         if uid is None:
             return JSONResponse({'error': 'sign in again'}, status_code=401, headers=headers)
-        if uid in allowed_uids():
+        if chat_open(uid):
             return JSONResponse({'open': True}, headers=headers)
         return JSONResponse({'open': False, 'message': WAITLIST_REPLY}, headers=headers)
 
@@ -406,7 +417,7 @@ def add_chat_routes(s):
         uid = verified_uid(request)
         if uid is None:
             return fail(401, 'sign in again')
-        if uid not in allowed_uids():
+        if not chat_open(uid):
             return fail(403, WAITLIST_REPLY)
         try:
             body = await request.json()
