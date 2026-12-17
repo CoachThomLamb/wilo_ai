@@ -617,8 +617,8 @@ def delete_account(conn, uid):
 
 
 def delete_account_firestore(db, uid):
-    """The same on Firestore: users/{uid} with everything under it (todos, days, events, coach profile), the chat
-    threads, spend and daily usage."""
+    """The same on Firestore: users/{uid} with everything under it (days, events, todos), and the chat docs kept
+    from before Postgres (threads, spend, daily usage: the 2026-12-08 backup)."""
     if uid == CONFIG['uid']:
         raise PermissionError("the owner's account can't be deleted from the app")
     db.recursive_delete(db.collection('users').document(uid))
