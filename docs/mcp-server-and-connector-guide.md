@@ -18,6 +18,7 @@ WILO's workouts and coaching profiles live in Postgres (`WILO_DATABASE_URL`, Ren
 | `wilo/auth.py` | **Sign-in provider** (`WiloAuthProvider` + `Store`) behind the MCP SDK's OAuth endpoints |
 | `wilo/login.html` | Login page served at `/login`: Firebase Google sign-in (same as the tracker's `fe/auth.js`) |
 | `migrations/` | The Postgres schema, applied in order by `wilo/pg.py`. The workout tables are `migrations/001_training.sql` |
+| `schema.sql` | The whole schema as `migrations/` builds it, in one file to read (`scripts/schema_snapshot.py`; `tests/test_schema_snapshot.py` fails when it's stale) |
 | `config/wilo.json` | Project `wilo2-1ee44`, database `wilo`, Thom's uid, key **path** (`~/wilo-claude/service-account.json`, laptop only; `GOOGLE_APPLICATION_CREDENTIALS` overrides) |
 | `pyproject.toml` | Package and dependencies (`firebase-admin`, `mcp`, `psycopg`, `pydantic`, ...) |
 | `docs/connector-sign-in.md` | Sign-in design (#38); `docs/principles.md`: the layers |

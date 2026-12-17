@@ -1,6 +1,7 @@
 # Run the tests on every PR and every push to main (#46). No secrets: the Python tests use a throwaway Postgres
 # (the service below: workouts, the chat, the loaders), an in-memory Firestore for days, events and todos
 # (tests/test_wilo_data.py's FakeDB) and fake Claude replies; the tracker tests run with plain node.
+# tests/test_schema_snapshot.py runs pg_dump in docker (postgres:17-alpine, the service's image) against that service.
 name: Tests
 on:
   pull_request:
