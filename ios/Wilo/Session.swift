@@ -33,6 +33,7 @@ final class Session {
             signedIn = true
             email = "demo (no sign-in)"
             DemoServer.scheduleCoachChange()
+            DemoServer.scheduleWebEdit()
             return
         }
         #endif

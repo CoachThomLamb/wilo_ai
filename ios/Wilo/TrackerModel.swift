@@ -23,6 +23,11 @@ final class TrackerModel {
         /// opening Wilo just shows the day. Optional so drafts from before it still read.
         var active: Bool?
         var isActive: Bool { active == true && !finished }
+        /// The log as the server last had it (loaded or saved). The phone has unsent edits only when `exercises`
+        /// differs from it; otherwise the server's copy wins, so what you log on the web shows here too. Kept in the
+        /// draft, so a relaunch still knows. nil in drafts from before it: treated as nothing unsent.
+        var sent: [Exercise]?
+        var unsent: Bool { sent != nil && exercises != sent }
     }
 
     private(set) var current: Current?
@@ -100,8 +105,6 @@ final class TrackerModel {
 
     private let session: Session
     private var saveTask: Task<Void, Never>?
-    /// The exercises as last saved to the server: unchanged means nothing to save.
-    private var synced: [Exercise]?
 
     init(session: Session) {
         self.session = session
@@ -221,6 +224,14 @@ final class TrackerModel {
             load(today)
             return
         }
+        // Nothing unsent on this phone: take the server's copy, so edits on the web (or by the coach) show here.
+        if !c.unsent {
+            var fresh = make(w)
+            fresh.active = fresh.finished ? false : c.active
+            fresh.startedAt = fresh.startedAt ?? c.startedAt
+            if fresh != c { current = fresh; writeDraft(); loadRecords() }
+            return
+        }
         if w.status == "done" && !c.finished {
             c.finished = true   // finished somewhere else (the web)
             c.finishedAt = c.finishedAt ?? Self.date(w.finishedAt) ?? Date()
@@ -242,24 +253,23 @@ final class TrackerModel {
 
     private func load(_ w: Workout?) {
         saveTask?.cancel()
-        guard let w else {
-            current = nil
-            synced = nil
-            writeDraft()
-            return
-        }
+        current = w.map(make)
+        writeDraft()
+        if w != nil { loadRecords() }
+    }
+
+    /// A workout from the server as the phone keeps it: the log (or the plan, before anything is logged), with
+    /// coach changes merged in.
+    private func make(_ w: Workout) -> Current {
         var ex = exercises(of: w)
         var logBase = w.log.isEmpty ? w.planVersion : (w.logBase ?? 0)
         if !w.log.isEmpty && w.status != "done" && w.planVersion > logBase {
             ex = mergePlan(ex, plan: w.exercises)
             logBase = w.planVersion
         }
-        current = Current(docId: w.docId, name: w.name ?? "Workout", assignedFor: w.assignedFor, exercises: ex,
-                          logBase: logBase, plan: w.exercises, finished: w.status == "done",
-                          finishedAt: Self.date(w.finishedAt), startedAt: Self.date(w.startedAt))
-        synced = ex
-        writeDraft()
-        loadRecords()
+        return Current(docId: w.docId, name: w.name ?? "Workout", assignedFor: w.assignedFor, exercises: ex,
+                       logBase: logBase, plan: w.exercises, finished: w.status == "done",
+                       finishedAt: Self.date(w.finishedAt), startedAt: Self.date(w.startedAt), sent: ex)
     }
 
     // MARK: Editing
@@ -347,7 +357,7 @@ final class TrackerModel {
     }
 
     private func saveQuietly() async {
-        guard let c = current, c.exercises != synced, c.exercises.contains(where: { $0.sets.contains(where: \.done) }) else { return }
+        guard let c = current, c.unsent, c.exercises.contains(where: { $0.sets.contains(where: \.done) }) else { return }
         do {
             try await save(c, status: c.finished ? "done" : "in progress")
             setStatus("Synced to Wilo " + Self.time(Date()))
@@ -359,7 +369,7 @@ final class TrackerModel {
     private func save(_ c: Current, status: String, rating: String? = nil) async throws {
         try await session.api.save(.init(docId: c.docId, log: c.exercises, logBase: c.logBase, status: status,
                                           finishedAt: status == "done" ? (c.finishedAt ?? Date()) : nil, rating: rating))
-        if current?.docId == c.docId { synced = c.exercises }
+        if current?.docId == c.docId { current?.sent = c.exercises; writeDraft() }
     }
 
     // MARK: Finish
@@ -391,6 +401,7 @@ final class TrackerModel {
         }
         c.finished = true
         c.active = false
+        c.sent = c.exercises
         current = c
         writeDraft()
         setStatus("Saved ✓ " + Self.time(Date()) + " · your coach will see it")
@@ -404,6 +415,7 @@ final class TrackerModel {
             c.finished = false
             c.finishedAt = nil
             try await save(c, status: "in progress")
+            c.sent = c.exercises
             current = c
             writeDraft()
             setStatus("Reopened")

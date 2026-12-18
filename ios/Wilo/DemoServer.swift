@@ -80,11 +80,32 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
         for s in open { s.client?.urlProtocol(s, didLoad: Data("data: changed\n\n".utf8)) }
     }
 
+    /// Someone edits the log on the web: the first set's weight becomes 190 (`-demoWebEditAfter 20`).
+    static func webEdit() {
+        lock.lock()
+        if var log = doc["log"] as? [[String: Any]], var first = log.first, var sets = first["sets"] as? [[String: Any]],
+           !sets.isEmpty {
+            sets[0]["lbs"] = 190
+            first["sets"] = sets
+            log[0] = first
+            doc["log"] = log
+        }
+        let open = streams
+        lock.unlock()
+        for s in open { s.client?.urlProtocol(s, didLoad: Data("data: changed\n\n".utf8)) }
+    }
+
     /// `-demoCoachAfter 20`: the coach changes the plan 20 s after launch, to try live updates hands-free.
     static func scheduleCoachChange() {
         let args = ProcessInfo.processInfo.arguments
         guard let i = args.firstIndex(of: "-demoCoachAfter"), i + 1 < args.count, let secs = Double(args[i + 1]) else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + secs) { coachChange() }
+    }
+
+    static func scheduleWebEdit() {
+        let args = ProcessInfo.processInfo.arguments
+        guard let i = args.firstIndex(of: "-demoWebEditAfter"), i + 1 < args.count, let secs = Double(args[i + 1]) else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + secs) { webEdit() }
     }
 
     static var latest: [String: Any] { lock.lock(); defer { lock.unlock() }; return doc }
