@@ -89,10 +89,19 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
             first["sets"] = sets
             log[0] = first
             doc["log"] = log
+            doc["updatedAt"] = stamp()
         }
         let open = streams
         lock.unlock()
+        // -demoWebEditQuiet: no "changed" event, so the phone doesn't refetch and its next save is stale (409).
+        if ProcessInfo.processInfo.arguments.contains("-demoWebEditQuiet") { return }
         for s in open { s.client?.urlProtocol(s, didLoad: Data("data: changed\n\n".utf8)) }
+    }
+
+    static func stamp() -> String {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f.string(from: Date())
     }
 
     /// `-demoCoachAfter 20`: the coach changes the plan 20 s after launch, to try live updates hands-free.
@@ -122,10 +131,19 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
             reply(200, try! JSONSerialization.data(withJSONObject: ["workouts": Self.past + (none ? [] : [w])]))
         case "/tracker/save":
             let body = request.httpBody ?? request.httpBodyStream.map(Self.read) ?? Data()
-            guard let s = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+            guard var s = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
                 return reply(400, Data(#"{"error":"bad body"}"#.utf8))
             }
             Self.lock.lock()
+            // As the server: refuse a save based on an older copy (409 stale, with the server's copy).
+            let i = Self.past.firstIndex(where: { $0["docId"] as? String == s["docId"] as? String })
+            let row = i.map { Self.past[$0] } ?? Self.doc
+            if let base = s["baseUpdatedAt"] as? String, let now = row["updatedAt"] as? String, now > base {
+                Self.lock.unlock()
+                return reply(409, try! JSONSerialization.data(withJSONObject: ["error": "stale", "workout": row]))
+            }
+            let stamp = Self.stamp()
+            s["updatedAt"] = stamp
             let keys = ["log", "logBase", "status", "updatedAt", "finishedAt", "rating"]
             if let i = Self.past.firstIndex(where: { $0["docId"] as? String == s["docId"] as? String }) {
                 for k in keys { Self.past[i][k] = s[k] }   // an earlier day, edited from ‹ day ›
@@ -135,7 +153,7 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
             Self.saves.append(s)
             let open = Self.streams
             Self.lock.unlock()
-            reply(200, Data(#"{"ok":true}"#.utf8))
+            reply(200, try! JSONSerialization.data(withJSONObject: ["ok": true, "updatedAt": stamp]))
             for o in open { o.client?.urlProtocol(o, didLoad: Data("data: changed\n\n".utf8)) }
         case "/tracker/records":
             // Worked out from the other workouts, as the server does (records_from_history): squat best 195 × 5.

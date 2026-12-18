@@ -133,3 +133,31 @@ private func parseISODate(_ s: String) -> Date? {
     f.formatOptions = [.withInternetDateTime]
     return f.date(from: s)
 }
+
+// MARK: Rebase (a stale save, 409)
+
+/// The phone's unsent edits put on top of a newer server copy: what changed between `sent` (the log as the server
+/// last had it) and `local` is applied to `server`, set by set and field by field; everything else is the server's.
+/// An exercise added on the phone (not in `sent`) is appended. Used when a save is refused as stale.
+public func rebase(local: [Exercise], sent: [Exercise], server: [Exercise]) -> [Exercise] {
+    var out = server
+    for l in local {
+        guard let s = sent.first(where: { $0.exId == l.exId }) else {
+            if !out.contains(where: { $0.exId == l.exId }) { out.append(l) }
+            continue
+        }
+        if l == s { continue }
+        guard let i = out.firstIndex(where: { $0.exId == l.exId }) else { out.append(l); continue }
+        if l.name != s.name { out[i].name = l.name }
+        if l.timed != s.timed { out[i].timed = l.timed }
+        if l.cue != s.cue { out[i].cue = l.cue }
+        if l.note != s.note { out[i].note = l.note }
+        if l.custom_name != s.custom_name { out[i].custom_name = l.custom_name }
+        if l.removed != s.removed { out[i].removed = l.removed }
+        if l.media != s.media { out[i].media = l.media }
+        for (k, set) in l.sets.enumerated() where k >= s.sets.count || set != s.sets[k] {
+            if k < out[i].sets.count { out[i].sets[k] = set } else { out[i].sets.append(set) }
+        }
+    }
+    return out
+}

@@ -27,6 +27,9 @@ final class TrackerModel {
         /// differs from it; otherwise the server's copy wins, so what you log on the web shows here too. Kept in the
         /// draft, so a relaunch still knows. nil in drafts from before it: treated as nothing unsent.
         var sent: [Exercise]?
+        /// The server's updatedAt on the copy `sent` came from: each save sends it, so the server can refuse a save
+        /// based on an older copy (409 stale) instead of overwriting someone else's edits.
+        var base: String?
         var unsent: Bool { sent != nil && exercises != sent }
     }
 
@@ -269,7 +272,7 @@ final class TrackerModel {
         }
         return Current(docId: w.docId, name: w.name ?? "Workout", assignedFor: w.assignedFor, exercises: ex,
                        logBase: logBase, plan: w.exercises, finished: w.status == "done",
-                       finishedAt: Self.date(w.finishedAt), startedAt: Self.date(w.startedAt), sent: ex)
+                       finishedAt: Self.date(w.finishedAt), startedAt: Self.date(w.startedAt), sent: ex, base: w.updatedAt)
     }
 
     // MARK: Editing
@@ -366,10 +369,43 @@ final class TrackerModel {
         }
     }
 
-    private func save(_ c: Current, status: String, rating: String? = nil) async throws {
-        try await session.api.save(.init(docId: c.docId, log: c.exercises, logBase: c.logBase, status: status,
-                                          finishedAt: status == "done" ? (c.finishedAt ?? Date()) : nil, rating: rating))
-        if current?.docId == c.docId { current?.sent = c.exercises; writeDraft() }
+    /// Saves the whole log. If the server has a newer copy (someone saved since: the web, the coach), it refuses
+    /// (409 stale) and sends its copy: the phone's unsent edits go on top of it (rebase) and it's saved once more.
+    /// Returns what was saved, as the server now has it.
+    @discardableResult
+    private func save(_ c: Current, status: String, rating: String? = nil) async throws -> Current {
+        var c = c
+        let typed = c.exercises
+        for attempt in 0..<2 {
+            do {
+                let updated = try await session.api.save(.init(
+                    docId: c.docId, log: c.exercises, logBase: c.logBase, status: status,
+                    finishedAt: status == "done" ? (c.finishedAt ?? Date()) : nil, rating: rating,
+                    baseUpdatedAt: c.base))
+                c.sent = c.exercises
+                if let updated { c.base = updated }
+                break
+            } catch let f as WiloAPI.Failure where f.stale && attempt == 0 {
+                guard let w = f.staleWorkout else { throw f }
+                let server = make(w)
+                var next = server
+                next.exercises = rebase(local: c.exercises, sent: c.sent ?? server.exercises, server: server.exercises)
+                next.active = c.active
+                next.startedAt = server.startedAt ?? c.startedAt
+                next.finished = c.finished
+                next.finishedAt = c.finishedAt
+                c = next
+            }
+        }
+        if var now = current, now.docId == c.docId {
+            if now.exercises == typed { now.exercises = c.exercises; now.name = c.name; now.plan = c.plan
+                                        now.logBase = c.logBase; now.assignedFor = c.assignedFor }
+            now.sent = c.sent
+            now.base = c.base
+            current = now
+            writeDraft()
+        }
+        return c
     }
 
     // MARK: Finish
@@ -394,14 +430,13 @@ final class TrackerModel {
         c.finishedAt = c.finishedAt ?? Date()
         setStatus("Saving…")
         do {
-            try await save(c, status: "done", rating: rating)
+            c = try await save(c, status: "done", rating: rating)
         } catch {
             setStatus("Save failed (\(error.localizedDescription)) — tap Done to retry", error: true)
             return false
         }
         c.finished = true
         c.active = false
-        c.sent = c.exercises
         current = c
         writeDraft()
         setStatus("Saved ✓ " + Self.time(Date()) + " · your coach will see it")
@@ -414,8 +449,7 @@ final class TrackerModel {
         do {
             c.finished = false
             c.finishedAt = nil
-            try await save(c, status: "in progress")
-            c.sent = c.exercises
+            c = try await save(c, status: "in progress")
             current = c
             writeDraft()
             setStatus("Reopened")

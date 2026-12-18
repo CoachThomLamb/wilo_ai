@@ -22,14 +22,23 @@ public struct WiloAPI: Sendable {
     public struct Failure: Error, Equatable, CustomStringConvertible {
         public var status: Int
         public var message: String
+        /// The response body, for a 409 stale save: {"error": "stale", "workout": <the server's copy>}.
+        public var body: Data?
         public var description: String { "\(message) (HTTP \(status))" }
         /// The server says sign in again (an expired or bad token).
         public var signIn: Bool { status == 401 }
         public var notFound: Bool { status == 404 }
+        /// The save was based on an older copy than the server's (someone else saved since): `staleWorkout` has theirs.
+        public var stale: Bool { status == 409 && message == "stale" }
+        public var staleWorkout: Workout? {
+            struct Out: Decodable { var workout: Workout }
+            return body.flatMap { try? JSONDecoder().decode(Out.self, from: $0).workout }
+        }
 
-        public init(status: Int, message: String) {
+        public init(status: Int, message: String, body: Data? = nil) {
             self.status = status
             self.message = message
+            self.body = body
         }
     }
 
@@ -49,8 +58,9 @@ public struct WiloAPI: Sendable {
         let (data, response) = try await session.data(for: r)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
-            let message = (try? JSONDecoder().decode([String: String].self, from: data))?["error"] ?? "request failed"
-            throw Failure(status: status, message: message)
+            struct Err: Decodable { var error: String? }
+            let message = (try? JSONDecoder().decode(Err.self, from: data))?.error ?? "request failed"
+            throw Failure(status: status, message: message, body: data)
         }
         return data
     }
@@ -81,9 +91,13 @@ public struct WiloAPI: Sendable {
         /// Only for a workout logged with no plan: the server makes it on the first save.
         public var name: String?
         public var assignedFor: String?
+        /// The server's updatedAt on the copy this log was based on, sent back unchanged: the server refuses the save
+        /// (409 stale) when its row is newer, instead of overwriting someone else's edits.
+        public var baseUpdatedAt: String?
 
         public init(docId: String, log: [Exercise], logBase: Int?, status: String, updatedAt: Date = Date(),
-                    finishedAt: Date? = nil, rating: String? = nil, name: String? = nil, assignedFor: String? = nil) {
+                    finishedAt: Date? = nil, rating: String? = nil, name: String? = nil, assignedFor: String? = nil,
+                    baseUpdatedAt: String? = nil) {
             self.docId = docId
             self.log = log
             self.logBase = logBase
@@ -93,6 +107,7 @@ public struct WiloAPI: Sendable {
             self.rating = rating
             self.name = name
             self.assignedFor = assignedFor
+            self.baseUpdatedAt = baseUpdatedAt
         }
 
         static func iso(_ d: Date) -> String {
@@ -102,8 +117,12 @@ public struct WiloAPI: Sendable {
         }
     }
 
-    public func save(_ s: Save) async throws {
-        _ = try await send(try await request("tracker/save", method: "POST", body: try JSONEncoder().encode(s)))
+    /// Returns the server's new updatedAt when it says (so the next save is based on it), else nil.
+    @discardableResult
+    public func save(_ s: Save) async throws -> String? {
+        let data = try await send(try await request("tracker/save", method: "POST", body: try JSONEncoder().encode(s)))
+        struct Out: Decodable { var updatedAt: String? }
+        return (try? JSONDecoder().decode(Out.self, from: data))?.updatedAt
     }
 
     #if canImport(Darwin)
