@@ -41,6 +41,8 @@ final class TrackerModel {
     private(set) var browsing = false
     /// Loaded once: false until the first fetch answers, so the screen can say "Loading…" instead of "No workout".
     private(set) var loaded = false
+    /// True once a fetch has answered: until then `workouts` is empty, so the finished count (and the greeting) can't be trusted.
+    private(set) var fetched = false
     private(set) var status = ""
     /// Resting until then: checking a set starts the rest timer (#274), shown in the app and on the lock screen.
     private(set) var restUntil: Date? {
@@ -202,6 +204,7 @@ final class TrackerModel {
         do {
             apply(try await session.api.workouts())
             loaded = true
+            fetched = true
             if statusIsError { setStatus("") }
         } catch let f as WiloAPI.Failure where f.signIn {
             setStatus("Signed out by the server — sign in again", error: true)
@@ -501,6 +504,7 @@ final class TrackerModel {
         recordsFor = nil
         saveTask?.cancel()
         loaded = false
+        fetched = false
     }
 
     // MARK: Draft and helpers

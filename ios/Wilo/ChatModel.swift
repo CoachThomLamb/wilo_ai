@@ -14,6 +14,8 @@ final class ChatModel {
     private(set) var waitlist: String?
     /// Wilo opens an empty day with a greeting and two chips; the server never sees it until you answer.
     var greeting = false
+    /// The greeting shows on an empty chat, once the workouts are in: before that a returning account would look new.
+    var greets: Bool { greeting && log.messages.isEmpty && tracker.fetched }
     /// After "Bad" or "Great": asking what to do better, or what made it great.
     private(set) var ratingNote: String?
     private(set) var thanks: String?
@@ -71,7 +73,7 @@ final class ChatModel {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !busy else { return }
         refreshDay()
-        if greeting && log.messages.isEmpty { log.messages.append(ChatMessage(role: .coach, text: greetingText)) }
+        if greets { log.messages.append(ChatMessage(role: .coach, text: greetingText)) }
         greeting = false
         undoable = false
         log.messages.append(ChatMessage(role: .me, text: text))

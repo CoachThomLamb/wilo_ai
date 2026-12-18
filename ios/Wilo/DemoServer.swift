@@ -20,6 +20,7 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) private static var streams: [DemoServer] = []
     nonisolated(unsafe) static var saves: [[String: Any]] = []
     /// `-demoEmpty`: no workout today until you ask the pretend coach to plan one (chat-first, #222).
+    nonisolated(unsafe) private static var failFirst = ProcessInfo.processInfo.arguments.contains("-demoFailFirst")
     nonisolated(unsafe) private static var empty = ProcessInfo.processInfo.arguments.contains("-demoEmpty")
 
     private static func start() -> [String: Any] {
@@ -142,6 +143,9 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
         let path = request.url?.path ?? ""
         switch path {
         case "/tracker/workouts":
+            // -demoFailFirst: the first fetch fails, as when the server is waking up.
+            Self.lock.lock(); let fail = Self.failFirst; Self.failFirst = false; Self.lock.unlock()
+            if fail { reply(503, Data("{}".utf8)); return }
             let w = Self.latest
             Self.lock.lock(); let none = Self.empty; Self.lock.unlock()
             reply(200, try! JSONSerialization.data(withJSONObject: ["workouts": Self.past + (none ? [] : [w])]))

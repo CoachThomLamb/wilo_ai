@@ -59,7 +59,7 @@ struct ChatSheet: View {
     @ViewBuilder private var intro: some View {
         if let w = chat.waitlist {
             Bubble(message: ChatMessage(role: .coach, text: w))
-        } else if chat.log.messages.isEmpty && chat.greeting {
+        } else if chat.greets {
             Bubble(message: ChatMessage(role: .coach, text: chat.greetingText))
             ChoiceRow(choices: chat.chips, picked: nil, open: !chat.busy) { c in tap(); Task { await chat.send(c) } }
         } else if chat.log.messages.isEmpty && chat.helpChips.isEmpty {
@@ -73,7 +73,7 @@ struct ChatSheet: View {
     @ViewBuilder private var help: some View {
         let last = chat.log.messages.indices.last
         let asking = last.map { chat.log.choiceState($0) == .open } ?? false
-        if !chat.busy && chat.waitlist == nil && !(chat.greeting && chat.log.messages.isEmpty) && !asking {
+        if !chat.busy && chat.waitlist == nil && !chat.greets && !asking {
             let buttons = (chat.undoable ? ["Undo"] : []) + chat.helpChips
             if !buttons.isEmpty {
                 ChoiceRow(choices: buttons, picked: nil, open: true) { c in tap(); Task { await chat.send(c) } }
