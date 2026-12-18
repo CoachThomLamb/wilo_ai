@@ -34,17 +34,17 @@ struct WorkoutLiveActivity: Widget {
                         .padding(.trailing, 4)
                 }
                 DynamicIslandExpandedRegion(.center) {
-                    Text(s.allDone ? context.attributes.workoutName : s.exercise)
+                    Text(s.allDone ? "All sets done" : s.exercise)
                         .font(.headline).lineLimit(1)
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     if s.allDone {
-                        Text("All sets done. Open Wilo to finish.").font(.subheadline)
+                        Text("Open Wilo to finish.").font(.subheadline)
                     } else {
                         HStack(spacing: 10) {
                             Amounts(state: s)
                             Spacer(minLength: 4)
-                            DoneButton(state: s)
+                            CheckBox(state: s, size: 44)
                         }
                         .padding(.horizontal, 4)
                     }
@@ -79,25 +79,23 @@ private struct LockScreenView: View {
     let resting: Date?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            // One line on top: the exercise and set (the workout's name only once it's all done), then the clock.
+        VStack(alignment: .leading, spacing: 10) {
+            // The exercise and set; no workout name (#305).
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                if state.allDone {
-                    Text(name).font(.headline).lineLimit(1)
-                } else {
-                    Text(state.exercise).font(.headline).lineLimit(1)
-                    Text(state.setLabel).font(.caption).foregroundStyle(Theme.bark).lineLimit(1).layoutPriority(1)
+                Text(state.allDone ? "All sets done" : state.exercise).font(.headline).lineLimit(1)
+                if !state.allDone {
+                    Text(state.setLabel).font(.subheadline).foregroundStyle(Theme.bark).lineLimit(1).layoutPriority(1)
                 }
                 Spacer(minLength: 4)
-                if let until = resting {
-                    HStack(spacing: 4) {
-                        Image(systemName: "timer")
-                        RestClock(until: until)
-                    }
-                    .font(.title3.weight(.bold).monospacedDigit())
-                    .foregroundStyle(Theme.moss)
-                } else {
-                    Text("\(state.done)/\(state.total)").font(.caption.monospacedDigit()).foregroundStyle(Theme.bark)
+                Text("\(state.done)/\(state.total)").font(.subheadline.monospacedDigit()).foregroundStyle(Theme.bark)
+            }
+            // Resting: the countdown, big enough to read from the bench.
+            if let until = resting {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("Rest").font(.headline).foregroundStyle(Theme.bark)
+                    RestClock(until: until, width: 120, alignment: .leading)
+                        .font(.system(size: 44, weight: .bold).monospacedDigit())
+                        .foregroundStyle(Theme.moss)
                 }
             }
             // The PR you just set, while you rest (#236).
@@ -105,14 +103,13 @@ private struct LockScreenView: View {
                 Text(state.pr).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.moss).lineLimit(1)
             }
             if state.allDone {
-                Text("All sets done. Open Wilo to finish.").font(.subheadline).foregroundStyle(.secondary)
+                Text("Open Wilo to finish.").font(.subheadline).foregroundStyle(.secondary)
             } else {
                 HStack(spacing: 8) {
                     Amounts(state: state)
                     Spacer(minLength: 0)
-                    DoneButton(state: state)
+                    CheckBox(state: state)
                 }
-                // The exercise's own field and the cue, each only when there is one.
                 if !state.customName.isEmpty || !state.cue.isEmpty {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         if !state.customName.isEmpty {
@@ -128,8 +125,6 @@ private struct LockScreenView: View {
                     }
                 }
             }
-            ProgressView(value: Double(state.done), total: Double(max(state.total, 1)))
-                .tint(Theme.moss)
         }
         .padding(14)
     }
@@ -159,20 +154,20 @@ private struct Adjuster: View {
         HStack(spacing: 4) {
             step(-1, "minus")
             VStack(spacing: -2) {
-                Text(value).font(.title3.weight(.semibold).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.6)
+                Text(value).font(.title2.weight(.bold).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.6)
                 Text(unit).font(.caption2).foregroundStyle(.secondary)
             }
-            .frame(minWidth: 36)
+            .frame(minWidth: 40)
             step(1, "plus")
         }
     }
 
     private func step(_ steps: Int, _ symbol: String) -> some View {
         Button(intent: AdjustSetIntent(exId: state.exId, set: state.set, field: field, steps: steps)) {
-            // 40 pt: big enough to hit between sets, with gloves or sweaty hands.
+            // 48 pt: big enough to hit between sets, with gloves or sweaty hands.
             Image(systemName: symbol)
-                .font(.body.weight(.bold))
-                .frame(width: 40, height: 40)
+                .font(.title3.weight(.bold))
+                .frame(width: 48, height: 48)
                 .background(Theme.moss.opacity(0.18), in: Circle())
                 .foregroundStyle(Theme.moss)
         }
@@ -184,28 +179,31 @@ private struct Adjuster: View {
 private struct RestClock: View {
     let until: Date
     var width: CGFloat = 52
+    var alignment: Alignment = .trailing
 
     var body: some View {
         // A timer Text takes all the width it's offered: pin it to what "0:00" needs.
         Text(timerInterval: Date.now...max(until, .now), countsDown: true)
-            .multilineTextAlignment(.trailing)
-            .frame(width: width, alignment: .trailing)
+            .multilineTextAlignment(alignment == .leading ? .leading : .trailing)
+            .frame(width: width, alignment: alignment)
     }
 }
 
-private struct DoneButton: View {
+/// The set's check box, like the one in the app: tap to tick the set Done.
+private struct CheckBox: View {
     let state: WorkoutActivity.ContentState
+    var size: CGFloat = 52
 
     var body: some View {
         Button(intent: DoneSetIntent(exId: state.exId, set: state.set)) {
-            Text("Done")
-                .font(.headline)
-                .lineLimit(1)
-                .padding(.horizontal, 14)
-                .frame(height: 44)
-                .background(Theme.moss, in: Capsule())
-                .foregroundStyle(.white)
+            Image(systemName: "checkmark")
+                .font(.system(size: size * 0.45, weight: .bold))
+                .foregroundStyle(Theme.moss)
+                .frame(width: size, height: size)
+                .background(Theme.moss.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.moss, lineWidth: 2))
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("Check set")
     }
 }
