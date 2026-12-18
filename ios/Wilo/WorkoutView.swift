@@ -1,0 +1,516 @@
+import SwiftUI
+import WiloCore
+
+/// Today's workout (or the one in progress): Start workout, check sets, edit lbs / reps / secs,
+/// + Add Set, Finish.
+struct WorkoutView: View {
+    @Environment(Session.self) private var session
+    @Environment(TrackerModel.self) private var tracker
+    @Environment(ChatModel.self) private var chat
+    @State private var finishing = false
+    @State private var chatting = false
+    @State private var chatSize: PresentationDetent = .medium
+    @State private var confirmReopen = false
+    @State private var confirmDelete = false
+    @State private var deleteError: String?
+    @FocusState private var typing: Bool
+    @Environment(\.scenePhase) private var phase
+    /// Bumped to scroll the workout to the set you're on: opening the app (or its lock screen card), a new workout,
+    /// the chat opening over the bottom half.
+    @State private var jump = 0
+
+    var body: some View {
+        NavigationStack {
+            content
+                .navigationTitle(tracker.current == nil ? "Wilo" : "")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { toolbar }
+                // Under the day bar and rest countdown, so the PR banner never hides them.
+                .overlay(alignment: .top) { PRBanner() }
+                .safeAreaInset(edge: .top, spacing: 0) { topBar }
+                .safeAreaInset(edge: .bottom) { VStack(spacing: 0) { statusBar; chatBar } }
+                .refreshable { await tracker.refresh() }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Theme.stone)
+                .toolbarBackground(Theme.stone, for: .navigationBar)
+        }
+        .sheet(isPresented: $chatting) {
+            ChatSheet()
+                // Pulling down steps it smaller (full, half, then just the title and the message box) before it closes.
+                .presentationDetents([.height(190), .medium, .large], selection: $chatSize)
+                .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+                // See-through, so the workout shows under the chat while you talk.
+                .presentationBackground(Theme.stone.opacity(0.72))
+        }
+        .onChange(of: phase) { _, now in if now == .active { jump += 1 } }
+        // Chat-first (#222): a day with nothing on it opens with Wilo's chat, full, Wilo speaking first.
+        .onChange(of: tracker.loaded) { _, loaded in
+            if loaded && tracker.current == nil && chat.waitlist == nil && !chatting {
+                chat.refreshDay()
+                chat.greeting = chat.log.messages.isEmpty
+                openChat(.large)
+            }
+        }
+        // A workout for today just landed (the coach planned it): drop the chat to half so you see it.
+        .onChange(of: tracker.current?.docId) { old, new in
+            if chatting && old == nil && new != nil { chatSize = .medium }
+            jump += 1
+        }
+        .sheet(isPresented: $finishing) { FinishSheet().presentationDetents([.medium]).presentationBackground(Theme.stone) }
+        // App Store 5.1.1(v): the account and everything in it can be deleted from the app.
+        .alert("Delete your account?", isPresented: $confirmDelete) {
+            Button("Delete everything", role: .destructive) {
+                Task {
+                    deleteError = await session.deleteAccount()
+                    if deleteError == nil { tracker.signedOut(); chat.signedOut() }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This deletes your workouts, your chats with Wilo and your coaching notes, then your sign-in. It can't be undone.")
+        }
+        .alert("Account not deleted", isPresented: Binding(get: { deleteError != nil }, set: { if !$0 { deleteError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(deleteError ?? "")
+        }
+        .confirmationDialog("Reopen this workout?", isPresented: $confirmReopen, titleVisibility: .visible) {
+            Button("Reopen") { Task { await tracker.reopen() } }
+        } message: {
+            Text("It goes back to in progress, so you can log more and finish again.")
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        if let c = tracker.current {
+            let next = nextSet(c.exercises)
+            ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    titleBlock(c)
+                    ForEach(Array(c.exercises.enumerated()), id: \.element.id) { e, x in
+                        if !x.removed {
+                            ExerciseSection(exercise: x, index: e, next: next?.exercise == e ? next?.set : nil,
+                                            typing: $typing)
+                            .id(e)
+                        }
+                    }
+                    if c.isActive {
+                        Button { typing = false; finishing = true } label: {
+                            Text("Finish")
+                                .font(.system(size: 18, weight: .medium))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(Theme.moss, in: Capsule())
+                                .foregroundStyle(.white)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 8)
+                        .padding(.bottom, 24)
+                    }
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .background(Theme.stone)
+            .onAppear { goToNext(proxy, c, animated: false) }
+            .onChange(of: jump) { goToNext(proxy, c, animated: true) }
+            }
+        } else if tracker.loaded {
+            ContentUnavailableView {
+                Label("No workout today", systemImage: "figure.walk")
+            } description: {
+                Text("Ask Wilo to plan one.")
+            } actions: {
+                Button("Ask Wilo") { chat.greeting = chat.log.messages.isEmpty; openChat(.large) }
+                    .buttonStyle(.borderedProminent).tint(Theme.moss)
+            }
+        } else {
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("Loading today's workout…").foregroundStyle(.secondary)
+                Text("The server can take a minute to wake up.").font(.footnote).foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    @ToolbarContentBuilder private var toolbar: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            Menu {
+                if let email = session.email { Text(email) }
+                Button("Refresh", systemImage: "arrow.clockwise") { Task { await tracker.refresh() } }
+                #if DEBUG
+                if DemoServer.enabled {
+                    Button("Demo: coach changes the plan", systemImage: "person.badge.clock") { DemoServer.coachChange() }
+                }
+                #endif
+                #if DEBUG
+                Toggle("Local server (localhost:8000)", isOn: Binding(get: { session.useLocalServer },
+                                                                      set: { session.useLocalServer = $0 }))
+                #endif
+                Button("Rest timer: \(restLabel)", systemImage: "timer") {
+                    let steps = TrackerModel.restSteps
+                    tracker.restSeconds = steps[((steps.firstIndex(of: tracker.restSeconds) ?? 0) + 1) % steps.count]
+                }
+                Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right") {
+                    tracker.signedOut()
+                    chat.signedOut()
+                    session.signOut()
+                }
+                Button("Delete account…", systemImage: "trash", role: .destructive) { confirmDelete = true }
+            } label: {
+                Image(systemName: "person.crop.circle")
+            }
+        }
+        if let c = tracker.current {
+            ToolbarItem(placement: .topBarTrailing) {
+                if c.finished { Button("Done ✓") { confirmReopen = true } }
+            }
+        }
+        ToolbarItemGroup(placement: .keyboard) {
+            Spacer()
+            Button("Done") { typing = false }
+        }
+    }
+
+    private var restLabel: String {
+        tracker.restSeconds == 0 ? "off" : RestBar.clock(tracker.restSeconds)
+    }
+
+    /// The bar under the workout that opens the chat (the web's chat bar): half height, so the workout stays usable.
+    private var chatBar: some View {
+        Button { openChat(tracker.current == nil ? .large : .medium) } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "bubble.left.and.text.bubble.right.fill")
+                Text(chat.log.messages.last.map { $0.role == .coach ? $0.text : "Ask Wilo" } ?? "Ask Wilo")
+                    .lineLimit(1)
+                Spacer()
+                Image(systemName: "chevron.up").font(.caption.weight(.semibold))
+            }
+            .foregroundStyle(Theme.moss)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(Theme.card, in: Capsule())
+            .overlay(Capsule().stroke(Theme.bark.opacity(0.25)))
+            .padding(.horizontal, 12)
+            .padding(.bottom, 6)
+        }
+        .buttonStyle(.plain)
+        .background(Theme.stone)
+    }
+
+    private func openChat(_ size: PresentationDetent) {
+        typing = false
+        chat.refreshDay()
+        chatSize = size
+        chatting = true
+        if size != .large { jump += 1 }  // the set you're on, in the half the chat leaves
+    }
+
+    /// Scroll so the exercise with the next set to do sits at the top. Not on a finished workout or another day.
+    private func goToNext(_ proxy: ScrollViewProxy, _ c: TrackerModel.Current, animated: Bool) {
+        guard !c.finished, !tracker.browsing, let n = nextSet(c.exercises), n.exercise > 0 else { return }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(150))  // after the list lays out
+            if animated { withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(n.exercise, anchor: .top) } }
+            else { proxy.scrollTo(n.exercise, anchor: .top) }
+        }
+    }
+
+    /// ‹ day › and, while resting, the rest countdown right under it: readable at a glance.
+    private var topBar: some View {
+        VStack(spacing: 0) {
+            if tracker.loaded { DayBar() }
+            if let until = tracker.restUntil { RestBar(until: until) }
+        }
+    }
+
+    @ViewBuilder private var statusBar: some View {
+        if tracker.current == nil { status }
+        // Opening Wilo just shows the day: the workout (lock screen card, rest timer, clock) starts here,
+        // or when you check a set.
+        if let c = tracker.current, !c.finished, !c.isActive, !tracker.browsing {
+            Button { typing = false; tracker.start() } label: {
+                Label("Start workout", systemImage: "play.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .background(Theme.moss, in: Capsule())
+                    .foregroundStyle(.white)
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 12)
+            .padding(.bottom, 8)
+            .background(Theme.stone)
+        }
+    }
+
+    /// The workout's name, big, with the save status under it (the web's header).
+    private func titleBlock(_ c: TrackerModel.Current) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(c.name.isEmpty ? "Workout" : c.name)
+                .font(.system(size: 28, weight: .bold))
+            if !tracker.status.isEmpty {
+                Text(tracker.status)
+                    .font(.system(size: 12))
+                    .foregroundStyle(tracker.statusIsError ? Theme.clay : Theme.bark)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 2)
+        .padding(.bottom, 6)
+    }
+
+    @ViewBuilder private var status: some View {
+        if !tracker.status.isEmpty {
+            Text(tracker.status)
+                .font(.footnote)
+                .foregroundStyle(tracker.statusIsError ? Theme.clay : .secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .background(Theme.stone.opacity(0.95))
+        }
+    }
+}
+
+/// ‹ day ›: step through other days' workouts, like the web's timeline bar. Tap the day to come back to today.
+private struct DayBar: View {
+    @Environment(TrackerModel.self) private var tracker
+    @State private var moving = false
+
+    var body: some View {
+        let today = TrackerModel.today()
+        HStack(spacing: 8) {
+            step(-1, "chevron.left", "Earlier workout")
+            Button { move { await tracker.goToday() } } label: {
+                VStack(spacing: 2) {
+                    Text(dayLabel(tracker.dayShown, today: today))
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    if !tracker.dayState.isEmpty || tracker.dayShown != today {
+                        Text(tracker.dayShown != today && tracker.dayState.isEmpty ? "Tap for today" : tracker.dayState)
+                            .font(.system(size: 12))
+                            .foregroundStyle(tracker.dayState == "Done" ? Theme.moss : Theme.bark)
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: 40)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(tracker.dayShown == today ? "" : "Goes back to today")
+            step(1, "chevron.right", "Later workout")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Theme.stone)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.bark.opacity(0.2)).frame(height: 1) }
+    }
+
+    private func step(_ delta: Int, _ symbol: String, _ label: String) -> some View {
+        Button { move { await tracker.go(delta) } } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 18, weight: .semibold))
+                .frame(width: 48, height: 40)
+                .background(Theme.field, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.bark.opacity(0.25)))
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.primary)
+        .disabled(moving || tracker.neighbour(delta) == nil)
+        .opacity(tracker.neighbour(delta) == nil ? 0.25 : 1)
+        .accessibilityLabel(label)
+    }
+
+    private func move(_ action: @escaping () async -> Void) {
+        guard !moving else { return }
+        moving = true
+        Task { await action(); moving = false }
+    }
+}
+
+/// One exercise, laid out like the web tracker (fe/index.html): name, note, coach cue, then a compact set table.
+/// Flat on the page with a hairline under it; the note and cue take no room when there's none.
+private struct ExerciseSection: View {
+    @Environment(TrackerModel.self) private var tracker
+    let exercise: Exercise
+    let index: Int
+    /// The set to do next, when it's in this exercise.
+    let next: Int?
+    var typing: FocusState<Bool>.Binding
+
+    private var custom: String? { exercise.custom_name.flatMap { $0.isEmpty ? nil : $0 } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(exercise.name)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(Theme.moss)
+                .padding(.bottom, 4)
+            if !exercise.note.isEmpty {
+                Text(exercise.note).font(.system(size: 16)).foregroundStyle(Theme.bark).padding(.bottom, 8)
+            }
+            if !exercise.cue.isEmpty {
+                (Text("Coach  ").foregroundStyle(Theme.moss).fontWeight(.medium) + Text(exercise.cue))
+                    .font(.system(size: 13))
+                    .foregroundStyle(Theme.bark)
+                    .padding(.bottom, 6)
+            }
+            Grid(horizontalSpacing: 10, verticalSpacing: 6) {
+                GridRow {
+                    Text("Set").frame(width: 28)
+                    if !exercise.timed { Text("lbs") }
+                    Text(exercise.timed ? "secs" : "reps")
+                    if let custom { Text(custom).lineLimit(1) }
+                    Text("✓").frame(width: 40)
+                }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(Theme.bark)
+                ForEach(exercise.sets.indices, id: \.self) { s in
+                    SetRow(exercise: exercise, custom: custom, e: index, s: s, isNext: next == s, typing: typing)
+                }
+            }
+            .padding(.top, 2)
+            Button { tracker.addSet(index) } label: {
+                Text("+ Add Set")
+                    .font(.system(size: 16))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 13)
+                    .background(Theme.field, in: RoundedRectangle(cornerRadius: 10))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.primary)
+            .padding(.top, 14)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 14)
+        .padding(.bottom, 10)
+        .overlay(alignment: .bottom) { Rectangle().fill(Theme.bark.opacity(0.2)).frame(height: 1) }
+    }
+}
+
+private struct SetRow: View {
+    @Environment(TrackerModel.self) private var tracker
+    let exercise: Exercise
+    let custom: String?
+    let e: Int
+    let s: Int
+    let isNext: Bool
+    var typing: FocusState<Bool>.Binding
+
+    var body: some View {
+        let set = exercise.sets[s]
+        let done = set.done
+        let pr = isPR(exercise, set, in: tracker.prs)
+        GridRow {
+            // A personal record shows its trophy in place of the set number, the moment it's checked (#236).
+            Text(pr ? "🏆" : "\(s + 1)")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(isNext ? Theme.moss : .primary)
+                .frame(width: 28)
+                .accessibilityLabel(pr ? "Set \(s + 1), personal record" : "Set \(s + 1)")
+            if !exercise.timed {
+                AmountField(value: set.lbs, done: done) { tracker.setLbs(e, s, $0) }.focused(typing)
+            }
+            AmountField(value: set.reps, done: done) { tracker.setReps(e, s, $0) }.focused(typing)
+            if let custom {
+                TextField(custom, text: Binding(get: { set.custom ?? "" }, set: { tracker.setCustom(e, s, $0) }))
+                    .multilineTextAlignment(.center)
+                    .modifier(CellStyle(done: done))
+                    .focused(typing)
+            }
+            Button { tracker.toggle(e, s) } label: {
+                Image(systemName: "checkmark")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(done ? Color.white : Theme.bark.opacity(0.6))
+                    .frame(width: 36, height: 32)
+                    .background(done ? Theme.moss : Theme.field, in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(done ? Theme.moss : Theme.bark.opacity(0.25)))
+            }
+            .buttonStyle(.plain)
+            .frame(width: 40)
+            .accessibilityLabel(done ? "Done, set \(s + 1)" : "Check set \(s + 1)")
+        }
+    }
+}
+
+/// "🏆 New PR · Squat: 205 × 5" for a few seconds after you check a record set.
+private struct PRBanner: View {
+    @Environment(TrackerModel.self) private var tracker
+
+    var body: some View {
+        if let pr = tracker.newPR {
+            Text("🏆 New PR · " + pr.line)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(Theme.moss, in: Capsule())
+                .shadow(color: .black.opacity(0.15), radius: 6, y: 2)
+                .padding(.top, 6)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .accessibilityAddTraits(.isStaticText)
+        }
+    }
+}
+
+/// A set's input box, as on the web: 32 high, filled, no border; green once the set is done.
+private struct CellStyle: ViewModifier {
+    let done: Bool
+    func body(content: Content) -> some View {
+        content
+            .font(.system(size: 16, weight: .medium).monospacedDigit())
+            .foregroundStyle(done ? Theme.moss : .primary)
+            .frame(maxWidth: .infinity)
+            .frame(height: 32)
+            .background(done ? Theme.moss.opacity(0.16) : Theme.field, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Theme.bark.opacity(done ? 0 : 0.18)))
+    }
+}
+
+/// A weight, reps or seconds: a number, or blank. Keeps what you type ("22.") until it's a number.
+private struct AmountField: View {
+    let value: Amount
+    var done = false
+    let onChange: (Amount) -> Void
+    @State private var text = ""
+
+    var body: some View {
+        TextField("", text: $text)
+            .keyboardType(.decimalPad)
+            .multilineTextAlignment(.center)
+            .modifier(CellStyle(done: done))
+            .onAppear { text = value.description }
+            .onChange(of: text) { _, t in
+                let parsed = Self.parse(t)
+                if parsed != value { onChange(parsed) }
+            }
+            .onChange(of: value) { _, v in
+                if Self.parse(text) != v { text = v.description }   // changed elsewhere (a coach change)
+            }
+    }
+
+    static func parse(_ t: String) -> Amount {
+        Double(t.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")).map(Amount.number) ?? .blank
+    }
+}
+
+/// Resting between sets: a countdown that counts from the clock, so it's right after the phone sleeps (#274).
+private struct RestBar: View {
+    let until: Date
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1)) { ctx in
+            let left = Int(until.timeIntervalSince(ctx.date).rounded(.up))
+            Text(left > 0 ? "Rest \(Self.clock(left))" : "Rest done: next set")
+                .font(.system(size: 26, weight: .bold).monospacedDigit())
+                .foregroundStyle(left > 0 ? Theme.moss : Theme.clay)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background((left > 0 ? Theme.moss : Theme.clay).opacity(0.14))
+                .background(Theme.stone)
+                .overlay(alignment: .bottom) { Rectangle().fill(Theme.bark.opacity(0.2)).frame(height: 1) }
+        }
+    }
+
+    static func clock(_ secs: Int) -> String { "\(secs / 60):" + String(format: "%02d", secs % 60) }
+}

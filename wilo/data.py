@@ -618,6 +618,35 @@ def _pg_save_sets(conn, ex_id, sets, timed, key, hevy):
         training.write(conn, TRACKER, 'set', r['id'], lbs=None, reps=None, seconds=None, tags={}, done=False)
 
 
+# Every Postgres table with a uid column: what delete_account removes. Workouts take their exercises, sets and edits
+# with them, and app.users its coach profile (ON DELETE CASCADE).
+ACCOUNT_TABLES = ('training.workouts', 'training.lift_names', 'traces.tool_calls', 'traces.llm_calls',
+                  'traces.feedback', 'traces.turns', 'traces.threads', 'app.users')
+
+
+def delete_account(conn, uid):
+    """Delete everything stored for this user on Postgres, in one transaction (App Store: deleting an account from
+    the app deletes its data). The owner's account can't be: CONFIG['uid'] is the coach's own training history."""
+    if uid == CONFIG['uid']:
+        raise PermissionError("the owner's account can't be deleted from the app")
+    with conn.transaction():
+        for table in ACCOUNT_TABLES:
+            conn.execute(f'DELETE FROM {table} WHERE uid = %s', [uid])
+
+
+def delete_account_firestore(db, uid):
+    """The same on Firestore: users/{uid} with everything under it (days, events, todos), and the chat docs kept
+    from before Postgres (threads, spend, daily usage: the 2026-12-08 backup)."""
+    if uid == CONFIG['uid']:
+        raise PermissionError("the owner's account can't be deleted from the app")
+    db.recursive_delete(db.collection('users').document(uid))
+    for snap in db.collection('chat_threads').where('uid', '==', uid).stream():
+        db.recursive_delete(snap.reference)
+    db.collection('chat_spend').document(uid).delete()
+    for snap in db.collection('chat_usage').where('uid', '==', uid).stream():
+        snap.reference.delete()
+
+
 # ---- short answers for the coach (#143) -------------------------------------
 # Python picks the workout and shapes it; the coach gets one line per exercise instead of JSON (JSON repeats
 # "lbs", "reps", "done" on every set, and every result is resent on each later call of a chat).

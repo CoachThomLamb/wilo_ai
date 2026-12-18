@@ -380,6 +380,39 @@ class ChatOnPostgresTest(ServerTestCase):
             chat.SPEND_LIMIT, chat.DAILY_LIMIT, chat.uncapped_uids = saved
 
 
+class DeleteAccountTest(ServerTestCase):
+    """POST /account/delete (App Store 5.1.1(v)): the signed-in user's rows go, everyone else's stay."""
+
+    def count(self, uid):
+        return {t: self.conn.execute(f'SELECT count(*) FROM {t} WHERE uid = %s', [uid]).fetchone()[0]
+                for t in wilo_data.ACCOUNT_TABLES}
+
+    def test_deletes_only_the_callers_data(self):
+        mine, theirs = self.plan(UID), self.plan(OTHER)
+        self.save({'docId': theirs, 'log': tick([{**x, 'note': ''} for x in self.workouts('other-token')[theirs]['exercises']])}, 'other-token')
+        self.assertGreater(sum(self.count(OTHER).values()), 0)
+        before = self.count(UID)
+        r = self.http.post('/account/delete', headers=self.h('other-token'))
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(sum(self.count(OTHER).values()), 0)
+        self.assertEqual(self.count(UID), before)
+        self.assertIn(mine, self.workouts())
+        self.assertEqual(self.workouts('other-token'), {})
+
+    def test_owner_is_refused_and_keeps_everything(self):
+        doc_id = self.plan(UID)
+        saved = wilo_data.CONFIG['uid']
+        wilo_data.CONFIG['uid'] = UID
+        try:
+            r = self.http.post('/account/delete', headers=self.h())
+        finally:
+            wilo_data.CONFIG['uid'] = saved
+        self.assertEqual(r.status_code, 403)
+        self.assertIn(doc_id, self.workouts())
+
+    def test_needs_sign_in(self):
+        self.assertEqual(self.http.post('/account/delete', headers=self.h('forged')).status_code, 401)
+
 if __name__ == '__main__':
     import unittest
     unittest.main()
