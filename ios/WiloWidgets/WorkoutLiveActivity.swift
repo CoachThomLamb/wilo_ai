@@ -80,6 +80,12 @@ private struct LockScreenView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
+            // The set you just ticked: shows the tap landed.
+            if !state.justDone.isEmpty {
+                Text(state.justDone).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.moss).lineLimit(1)
+                    .id(state.justDone)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
             // The exercise and set; no workout name (#305).
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(state.allDone ? "All sets done" : state.exercise).font(.headline).lineLimit(1)
@@ -88,7 +94,11 @@ private struct LockScreenView: View {
                 }
                 Spacer(minLength: 4)
                 Text("\(state.done)/\(state.total)").font(.subheadline.monospacedDigit()).foregroundStyle(Theme.bark)
+                    .contentTransition(.numericText(value: Double(state.done)))
             }
+            // Ticking a set slides the next one up into place.
+            .id("\(state.exId)-\(state.set)")
+            .transition(.push(from: .bottom))
             // Resting: the countdown, big enough to read from the bench.
             if let until = resting {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -110,6 +120,8 @@ private struct LockScreenView: View {
                     Spacer(minLength: 0)
                     CheckBox(state: state)
                 }
+                .id("\(state.exId)-\(state.set)")
+                .transition(.push(from: .bottom))
                 if !state.customName.isEmpty || !state.cue.isEmpty {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         if !state.customName.isEmpty {
@@ -155,6 +167,7 @@ private struct Adjuster: View {
             step(-1, "minus")
             VStack(spacing: -2) {
                 Text(value).font(.title2.weight(.bold).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.6)
+                    .contentTransition(.numericText())
                 Text(unit).font(.caption2).foregroundStyle(.secondary)
             }
             .frame(minWidth: 40)

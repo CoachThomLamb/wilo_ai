@@ -35,6 +35,8 @@ struct WorkoutActivity: ActivityAttributes {
         var restUntil: Date?
         /// "🏆 New PR · Squat: 205 × 5" while resting after a PR set (#236); empty otherwise.
         var pr: String = ""
+        /// "✓ Squat · set 2 done · 205 × 5": the set just ticked, so a tap on the card shows it landed; empty otherwise.
+        var justDone: String = ""
 
         var allDone: Bool { exercise.isEmpty }
     }

@@ -337,6 +337,9 @@ final class TrackerModel {
             c.exercises[e].sets[s].done.toggle()
             if c.exercises[e].sets[s].done && c.startedAt == nil { c.startedAt = Date() }
         }
+        if let x = current?.exercises[e] {
+            LiveActivity.justDone = x.sets[s].done ? "✓ \(x.name) · set \(s + 1) done · \(LiveActivity.detail(x, s))" : ""
+        }
         // A tap you can feel (#305): light for a set, firmer for an exercise's last one; a PR's buzz beats both.
         // Unticking: nothing.
         if !flagPR(e, s), let x = current?.exercises[e], x.sets[s].done {
