@@ -515,21 +515,28 @@ def _instant(v):
 
 
 def save_log(conn, uid, doc_id, body, now):
-    """The tracker's save. body: {status?, log?, rating?, finishedAt?, name?, assignedFor?}. A doc id the user doesn't
-    have yet is a workout logged with no plan: it is made (it needs a log; name, and assignedFor as YYYY-MM-DD). The
-    log is the tracker's whole list: exercises by exId (an exId the workout doesn't have is one the user added), sets
-    by position; sets past the log's are cleared, and an exercise the user added and then took out is marked removed.
-    The plan's columns are never touched. One transaction. Returns {'ok': True} or {'ok': False, 'error': ...}."""
+    """The tracker's save. body: {status?, log?, rating?, finishedAt?, name?, assignedFor?, baseUpdatedAt?}. A doc id
+    the user doesn't have yet is a workout logged with no plan: it is made (it needs a log; name, and assignedFor as
+    YYYY-MM-DD). The log is the tracker's whole list: exercises by exId (an exId the workout doesn't have is one the
+    user added), sets by position; sets past the log's are cleared, and an exercise the user added and then took out
+    is marked removed. The plan's columns are never touched. One transaction.
+    baseUpdatedAt (#302): the updatedAt of the copy the client built this save on. If the workout changed since (the
+    web, the phone, the coach), nothing is written and the answer is 'stale' with the server's copy: a stale draft
+    never overwrites newer data. Without it the save goes through, so older app builds keep working.
+    Returns {'ok': True, 'updatedAt'} or {'ok': False, 'error': ..., 'workout'?}."""
     status, log = body.get('status'), body.get('log')
     if status is not None and status not in STATUSES:
         return {'ok': False, 'error': f'status: one of {", ".join(STATUSES)}'}
     if log is not None and not (isinstance(log, list) and all(isinstance(x, dict) for x in log)):
         return {'ok': False, 'error': 'log: a list of exercises'}
     with conn.transaction():
-        found = _rows(conn, 'SELECT id, source, status, started_at, finished_at FROM training.workouts '
-                            'WHERE uid = %s AND doc_id = %s', [uid, doc_id])
+        found = _rows(conn, 'SELECT id, source, status, started_at, finished_at, updated_at FROM training.workouts '
+                            'WHERE uid = %s AND doc_id = %s FOR UPDATE', [uid, doc_id])
         if not found and log is None:
             return {'ok': False, 'error': 'not found'}
+        if found and _stale(found[0]['updated_at'], body.get('baseUpdatedAt')):
+            return {'ok': False, 'error': 'stale',
+                    'workout': {'docId': doc_id, **_doc(_load(conn, uid, doc_id=doc_id)[0])}}
         w = found[0] if found else {
             'id': training.write(conn, TRACKER, 'workout', uid=uid, doc_id=doc_id, name=str(body.get('name') or 'Workout'),
                                  date=_day(body.get('assignedFor') or _iso(now)), status='in progress', source='wilo',
@@ -548,7 +555,18 @@ def save_log(conn, uid, doc_id, body, now):
         training.write(conn, TRACKER, 'workout', w['id'], **fields)
         if log is not None:
             _pg_save_log(conn, w['id'], log, w['source'] == 'hevy')
-    return {'ok': True}
+    return {'ok': True, 'updatedAt': _iso(now)}
+
+
+def _stale(updated_at, base):
+    """Whether the workout changed after base, the updatedAt the client loaded (as _iso gives it, to the ms).
+    No base (an older client) or a row never saved: not stale."""
+    if base is None or updated_at is None:
+        return False
+    b = _instant(base)
+    if b is None or b.tzinfo is None:
+        return True  # a base we can't read can't prove the copy is current
+    return updated_at.replace(microsecond=updated_at.microsecond // 1000 * 1000) > b
 
 
 def _pg_save_log(conn, wid, log, hevy):
