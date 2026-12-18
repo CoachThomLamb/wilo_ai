@@ -105,6 +105,22 @@ final class ChatModel {
         await send(choice)
     }
 
+    /// "How's Wilo doing?" only once in a while: in one chat a week, not every chat.
+    var asksRating: Bool {
+        guard log.asksRating, let id = log.chatId else { return false }
+        let d = UserDefaults.standard
+        if d.string(forKey: "ratingChat") == id { return true }
+        let last = d.object(forKey: "ratingAskedAt") as? Date ?? .distantPast
+        return Date().timeIntervalSince(last) > 7 * 86_400
+    }
+
+    /// The question was shown in this chat: it stays here, and no other chat asks for a week.
+    func ratingShown() {
+        guard let id = log.chatId, UserDefaults.standard.string(forKey: "ratingChat") != id else { return }
+        UserDefaults.standard.set(id, forKey: "ratingChat")
+        UserDefaults.standard.set(Date(), forKey: "ratingAskedAt")
+    }
+
     func rate(_ rating: String) {
         guard let chatId = log.chatId else { return }
         log.rated = rating

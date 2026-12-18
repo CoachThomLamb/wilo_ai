@@ -197,9 +197,12 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
         case "/chat":
             let body = request.httpBody ?? request.httpBodyStream.map(Self.read) ?? Data()
             let message = ((try? JSONSerialization.jsonObject(with: body)) as? [String: Any])?["message"] as? String ?? ""
+            // Each new chat gets its own id, like the server's.
+            let chatId = ((try? JSONSerialization.jsonObject(with: body)) as? [String: Any])?["chatId"] as? String
+                ?? "demo-chat-\(UUID().uuidString.prefix(8))"
             // A pretend coach, slow enough to see "Thinking…": asks with buttons, and "Yes, lighter" changes the plan.
             DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { [self] in
-                var out: [String: Any] = ["chatId": "demo-chat", "tools": [String]()]
+                var out: [String: Any] = ["chatId": chatId, "tools": [String]()]
                 let m = message.lowercased()
                 Self.lock.lock(); let none = Self.empty; Self.lock.unlock()
                 // The first-open and coming-back buttons (#305), as coach.md answers them.

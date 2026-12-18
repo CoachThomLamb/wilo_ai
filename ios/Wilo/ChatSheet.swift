@@ -5,7 +5,6 @@ import WiloCore
 /// full to read. Wilo's buttons send a tap as your answer; hold a message to copy it (native text selection).
 struct ChatSheet: View {
     @Environment(ChatModel.self) private var chat
-    @Environment(\.dismiss) private var dismiss
     @State private var text = ""
     @State private var note = ""
     @FocusState private var typing: Bool
@@ -45,17 +44,8 @@ struct ChatSheet: View {
             // background shows the workout behind, changing as the coach changes it.
             .modifier(ClearNavigationBackground())
             .safeAreaInset(edge: .bottom) { inputBar }
-            .navigationTitle("Wilo")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(.hidden, for: .navigationBar)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("New") { chat.start(); text = ""; typing = true }.disabled(chat.busy)
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Close") { dismiss() }
-                }
-            }
+            // No top bar (#305): swipe down to close; a new chat starts each day by itself.
+            .toolbar(.hidden, for: .navigationBar)
         }
     }
 
@@ -96,7 +86,7 @@ struct ChatSheet: View {
                 }
             }
             .padding(.top, 6)
-        } else if chat.log.asksRating && chat.waitlist == nil {
+        } else if chat.asksRating && chat.waitlist == nil {
             VStack(spacing: 8) {
                 Text("How's Wilo doing?").font(.subheadline).foregroundStyle(.secondary)
                 HStack(spacing: 8) {
@@ -108,6 +98,7 @@ struct ChatSheet: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.top, 6)
+            .onAppear { chat.ratingShown() }
         }
     }
 

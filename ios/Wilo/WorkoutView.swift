@@ -36,7 +36,7 @@ struct WorkoutView: View {
         .sheet(isPresented: $chatting) {
             ChatSheet()
                 // Pulling down steps it smaller (full, half, then just the title and the message box) before it closes.
-                .presentationDetents([.height(190), .medium, .large], selection: $chatSize)
+                .presentationDetents([.height(190), .medium, .tall], selection: $chatSize)
                 .presentationBackgroundInteraction(.enabled(upThrough: .medium))
                 // See-through, so the workout shows under the chat while you talk.
                 .presentationBackground(Theme.stone.opacity(0.55))
@@ -47,7 +47,7 @@ struct WorkoutView: View {
             if loaded && tracker.current == nil && chat.waitlist == nil && !chatting {
                 chat.refreshDay()
                 chat.greeting = chat.log.messages.isEmpty
-                openChat(.large)
+                openChat(.tall)
             }
         }
         // A workout for today just landed (the coach planned it): drop the chat to half so you see it.
@@ -117,7 +117,7 @@ struct WorkoutView: View {
             // Show, don't tell (#305): bring the card the chat just changed into the half the chat leaves.
             .onChange(of: tracker.flashed) { _, lit in
                 // The coach changed the workout while the chat is full: drop it to half so the change shows.
-                if !lit.isEmpty && chatting && chatSize == .large { chatSize = .medium }
+                if !lit.isEmpty && chatting && chatSize == .tall { chatSize = .medium }
                 guard let e = tracker.current?.exercises.firstIndex(where: { lit.contains($0.exId) }) else { return }
                 withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(e, anchor: .top) }
             }
@@ -128,7 +128,7 @@ struct WorkoutView: View {
             } description: {
                 Text("Ask Wilo to plan one.")
             } actions: {
-                Button("Ask Wilo") { chat.greeting = chat.log.messages.isEmpty; openChat(.large) }
+                Button("Ask Wilo") { chat.greeting = chat.log.messages.isEmpty; openChat(.tall) }
                     .buttonStyle(.borderedProminent).tint(Theme.moss)
             }
         } else {
@@ -195,7 +195,7 @@ struct WorkoutView: View {
 
     /// The bar under the workout that opens the chat (the web's chat bar): half height, so the workout stays usable.
     private var chatBar: some View {
-        Button { openChat(tracker.current == nil ? .large : .medium) } label: {
+        Button { openChat(tracker.current == nil ? .tall : .medium) } label: {
             HStack(spacing: 10) {
                 Image(systemName: "bubble.left.and.text.bubble.right.fill")
                 Text(chat.log.messages.last.map { $0.role == .coach ? $0.text : "Ask Wilo" } ?? "Ask Wilo")
@@ -220,7 +220,7 @@ struct WorkoutView: View {
         chat.refreshDay()
         chatSize = size
         chatting = true
-        if size != .large { jump += 1 }  // the set you're on, in the half the chat leaves
+        if size != .tall { jump += 1 }  // the set you're on, in the half the chat leaves
     }
 
     /// Scroll so the exercise with the next set to do sits at the top. Not on a finished workout or another day.
@@ -542,4 +542,10 @@ private struct RestBar: View {
     }
 
     static func clock(_ secs: Int) -> String { "\(secs / 60):" + String(format: "%02d", secs % 60) }
+}
+
+extension PresentationDetent {
+    /// The chat's tallest size: 90%, not full. At full height iOS stops drawing the workout behind the sheet,
+    /// so the see-through chat would show nothing; at 90% the workout stays live under it.
+    static let tall = PresentationDetent.fraction(0.9)
 }
