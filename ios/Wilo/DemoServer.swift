@@ -20,6 +20,7 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) private static var streams: [DemoServer] = []
     nonisolated(unsafe) static var saves: [[String: Any]] = []
     /// `-demoEmpty`: no workout today until you ask the pretend coach to plan one (chat-first, #222).
+    nonisolated(unsafe) private static var failFirst = ProcessInfo.processInfo.arguments.contains("-demoFailFirst")
     nonisolated(unsafe) private static var empty = ProcessInfo.processInfo.arguments.contains("-demoEmpty")
 
     private static func start() -> [String: Any] {
@@ -53,20 +54,36 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
             ["exId": "l1", "name": "Squat", "sets": [["lbs": 185, "reps": 5, "done": true], ["lbs": 195, "reps": 5, "done": true]]],
             ["exId": "l2", "name": "Romanian deadlift", "sets": [["lbs": 135, "reps": 8, "done": true]]],
         ]
-        return [
+        // `-demoPast N`: only the last N of them (0 is a brand-new account; 1 is someone back after one workout).
+        let args = ProcessInfo.processInfo.arguments
+        let keep = args.firstIndex(of: "-demoPast").flatMap { $0 + 1 < args.count ? Int(args[$0 + 1]) : nil } ?? 3
+        return Array([
             ["docId": "demo-legs-old", "name": "Legs", "status": "done", "assignedFor": day(7), "exercises": legs, "log": legs,
              "finishedAt": day(7) + "T18:00:00Z"],
             ["docId": "demo-pull", "name": "Pull", "status": "done", "assignedFor": day(3), "exercises": pull, "log": pull,
              "finishedAt": day(3) + "T18:00:00Z"],
             ["docId": "demo-push", "name": "Push", "status": "done", "assignedFor": day(1), "exercises": push, "log": push,
              "rating": "good", "finishedAt": day(1) + "T18:00:00Z"],
-        ]
+        ].suffix(keep))
     }()
+
+    /// The plan before the last coach change, for "Undo".
+    nonisolated(unsafe) private static var undoPlan: [[String: Any]]?
+
+    /// "Undo": the plan as it was before the coach's last change.
+    static func undoChange() {
+        lock.lock()
+        if let p = undoPlan { doc["exercises"] = p; doc["changes"] = (doc["changes"] as? Int ?? 1) + 1; undoPlan = nil }
+        let open = streams
+        lock.unlock()
+        for s in open { s.client?.urlProtocol(s, didLoad: Data("data: changed\n\n".utf8)) }
+    }
 
     /// The coach adds an exercise and lowers the last squat set, and every open live stream hears about it.
     static func coachChange() {
         lock.lock()
         var plan = doc["exercises"] as? [[String: Any]] ?? []
+        undoPlan = plan
         if var squat = plan.first, var sets = squat["sets"] as? [[String: Any]], !sets.isEmpty {
             sets[sets.count - 1]["lbs"] = 215
             squat["sets"] = sets
@@ -126,6 +143,9 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
         let path = request.url?.path ?? ""
         switch path {
         case "/tracker/workouts":
+            // -demoFailFirst: the first fetch fails, as when the server is waking up.
+            Self.lock.lock(); let fail = Self.failFirst; Self.failFirst = false; Self.lock.unlock()
+            if fail { reply(503, Data("{}".utf8)); return }
             let w = Self.latest
             Self.lock.lock(); let none = Self.empty; Self.lock.unlock()
             reply(200, try! JSONSerialization.data(withJSONObject: ["workouts": Self.past + (none ? [] : [w])]))
@@ -177,13 +197,34 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
         case "/chat":
             let body = request.httpBody ?? request.httpBodyStream.map(Self.read) ?? Data()
             let message = ((try? JSONSerialization.jsonObject(with: body)) as? [String: Any])?["message"] as? String ?? ""
+            // Each new chat gets its own id, like the server's.
+            let chatId = ((try? JSONSerialization.jsonObject(with: body)) as? [String: Any])?["chatId"] as? String
+                ?? "demo-chat-\(UUID().uuidString.prefix(8))"
             // A pretend coach, slow enough to see "Thinking…": asks with buttons, and "Yes, lighter" changes the plan.
             DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { [self] in
-                var out: [String: Any] = ["chatId": "demo-chat", "tools": [String]()]
-                if message.lowercased().contains("plan") {
+                var out: [String: Any] = ["chatId": chatId, "tools": [String]()]
+                let m = message.lowercased()
+                Self.lock.lock(); let none = Self.empty; Self.lock.unlock()
+                // The first-open and coming-back buttons (#305), as coach.md answers them.
+                if m == "track what i'm doing" {
+                    out["reply"] = "What are you doing?"
+                } else if m == "tell me what to do" {
+                    out["reply"] = "Where are you training?"
+                    out["choices"] = ["Full gym", "Home gym", "No equipment"]
+                } else if m == "undo" {
+                    Self.undoChange()
+                    out["reply"] = "Put it back."
+                    out["tools"] = ["change_workout"]
+                } else if m == "add an exercise" || m == "swap an exercise" {
+                    Self.coachChange()
+                    out["reply"] = "Done"
+                    out["tools"] = ["change_workout"]
+                } else if m == "remove what i skipped" {
+                    out["reply"] = "Done"
+                } else if none || m.contains("plan") || m.contains("same workout") {
                     Self.lock.lock(); Self.empty = false; let open = Self.streams; Self.lock.unlock()
                     for o in open { o.client?.urlProtocol(o, didLoad: Data("data: changed\n\n".utf8)) }
-                    out["reply"] = "Planned: Legs, about 45 minutes. Squats, Romanian deadlifts and planks. It's on your screen."
+                    out["reply"] = "Done"
                     out["tools"] = ["assign_workout"]
                 } else if message.lowercased().contains("lighter") {
                     Self.coachChange()

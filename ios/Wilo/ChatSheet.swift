@@ -5,7 +5,6 @@ import WiloCore
 /// full to read. Wilo's buttons send a tap as your answer; hold a message to copy it (native text selection).
 struct ChatSheet: View {
     @Environment(ChatModel.self) private var chat
-    @Environment(\.dismiss) private var dismiss
     @State private var text = ""
     @State private var note = ""
     @FocusState private var typing: Bool
@@ -21,10 +20,11 @@ struct ChatSheet: View {
                             let state = chat.log.choiceState(i)
                             if state != .none, let choices = m.choices {
                                 ChoiceRow(choices: choices, picked: m.picked, open: state == .open && !chat.busy) { c in
-                                    Task { await chat.pick(c, at: i) }
+                                    tap(); Task { await chat.pick(c, at: i) }
                                 }
                             }
                         }
+                        help
                         if chat.busy { Thinking() }
                         if let error = chat.error {
                             Text(error).font(.subheadline).foregroundStyle(Theme.clay).padding(.horizontal, 4)
@@ -39,34 +39,40 @@ struct ChatSheet: View {
                 .onChange(of: chat.busy) { scrollDown(proxy) }
                 .onAppear { proxy.scrollTo("end") }
             }
-            .background(Color.clear)  // the sheet's see-through background shows the workout behind
+            .background(Color.clear)
+            // The NavigationStack paints a solid background of its own: clear it, so the sheet's see-through
+            // background shows the workout behind, changing as the coach changes it.
+            .modifier(ClearNavigationBackground())
             .safeAreaInset(edge: .bottom) { inputBar }
-            .navigationTitle("Wilo")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(.hidden, for: .navigationBar)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("New") { chat.start(); text = ""; typing = true }.disabled(chat.busy)
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Close") { dismiss() }
-                }
-            }
+            // No top bar (#305): swipe down to close; a new chat starts each day by itself.
+            .toolbar(.hidden, for: .navigationBar)
         }
     }
 
     @ViewBuilder private var intro: some View {
         if let w = chat.waitlist {
             Bubble(message: ChatMessage(role: .coach, text: w))
-        } else if chat.log.messages.isEmpty && chat.greeting {
+        } else if chat.greets {
             Bubble(message: ChatMessage(role: .coach, text: ChatModel.greetingText))
-            ChoiceRow(choices: ChatModel.chips, picked: nil, open: !chat.busy) { c in Task { await chat.send(c) } }
-        } else if chat.log.messages.isEmpty {
-            Text("Ask your coach: plan this week, swap an exercise, how did bench go?\nHold a message to copy it.")
-                .font(.subheadline).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity).multilineTextAlignment(.center).padding(.vertical, 24)
+            ChoiceRow(choices: ChatModel.chips, picked: nil, open: !chat.busy) { c in tap(); Task { await chat.send(c) } }
         }
     }
+
+    /// Undo after the coach changed the workout, then the help buttons, when nothing else is waiting on an answer.
+    @ViewBuilder private var help: some View {
+        let last = chat.log.messages.indices.last
+        let asking = last.map { chat.log.choiceState($0) == .open } ?? false
+        if !chat.busy && chat.waitlist == nil && !chat.greets && !asking {
+            let buttons = (chat.undoable ? ["Undo"] : []) + chat.helpChips
+            if !buttons.isEmpty {
+                ChoiceRow(choices: buttons, picked: nil, open: true) { c in tap(); Task { await chat.send(c) } }
+                    .padding(.top, 2)
+            }
+        }
+    }
+
+    /// A light tick under the finger for every button (#305).
+    private func tap() { UISelectionFeedbackGenerator().selectionChanged() }
 
     @ViewBuilder private var rating: some View {
         if let thanks = chat.thanks {
@@ -80,7 +86,7 @@ struct ChatSheet: View {
                 }
             }
             .padding(.top, 6)
-        } else if chat.log.asksRating && chat.waitlist == nil {
+        } else if chat.asksRating && chat.waitlist == nil {
             VStack(spacing: 8) {
                 Text("How's Wilo doing?").font(.subheadline).foregroundStyle(.secondary)
                 HStack(spacing: 8) {
@@ -92,6 +98,7 @@ struct ChatSheet: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.top, 6)
+            .onAppear { chat.ratingShown() }
         }
     }
 
@@ -218,5 +225,12 @@ private struct Flow: Layout {
             rows[rows.count - 1] = r
         }
         return rows
+    }
+}
+
+/// iOS 18+: clear the NavigationStack's own background (on 17 the chat stays solid).
+private struct ClearNavigationBackground: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) { content.containerBackground(.clear, for: .navigation) } else { content }
     }
 }

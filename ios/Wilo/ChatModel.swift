@@ -12,14 +12,29 @@ final class ChatModel {
     private(set) var error: String?
     /// Set when this account isn't on the invite list yet: Wilo's waitlist words, shown instead of the chat.
     private(set) var waitlist: String?
-    /// Wilo opens an empty day with a greeting and two chips; the server never sees it until you answer.
+    /// Set when the chat opens on an empty day; the greeting shows only for a new account (`greets`).
     var greeting = false
+    /// The greeting shows on an empty chat, once the workouts are in: before that a returning account would look new.
+    var greets: Bool { greeting && log.messages.isEmpty && tracker.fetched && !tracker.hasTracked }
     /// After "Bad" or "Great": asking what to do better, or what made it great.
     private(set) var ratingNote: String?
     private(set) var thanks: String?
 
-    static let greetingText = "Nothing on for today. What are you training? Or tell me what you already did and I'll log it."
-    static let chips = ["Plan today's workout", "Log a workout I did"]
+    /// The greeting is for a new account only (#305): nothing tracked yet, so Wilo asks how it can help, on two buttons.
+    /// Anyone who has tracked with Wilo just gets the chat box: they lead.
+    static let greetingText = "I'm Wilo. Want me to track what you're doing, or tell you what to do?"
+    static let chips = ["Track what I'm doing", "Tell me what to do"]
+
+    /// Help while a workout is on screen (#305): the changes people ask for most, and near the end, with sets left
+    /// unticked, clearing them. None on a finished workout or another day.
+    var helpChips: [String] {
+        guard let c = tracker.current, !c.finished, !tracker.browsing else { return [] }
+        return ["Swap an exercise", "Add an exercise"] + (nearTheEnd(c.exercises) ? ["Remove what I skipped"] : [])
+    }
+
+    /// The coach's last reply changed a workout: Undo asks it to put it back (coach.md: "undo" puts it back).
+    private(set) var undoable = false
+    static let workoutTools: Set<String> = ["assign_workout", "change_workout", "delete_workout", "reopen_workout"]
 
     private let session: Session
     private let tracker: TrackerModel
@@ -39,6 +54,7 @@ final class ChatModel {
     /// "New": a fresh chat now.
     func start() {
         log = ChatLog(day: TrackerModel.today())
+        undoable = false
         error = nil
         ratingNote = nil
         thanks = nil
@@ -49,8 +65,9 @@ final class ChatModel {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !busy else { return }
         refreshDay()
-        if greeting && log.messages.isEmpty { log.messages.append(ChatMessage(role: .coach, text: Self.greetingText)) }
+        if greets { log.messages.append(ChatMessage(role: .coach, text: Self.greetingText)) }
         greeting = false
+        undoable = false
         log.messages.append(ChatMessage(role: .me, text: text))
         log.lastAt = Date()
         error = nil
@@ -68,6 +85,7 @@ final class ChatModel {
             log.trim()
             // The coach may have planned or changed a workout: the live updates bring it too, this is sooner.
             if !reply.tools.isEmpty { await tracker.refresh() }
+            undoable = !Self.workoutTools.isDisjoint(with: reply.tools)
         } catch let f as WiloAPI.Failure where WiloAPI.plainChatRefusal(f) {
             error = f.message
         } catch let f as WiloAPI.Failure where f.notFound {
@@ -85,6 +103,22 @@ final class ChatModel {
         guard log.choiceState(i) == .open, !busy else { return }
         log.messages[i].picked = choice
         await send(choice)
+    }
+
+    /// "How's Wilo doing?" only once in a while: in one chat a week, not every chat.
+    var asksRating: Bool {
+        guard log.asksRating, let id = log.chatId else { return false }
+        let d = UserDefaults.standard
+        if d.string(forKey: "ratingChat") == id { return true }
+        let last = d.object(forKey: "ratingAskedAt") as? Date ?? .distantPast
+        return Date().timeIntervalSince(last) > 7 * 86_400
+    }
+
+    /// The question was shown in this chat: it stays here, and no other chat asks for a week.
+    func ratingShown() {
+        guard let id = log.chatId, UserDefaults.standard.string(forKey: "ratingChat") != id else { return }
+        UserDefaults.standard.set(id, forKey: "ratingChat")
+        UserDefaults.standard.set(Date(), forKey: "ratingAskedAt")
     }
 
     func rate(_ rating: String) {

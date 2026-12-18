@@ -22,9 +22,9 @@ struct WorkoutView: View {
     var body: some View {
         NavigationStack {
             content
-                .navigationTitle(tracker.current == nil ? "Wilo" : "")
-                .navigationBarTitleDisplayMode(.inline)
                 .toolbar { toolbar }
+                // One bar on top (#305): account, ‹ day ›, Done. No navigation bar above it.
+                .toolbar(.hidden, for: .navigationBar)
                 // Under the day bar and rest countdown, so the PR banner never hides them.
                 .overlay(alignment: .top) { PRBanner() }
                 .safeAreaInset(edge: .top, spacing: 0) { topBar }
@@ -32,15 +32,14 @@ struct WorkoutView: View {
                 .refreshable { await tracker.refresh() }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Theme.stone)
-                .toolbarBackground(Theme.stone, for: .navigationBar)
         }
         .sheet(isPresented: $chatting) {
             ChatSheet()
                 // Pulling down steps it smaller (full, half, then just the title and the message box) before it closes.
-                .presentationDetents([.height(190), .medium, .large], selection: $chatSize)
+                .presentationDetents([.height(190), .medium, .tall], selection: $chatSize)
                 .presentationBackgroundInteraction(.enabled(upThrough: .medium))
                 // See-through, so the workout shows under the chat while you talk.
-                .presentationBackground(Theme.stone.opacity(0.72))
+                .presentationBackground(Theme.stone.opacity(0.55))
         }
         .onChange(of: phase) { _, now in if now == .active { jump += 1 } }
         // Chat-first (#222): a day with nothing on it opens with Wilo's chat, full, Wilo speaking first.
@@ -48,7 +47,7 @@ struct WorkoutView: View {
             if loaded && tracker.current == nil && chat.waitlist == nil && !chatting {
                 chat.refreshDay()
                 chat.greeting = chat.log.messages.isEmpty
-                openChat(.large)
+                openChat(.tall)
             }
         }
         // A workout for today just landed (the coach planned it): drop the chat to half so you see it.
@@ -56,7 +55,7 @@ struct WorkoutView: View {
             if chatting && old == nil && new != nil { chatSize = .medium }
             jump += 1
         }
-        .sheet(isPresented: $finishing) { FinishSheet().presentationDetents([.medium]).presentationBackground(Theme.stone) }
+        .sheet(isPresented: $finishing) { FinishSheet().presentationDetents([.medium, .large]).presentationBackground(Theme.stone) }
         // App Store 5.1.1(v): the account and everything in it can be deleted from the app.
         .alert("Delete your account?", isPresented: $confirmDelete) {
             Button("Delete everything", role: .destructive) {
@@ -115,6 +114,13 @@ struct WorkoutView: View {
             .background(Theme.stone)
             .onAppear { goToNext(proxy, c, animated: false) }
             .onChange(of: jump) { goToNext(proxy, c, animated: true) }
+            // Show, don't tell (#305): bring the card the chat just changed into the half the chat leaves.
+            .onChange(of: tracker.flashed) { _, lit in
+                // The coach changed the workout while the chat is full: drop it to half so the change shows.
+                if !lit.isEmpty && chatting && chatSize == .tall { chatSize = .medium }
+                guard let e = tracker.current?.exercises.firstIndex(where: { lit.contains($0.exId) }) else { return }
+                withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(e, anchor: .top) }
+            }
             }
         } else if tracker.loaded {
             ContentUnavailableView {
@@ -122,7 +128,7 @@ struct WorkoutView: View {
             } description: {
                 Text("Ask Wilo to plan one.")
             } actions: {
-                Button("Ask Wilo") { chat.greeting = chat.log.messages.isEmpty; openChat(.large) }
+                Button("Ask Wilo") { chat.greeting = chat.log.messages.isEmpty; openChat(.tall) }
                     .buttonStyle(.borderedProminent).tint(Theme.moss)
             }
         } else {
@@ -135,41 +141,51 @@ struct WorkoutView: View {
     }
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
-        ToolbarItem(placement: .topBarLeading) {
-            Menu {
-                if let email = session.email { Text(email) }
-                Button("Refresh", systemImage: "arrow.clockwise") { Task { await tracker.refresh() } }
-                #if DEBUG
-                if DemoServer.enabled {
-                    Button("Demo: coach changes the plan", systemImage: "person.badge.clock") { DemoServer.coachChange() }
-                }
-                #endif
-                #if DEBUG
-                Toggle("Local server (localhost:8000)", isOn: Binding(get: { session.useLocalServer },
-                                                                      set: { session.useLocalServer = $0 }))
-                #endif
-                Button("Rest timer: \(restLabel)", systemImage: "timer") {
-                    let steps = TrackerModel.restSteps
-                    tracker.restSeconds = steps[((steps.firstIndex(of: tracker.restSeconds) ?? 0) + 1) % steps.count]
-                }
-                Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right") {
-                    tracker.signedOut()
-                    chat.signedOut()
-                    session.signOut()
-                }
-                Button("Delete account…", systemImage: "trash", role: .destructive) { confirmDelete = true }
-            } label: {
-                Image(systemName: "person.crop.circle")
-            }
-        }
-        if let c = tracker.current {
-            ToolbarItem(placement: .topBarTrailing) {
-                if c.finished { Button("Done ✓") { confirmReopen = true } }
-            }
-        }
         ToolbarItemGroup(placement: .keyboard) {
             Spacer()
             Button("Done") { typing = false }
+        }
+    }
+
+    /// The account menu: the person icon at the right end of the day bar.
+    private var accountMenu: some View {
+        Menu {
+            if let email = session.email { Text(email) }
+            Button("Refresh", systemImage: "arrow.clockwise") { Task { await tracker.refresh() } }
+            #if DEBUG
+            if DemoServer.enabled {
+                Button("Demo: coach changes the plan", systemImage: "person.badge.clock") { DemoServer.coachChange() }
+            }
+            #endif
+            #if DEBUG
+            Toggle("Local server (localhost:8000)", isOn: Binding(get: { session.useLocalServer },
+                                                                  set: { session.useLocalServer = $0 }))
+            #endif
+            Button("Rest timer: \(restLabel)", systemImage: "timer") {
+                let steps = TrackerModel.restSteps
+                tracker.restSeconds = steps[((steps.firstIndex(of: tracker.restSeconds) ?? 0) + 1) % steps.count]
+            }
+            Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right") {
+                tracker.signedOut()
+                chat.signedOut()
+                session.signOut()
+            }
+            Button("Delete account…", systemImage: "trash", role: .destructive) { confirmDelete = true }
+        } label: {
+            Image(systemName: "person.crop.circle")
+        }
+        .font(.system(size: 22))
+        .foregroundStyle(Theme.moss)
+        .frame(width: 40, height: 40)
+        .accessibilityLabel("Account")
+    }
+
+    /// "Done ✓" under the day on a finished workout: tap to reopen it.
+    @ViewBuilder private var doneBadge: some View {
+        if let c = tracker.current, c.finished {
+            Button("Done ✓") { confirmReopen = true }
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.moss)
         }
     }
 
@@ -179,7 +195,7 @@ struct WorkoutView: View {
 
     /// The bar under the workout that opens the chat (the web's chat bar): half height, so the workout stays usable.
     private var chatBar: some View {
-        Button { openChat(tracker.current == nil ? .large : .medium) } label: {
+        Button { openChat(tracker.current == nil ? .tall : .medium) } label: {
             HStack(spacing: 10) {
                 Image(systemName: "bubble.left.and.text.bubble.right.fill")
                 Text(chat.log.messages.last.map { $0.role == .coach ? $0.text : "Ask Wilo" } ?? "Ask Wilo")
@@ -204,7 +220,7 @@ struct WorkoutView: View {
         chat.refreshDay()
         chatSize = size
         chatting = true
-        if size != .large { jump += 1 }  // the set you're on, in the half the chat leaves
+        if size != .tall { jump += 1 }  // the set you're on, in the half the chat leaves
     }
 
     /// Scroll so the exercise with the next set to do sits at the top. Not on a finished workout or another day.
@@ -220,7 +236,7 @@ struct WorkoutView: View {
     /// ‹ day › and, while resting, the rest countdown right under it: readable at a glance.
     private var topBar: some View {
         VStack(spacing: 0) {
-            if tracker.loaded { DayBar() }
+            if tracker.loaded { DayBar(account: accountMenu, badge: doneBadge) }
             if let until = tracker.restUntil { RestBar(until: until) }
         }
     }
@@ -274,31 +290,39 @@ struct WorkoutView: View {
 }
 
 /// ‹ day ›: step through other days' workouts, like the web's timeline bar. Tap the day to come back to today.
-private struct DayBar: View {
+/// ‹ at the far left, › next to the account menu at the far right; "Done ✓" sits under the day.
+private struct DayBar<Account: View, Badge: View>: View {
     @Environment(TrackerModel.self) private var tracker
     @State private var moving = false
+    let account: Account
+    let badge: Badge
 
     var body: some View {
         let today = TrackerModel.today()
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             step(-1, "chevron.left", "Earlier workout")
+            VStack(spacing: 0) {
             Button { move { await tracker.goToday() } } label: {
                 VStack(spacing: 2) {
                     Text(dayLabel(tracker.dayShown, today: today))
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.primary)
-                    if !tracker.dayState.isEmpty || tracker.dayShown != today {
-                        Text(tracker.dayShown != today && tracker.dayState.isEmpty ? "Tap for today" : tracker.dayState)
+                    // "Done" is its own button under the day (tap to reopen); the other states go here.
+                    if (!tracker.dayState.isEmpty && tracker.dayState != "Done") || (tracker.dayShown != today && tracker.dayState.isEmpty) {
+                        Text(tracker.dayState.isEmpty ? "Tap for today" : tracker.dayState)
                             .font(.system(size: 12))
                             .foregroundStyle(tracker.dayState == "Done" ? Theme.moss : Theme.bark)
                     }
                 }
-                .frame(maxWidth: .infinity, minHeight: 40)
+                .frame(maxWidth: .infinity, minHeight: 34)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityHint(tracker.dayShown == today ? "" : "Goes back to today")
+            badge
+            }
             step(1, "chevron.right", "Later workout")
+            account
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
@@ -310,7 +334,7 @@ private struct DayBar: View {
         Button { move { await tracker.go(delta) } } label: {
             Image(systemName: symbol)
                 .font(.system(size: 18, weight: .semibold))
-                .frame(width: 48, height: 40)
+                .frame(width: 40, height: 36)
                 .background(Theme.field, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.bark.opacity(0.25)))
         }
@@ -346,9 +370,12 @@ private struct ExerciseSection: View {
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(Theme.moss)
                 .padding(.bottom, 4)
-            if !exercise.note.isEmpty {
-                Text(exercise.note).font(.system(size: 16)).foregroundStyle(Theme.bark).padding(.bottom, 8)
-            }
+            // Your note, typed while you train (the web's "Add note"); one quiet line when empty.
+            TextField("Add note", text: Binding(get: { exercise.note }, set: { tracker.setNote(index, $0) }), axis: .vertical)
+                .font(.system(size: 15))
+                .foregroundStyle(Theme.bark)
+                .focused(typing)
+                .padding(.bottom, 6)
             if !exercise.cue.isEmpty {
                 (Text("Coach  ").foregroundStyle(Theme.moss).fontWeight(.medium) + Text(exercise.cue))
                     .font(.system(size: 13))
@@ -384,6 +411,8 @@ private struct ExerciseSection: View {
         .padding(.horizontal, 16)
         .padding(.top, 14)
         .padding(.bottom, 10)
+        // Just changed by the coach (or the web): a short glow, then it fades (#305).
+        .background(Theme.moss.opacity(tracker.flashed.contains(exercise.exId) ? 0.18 : 0))
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.bark.opacity(0.2)).frame(height: 1) }
     }
 }
@@ -513,4 +542,10 @@ private struct RestBar: View {
     }
 
     static func clock(_ secs: Int) -> String { "\(secs / 60):" + String(format: "%02d", secs % 60) }
+}
+
+extension PresentationDetent {
+    /// The chat's tallest size: 90%, not full. At full height iOS stops drawing the workout behind the sheet,
+    /// so the see-through chat would show nothing; at 90% the workout stays live under it.
+    static let tall = PresentationDetent.fraction(0.9)
 }

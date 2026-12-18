@@ -52,9 +52,9 @@ final class TrackerTests: XCTestCase {
         XCTAssertEqual(t.map(dayKey), t.map(dayKey).sorted(), "oldest first")
         let gmt = Calendar(identifier: .gregorian)
         var c = gmt; c.timeZone = TimeZone(identifier: "UTC")!
-        XCTAssertEqual(dayLabel("2026-12-15", today: "2026-12-15", calendar: c).prefix(8), "Today · ")
-        XCTAssertTrue(dayLabel("2026-12-14", today: "2026-12-15", calendar: c).hasPrefix("Yesterday · "))
-        XCTAssertFalse(dayLabel("2026-12-09", today: "2026-12-15", calendar: c).contains("·"))
+        XCTAssertEqual(dayLabel("2026-12-15", today: "2026-12-15", calendar: c), "Today")
+        XCTAssertFalse(dayLabel("2026-12-14", today: "2026-12-15", calendar: c).contains("Yesterday"))
+        XCTAssertTrue(dayLabel("2026-12-14", today: "2026-12-15", calendar: c).contains("14"))
         XCTAssertEqual(dayLabel("", today: "2026-12-15"), "No date")
     }
 

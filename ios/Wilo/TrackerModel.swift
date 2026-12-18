@@ -41,6 +41,8 @@ final class TrackerModel {
     private(set) var browsing = false
     /// Loaded once: false until the first fetch answers, so the screen can say "Loading…" instead of "No workout".
     private(set) var loaded = false
+    /// True once a fetch has answered: until then `workouts` is empty, so the finished count (and the greeting) can't be trusted.
+    private(set) var fetched = false
     private(set) var status = ""
     /// Resting until then: checking a set starts the rest timer (#274), shown in the app and on the lock screen.
     private(set) var restUntil: Date? {
@@ -64,6 +66,32 @@ final class TrackerModel {
     }
     static let restSteps = [0, 60, 90, 120, 180]
     private(set) var statusIsError = false
+    /// Cards that just changed from somewhere else (the coach, the web): a short highlight, so you see what the chat
+    /// did without it saying so (#305). exIds; cleared after a moment.
+    private(set) var flashed: Set<String> = []
+    private var flashClear: Task<Void, Never>?
+
+    private func flash(_ ids: Set<String>) {
+        guard !ids.isEmpty, !browsing else { return }
+        withAnimation(.easeOut(duration: 0.2)) { flashed = ids }
+        flashClear?.cancel()
+        flashClear = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.6))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.8)) { self?.flashed = [] }
+        }
+    }
+
+    /// Has this account ever tracked anything (a finished workout, or a set ticked Done)? If not, it's new: the
+    /// empty day opens with the first-open greeting (#305). Ticking without ever tapping Finish still counts.
+    var hasTracked: Bool {
+        workouts.contains { w in
+            w.status == "done" || w.log.contains { e in
+                if case .list(let sets) = e.sets { return sets.contains { $0.done == true } }
+                return false
+            }
+        }
+    }
 
     // MARK: Personal records (#236), flagged the moment a set is checked
 
@@ -91,8 +119,9 @@ final class TrackerModel {
     }
 
     /// After checking set s of exercise e: a PR? Then the banner, a buzz, and a line on the lock screen card.
-    private func flagPR(_ e: Int, _ s: Int) {
-        guard let x = current?.exercises[e], x.sets[s].done, isPR(x, x.sets[s], in: prs) else { return }
+    @discardableResult
+    private func flagPR(_ e: Int, _ s: Int) -> Bool {
+        guard let x = current?.exercises[e], x.sets[s].done, isPR(x, x.sets[s], in: prs) else { return false }
         let k = recordKey(x, x.sets[s])
         let pr = prs.first { $0.key == k && $0.lbs == (x.sets[s].lbs.value ?? 0) && $0.reps == (x.sets[s].reps.value ?? 0) }
         withAnimation(.spring(duration: 0.35)) { newPR = pr }
@@ -104,6 +133,7 @@ final class TrackerModel {
             guard !Task.isCancelled else { return }
             withAnimation { self?.newPR = nil }
         }
+        return true
     }
 
     private let session: Session
@@ -182,6 +212,7 @@ final class TrackerModel {
         do {
             apply(try await session.api.workouts())
             loaded = true
+            fetched = true
             if statusIsError { setStatus("") }
         } catch let f as WiloAPI.Failure where f.signIn {
             setStatus("Signed out by the server — sign in again", error: true)
@@ -214,7 +245,12 @@ final class TrackerModel {
         self.workouts = workouts
         defer { loadRecords() }   // the workout from the draft, on the first fetch
         let today = todaysWorkout(workouts, today: Self.today())
-        guard var c = current else { load(today); return }
+        guard var c = current else {
+            load(today)
+            // A workout just landed on an empty day (the coach planned it): light up every card.
+            if loaded, let x = current { flash(Set(x.exercises.filter { !$0.removed }.map(\.exId))) }
+            return
+        }
         guard let w = workouts.first(where: { $0.docId == c.docId }) else {
             // Gone from the server (deleted): keep it only if something was logged and not yet sent.
             if !c.exercises.contains(where: { $0.sets.contains(where: \.done) }) || today != nil { load(today) }
@@ -232,7 +268,10 @@ final class TrackerModel {
             var fresh = make(w)
             fresh.active = fresh.finished ? false : c.active
             fresh.startedAt = fresh.startedAt ?? c.startedAt
-            if fresh != c { current = fresh; writeDraft(); loadRecords() }
+            if fresh != c {
+                let lit = changedCards(old: c.exercises, new: fresh.exercises)
+                current = fresh; writeDraft(); loadRecords(); flash(lit)
+            }
             return
         }
         if w.status == "done" && !c.finished {
@@ -242,11 +281,13 @@ final class TrackerModel {
         if let name = w.name, !name.isEmpty { c.name = name }
         // The coach changed the plan since this log last saw it: merge it into what you've logged (#68, #145).
         if !c.finished && w.planVersion > c.logBase {
+            let before = c.exercises
             c.exercises = mergePlan(c.exercises, plan: w.exercises, prevPlan: c.plan)
             c.logBase = w.planVersion
             c.plan = w.exercises
             current = c
             changed()
+            flash(changedCards(old: before, new: c.exercises))
             setStatus("Your coach updated this workout")
             return
         }
@@ -296,7 +337,14 @@ final class TrackerModel {
             c.exercises[e].sets[s].done.toggle()
             if c.exercises[e].sets[s].done && c.startedAt == nil { c.startedAt = Date() }
         }
-        flagPR(e, s)
+        if let x = current?.exercises[e] {
+            LiveActivity.justDone = x.sets[s].done ? "✓ \(x.name) · set \(s + 1) done · \(LiveActivity.detail(x, s))" : ""
+        }
+        // A tap you can feel (#305): light for a set, firmer for an exercise's last one; a PR's buzz beats both.
+        // Unticking: nothing.
+        if !flagPR(e, s), let x = current?.exercises[e], x.sets[s].done {
+            UIImpactFeedbackGenerator(style: x.sets.allSatisfy(\.done) ? .medium : .light).impactOccurred()
+        }
         if !browsing { LiveActivity.sync(current, restUntil: restUntil) }
         if nextSet(current?.exercises ?? []) == nil { restUntil = nil; LiveActivity.sync(current) }
         RestAlert.schedule(until: restUntil, next: current)
@@ -328,6 +376,8 @@ final class TrackerModel {
 
     func setLbs(_ e: Int, _ s: Int, _ v: Amount) { edit { $0.exercises[e].sets[s].lbs = v } }
     func setReps(_ e: Int, _ s: Int, _ v: Amount) { edit { $0.exercises[e].sets[s].reps = v } }
+    /// Your note on an exercise ("seat 4", "left shoulder pinched"): saved with the log, like the web's "Add note".
+    func setNote(_ e: Int, _ v: String) { edit { $0.exercises[e].note = v } }
     func setCustom(_ e: Int, _ s: Int, _ v: String) { edit { $0.exercises[e].sets[s].custom = v.isEmpty ? nil : v } }
 
     /// + Add Set: a copy of the last set, not done.
@@ -437,6 +487,7 @@ final class TrackerModel {
         }
         c.finished = true
         c.active = false
+        restUntil = nil   // the workout's over: no rest countdown under the end screen
         current = c
         writeDraft()
         setStatus("Saved ✓ " + Self.time(Date()) + " · your coach will see it")
@@ -466,6 +517,7 @@ final class TrackerModel {
         recordsFor = nil
         saveTask?.cancel()
         loaded = false
+        fetched = false
     }
 
     // MARK: Draft and helpers
