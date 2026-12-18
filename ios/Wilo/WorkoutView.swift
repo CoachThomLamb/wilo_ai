@@ -116,6 +116,8 @@ struct WorkoutView: View {
             .onChange(of: jump) { goToNext(proxy, c, animated: true) }
             // Show, don't tell (#305): bring the card the chat just changed into the half the chat leaves.
             .onChange(of: tracker.flashed) { _, lit in
+                // The coach changed the workout while the chat is full: drop it to half so the change shows.
+                if !lit.isEmpty && chatting && chatSize == .large { chatSize = .medium }
                 guard let e = tracker.current?.exercises.firstIndex(where: { lit.contains($0.exId) }) else { return }
                 withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(e, anchor: .top) }
             }
@@ -145,7 +147,7 @@ struct WorkoutView: View {
         }
     }
 
-    /// The account menu: the person icon at the left of the day bar.
+    /// The account menu: the person icon at the right end of the day bar.
     private var accountMenu: some View {
         Menu {
             if let email = session.email { Text(email) }
@@ -178,11 +180,11 @@ struct WorkoutView: View {
         .accessibilityLabel("Account")
     }
 
-    /// "Done ✓" at the right of the day bar on a finished workout: tap to reopen it.
+    /// "Done ✓" under the day on a finished workout: tap to reopen it.
     @ViewBuilder private var doneBadge: some View {
         if let c = tracker.current, c.finished {
             Button("Done ✓") { confirmReopen = true }
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(Theme.moss)
         }
     }
@@ -234,7 +236,7 @@ struct WorkoutView: View {
     /// ‹ day › and, while resting, the rest countdown right under it: readable at a glance.
     private var topBar: some View {
         VStack(spacing: 0) {
-            if tracker.loaded { DayBar(leading: accountMenu, trailing: doneBadge) }
+            if tracker.loaded { DayBar(account: accountMenu, badge: doneBadge) }
             if let until = tracker.restUntil { RestBar(until: until) }
         }
     }
@@ -288,36 +290,39 @@ struct WorkoutView: View {
 }
 
 /// ‹ day ›: step through other days' workouts, like the web's timeline bar. Tap the day to come back to today.
-private struct DayBar<Leading: View, Trailing: View>: View {
+/// ‹ at the far left, › next to the account menu at the far right; "Done ✓" sits under the day.
+private struct DayBar<Account: View, Badge: View>: View {
     @Environment(TrackerModel.self) private var tracker
     @State private var moving = false
-    let leading: Leading
-    let trailing: Trailing
+    let account: Account
+    let badge: Badge
 
     var body: some View {
         let today = TrackerModel.today()
         HStack(spacing: 6) {
-            leading.frame(width: 64, alignment: .leading)
             step(-1, "chevron.left", "Earlier workout")
+            VStack(spacing: 0) {
             Button { move { await tracker.goToday() } } label: {
                 VStack(spacing: 2) {
                     Text(dayLabel(tracker.dayShown, today: today))
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.primary)
-                    // "Done" is the badge on the right; the other states go under the day.
+                    // "Done" is its own button under the day (tap to reopen); the other states go here.
                     if (!tracker.dayState.isEmpty && tracker.dayState != "Done") || (tracker.dayShown != today && tracker.dayState.isEmpty) {
                         Text(tracker.dayState.isEmpty ? "Tap for today" : tracker.dayState)
                             .font(.system(size: 12))
                             .foregroundStyle(tracker.dayState == "Done" ? Theme.moss : Theme.bark)
                     }
                 }
-                .frame(maxWidth: .infinity, minHeight: 40)
+                .frame(maxWidth: .infinity, minHeight: 34)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityHint(tracker.dayShown == today ? "" : "Goes back to today")
+            badge
+            }
             step(1, "chevron.right", "Later workout")
-            trailing.frame(width: 64, alignment: .trailing)
+            account
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
