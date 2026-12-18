@@ -18,8 +18,29 @@ final class ChatModel {
     private(set) var ratingNote: String?
     private(set) var thanks: String?
 
-    static let greetingText = "Nothing on for today. What are you training? Or tell me what you already did and I'll log it."
-    static let chips = ["Plan today's workout", "Log a workout I did"]
+    /// The empty day's greeting, by how far along this account is (#305): a new one (nothing finished yet) is asked
+    /// how Wilo can help; someone coming back gets "Welcome back", and "Plan my week" once they've finished two.
+    var greetingText: String {
+        tracker.finishedCount == 0 ? "I'm Wilo. Want me to track what you're doing, or tell you what to do?" : "Hi! Welcome back"
+    }
+    var chips: [String] {
+        switch tracker.finishedCount {
+        case 0: ["Track what I'm doing", "Tell me what to do"]
+        case 1: ["Same workout as last time", "Track what I'm doing"]
+        default: ["Same workout as last time", "Track what I'm doing", "Plan my week"]
+        }
+    }
+
+    /// Help while a workout is on screen (#305): the changes people ask for most, and near the end, with sets left
+    /// unticked, clearing them. None on a finished workout or another day.
+    var helpChips: [String] {
+        guard let c = tracker.current, !c.finished, !tracker.browsing else { return [] }
+        return ["Swap an exercise", "Add an exercise"] + (nearTheEnd(c.exercises) ? ["Remove what I skipped"] : [])
+    }
+
+    /// The coach's last reply changed a workout: Undo asks it to put it back (coach.md: "undo" puts it back).
+    private(set) var undoable = false
+    static let workoutTools: Set<String> = ["assign_workout", "change_workout", "delete_workout", "reopen_workout"]
 
     private let session: Session
     private let tracker: TrackerModel
@@ -39,6 +60,7 @@ final class ChatModel {
     /// "New": a fresh chat now.
     func start() {
         log = ChatLog(day: TrackerModel.today())
+        undoable = false
         error = nil
         ratingNote = nil
         thanks = nil
@@ -49,8 +71,9 @@ final class ChatModel {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !busy else { return }
         refreshDay()
-        if greeting && log.messages.isEmpty { log.messages.append(ChatMessage(role: .coach, text: Self.greetingText)) }
+        if greeting && log.messages.isEmpty { log.messages.append(ChatMessage(role: .coach, text: greetingText)) }
         greeting = false
+        undoable = false
         log.messages.append(ChatMessage(role: .me, text: text))
         log.lastAt = Date()
         error = nil
@@ -68,6 +91,7 @@ final class ChatModel {
             log.trim()
             // The coach may have planned or changed a workout: the live updates bring it too, this is sooner.
             if !reply.tools.isEmpty { await tracker.refresh() }
+            undoable = !Self.workoutTools.isDisjoint(with: reply.tools)
         } catch let f as WiloAPI.Failure where WiloAPI.plainChatRefusal(f) {
             error = f.message
         } catch let f as WiloAPI.Failure where f.notFound {

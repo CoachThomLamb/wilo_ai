@@ -21,10 +21,11 @@ struct ChatSheet: View {
                             let state = chat.log.choiceState(i)
                             if state != .none, let choices = m.choices {
                                 ChoiceRow(choices: choices, picked: m.picked, open: state == .open && !chat.busy) { c in
-                                    Task { await chat.pick(c, at: i) }
+                                    tap(); Task { await chat.pick(c, at: i) }
                                 }
                             }
                         }
+                        help
                         if chat.busy { Thinking() }
                         if let error = chat.error {
                             Text(error).font(.subheadline).foregroundStyle(Theme.clay).padding(.horizontal, 4)
@@ -59,14 +60,30 @@ struct ChatSheet: View {
         if let w = chat.waitlist {
             Bubble(message: ChatMessage(role: .coach, text: w))
         } else if chat.log.messages.isEmpty && chat.greeting {
-            Bubble(message: ChatMessage(role: .coach, text: ChatModel.greetingText))
-            ChoiceRow(choices: ChatModel.chips, picked: nil, open: !chat.busy) { c in Task { await chat.send(c) } }
-        } else if chat.log.messages.isEmpty {
+            Bubble(message: ChatMessage(role: .coach, text: chat.greetingText))
+            ChoiceRow(choices: chat.chips, picked: nil, open: !chat.busy) { c in tap(); Task { await chat.send(c) } }
+        } else if chat.log.messages.isEmpty && chat.helpChips.isEmpty {
             Text("Ask your coach: plan this week, swap an exercise, how did bench go?\nHold a message to copy it.")
                 .font(.subheadline).foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity).multilineTextAlignment(.center).padding(.vertical, 24)
         }
     }
+
+    /// Undo after the coach changed the workout, then the help buttons, when nothing else is waiting on an answer.
+    @ViewBuilder private var help: some View {
+        let last = chat.log.messages.indices.last
+        let asking = last.map { chat.log.choiceState($0) == .open } ?? false
+        if !chat.busy && chat.waitlist == nil && !(chat.greeting && chat.log.messages.isEmpty) && !asking {
+            let buttons = (chat.undoable ? ["Undo"] : []) + chat.helpChips
+            if !buttons.isEmpty {
+                ChoiceRow(choices: buttons, picked: nil, open: true) { c in tap(); Task { await chat.send(c) } }
+                    .padding(.top, 2)
+            }
+        }
+    }
+
+    /// A light tick under the finger for every button (#305).
+    private func tap() { UISelectionFeedbackGenerator().selectionChanged() }
 
     @ViewBuilder private var rating: some View {
         if let thanks = chat.thanks {

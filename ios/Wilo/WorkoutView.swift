@@ -56,7 +56,7 @@ struct WorkoutView: View {
             if chatting && old == nil && new != nil { chatSize = .medium }
             jump += 1
         }
-        .sheet(isPresented: $finishing) { FinishSheet().presentationDetents([.medium]).presentationBackground(Theme.stone) }
+        .sheet(isPresented: $finishing) { FinishSheet().presentationDetents([.medium, .large]).presentationBackground(Theme.stone) }
         // App Store 5.1.1(v): the account and everything in it can be deleted from the app.
         .alert("Delete your account?", isPresented: $confirmDelete) {
             Button("Delete everything", role: .destructive) {
@@ -115,6 +115,11 @@ struct WorkoutView: View {
             .background(Theme.stone)
             .onAppear { goToNext(proxy, c, animated: false) }
             .onChange(of: jump) { goToNext(proxy, c, animated: true) }
+            // Show, don't tell (#305): bring the card the chat just changed into the half the chat leaves.
+            .onChange(of: tracker.flashed) { _, lit in
+                guard let e = tracker.current?.exercises.firstIndex(where: { lit.contains($0.exId) }) else { return }
+                withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(e, anchor: .top) }
+            }
             }
         } else if tracker.loaded {
             ContentUnavailableView {
@@ -384,6 +389,8 @@ private struct ExerciseSection: View {
         .padding(.horizontal, 16)
         .padding(.top, 14)
         .padding(.bottom, 10)
+        // Just changed by the coach (or the web): a short glow, then it fades (#305).
+        .background(Theme.moss.opacity(tracker.flashed.contains(exercise.exId) ? 0.18 : 0))
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.bark.opacity(0.2)).frame(height: 1) }
     }
 }

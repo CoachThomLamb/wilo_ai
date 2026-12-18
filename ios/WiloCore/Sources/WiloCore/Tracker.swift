@@ -161,3 +161,48 @@ public func rebase(local: [Exercise], sent: [Exercise], server: [Exercise]) -> [
     }
     return out
 }
+
+// MARK: Show, don't tell (#305)
+
+/// The cards that changed from `old` to `new`, by exId, for a short highlight: a new exercise, or one whose name,
+/// cue, sets, weights or reps changed. Ticking (done) doesn't count, nor does an exercise taken out.
+public func changedCards(old: [Exercise], new: [Exercise]) -> Set<String> {
+    func shape(_ x: Exercise) -> Exercise {
+        var x = x
+        for i in x.sets.indices { x.sets[i].done = false }
+        return x
+    }
+    var out = Set<String>()
+    for x in new where !x.removed {
+        guard let was = old.first(where: { $0.exId == x.exId }), !was.removed else { out.insert(x.exId); continue }
+        if shape(was) != shape(x) { out.insert(x.exId) }
+    }
+    return out
+}
+
+/// Near the end, with sets left unticked: the last exercise is started, or three quarters of the sets are done.
+/// That's when "Remove what I skipped" is worth a button.
+public func nearTheEnd(_ exercises: [Exercise]) -> Bool {
+    let shown = exercises.filter { !$0.removed }
+    let sets = shown.flatMap(\.sets)
+    let done = sets.filter(\.done).count
+    guard done > 0, done < sets.count else { return false }
+    return shown.last?.sets.contains(where: \.done) == true || done * 4 >= sets.count * 3
+}
+
+/// One line of the end screen: an exercise you did, its sets ticked and the weight moved (lbs × reps).
+public struct DidLine: Equatable, Sendable {
+    public var name: String
+    public var sets: Int
+    public var lbs: Double
+}
+
+/// What you did, for the end screen: each exercise with a set ticked, in order.
+public func whatYouDid(_ exercises: [Exercise]) -> [DidLine] {
+    exercises.filter { !$0.removed }.compactMap { x in
+        let done = x.sets.filter(\.done)
+        guard !done.isEmpty else { return nil }
+        let lbs = x.timed ? 0 : done.reduce(0) { $0 + ($1.lbs.value ?? 0) * ($1.reps.value ?? 0) }
+        return DidLine(name: x.name, sets: done.count, lbs: lbs)
+    }
+}
