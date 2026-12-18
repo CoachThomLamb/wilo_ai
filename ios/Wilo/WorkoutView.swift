@@ -370,9 +370,12 @@ private struct ExerciseSection: View {
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(Theme.moss)
                 .padding(.bottom, 4)
-            if !exercise.note.isEmpty {
-                Text(exercise.note).font(.system(size: 16)).foregroundStyle(Theme.bark).padding(.bottom, 8)
-            }
+            // Your note, typed while you train (the web's "Add note"); one quiet line when empty.
+            TextField("Add note", text: Binding(get: { exercise.note }, set: { tracker.setNote(index, $0) }), axis: .vertical)
+                .font(.system(size: 15))
+                .foregroundStyle(Theme.bark)
+                .focused(typing)
+                .padding(.bottom, 6)
             if !exercise.cue.isEmpty {
                 (Text("Coach  ").foregroundStyle(Theme.moss).fontWeight(.medium) + Text(exercise.cue))
                     .font(.system(size: 13))

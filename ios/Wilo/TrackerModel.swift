@@ -373,6 +373,8 @@ final class TrackerModel {
 
     func setLbs(_ e: Int, _ s: Int, _ v: Amount) { edit { $0.exercises[e].sets[s].lbs = v } }
     func setReps(_ e: Int, _ s: Int, _ v: Amount) { edit { $0.exercises[e].sets[s].reps = v } }
+    /// Your note on an exercise ("seat 4", "left shoulder pinched"): saved with the log, like the web's "Add note".
+    func setNote(_ e: Int, _ v: String) { edit { $0.exercises[e].note = v } }
     func setCustom(_ e: Int, _ s: Int, _ v: String) { edit { $0.exercises[e].sets[s].custom = v.isEmpty ? nil : v } }
 
     /// + Add Set: a copy of the last set, not done.
