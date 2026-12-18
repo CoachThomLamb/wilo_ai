@@ -56,11 +56,18 @@ public func mergePlan(_ current: [Exercise], plan: [ExerciseDef], prevPlan: [Exe
 }
 
 /// Where the next set is: the first set not done, in order, skipping exercises you took out. Nil when every set is done.
+/// The first set not done after the furthest one done, so a skipped set doesn't pull you back to it. When
+/// nothing is left after that, the first set not done (the ones skipped).
 public func nextSet(_ exercises: [Exercise]) -> (exercise: Int, set: Int)? {
+    var open: [(exercise: Int, set: Int)] = []
+    var furthest = -1
     for (e, x) in exercises.enumerated() where !x.removed {
-        if let s = x.sets.firstIndex(where: { !$0.done }) { return (e, s) }
+        for (i, s) in x.sets.enumerated() {
+            if s.done { furthest = max(furthest, e * 10_000 + i) }
+            else { open.append((e, i)) }
+        }
     }
-    return nil
+    return open.first { $0.exercise * 10_000 + $0.set > furthest } ?? open.first
 }
 
 /// "Squat 225×5", "Push-up 12 reps", "Dead hang 45s": a set as the lock screen and the chat say it.

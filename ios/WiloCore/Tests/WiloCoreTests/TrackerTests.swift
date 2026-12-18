@@ -70,6 +70,18 @@ final class TrackerTests: XCTestCase {
         XCTAssertNil(nextSet(ex), "the removed exercise doesn't count")
     }
 
+    func testNextSetGoesOnPastASkippedSet() throws {
+        var ex = exercises(of: try workouts()[0])
+        ex[0].sets[0].done = false
+        ex[0].sets[1].done = true  // set 1 skipped, set 2 ticked
+        let n = nextSet(ex)
+        XCTAssertFalse(n?.exercise == 0 && n?.set == 0, "doesn't go back to the skipped set")
+        for i in ex[0].sets.indices.dropFirst() { ex[0].sets[i].done = true }
+        ex[1].sets[0].done = true
+        XCTAssertEqual(nextSet(ex)?.exercise, 0, "nothing left after: back to the skipped set")
+        XCTAssertEqual(nextSet(ex)?.set, 0)
+    }
+
     func testSaveSendsWhatTheWebSends() throws {
         let ex = exercises(of: try workouts()[0])
         let save = WiloAPI.Save(docId: "11-dec-legs", log: ex, logBase: 1, status: "in progress",
