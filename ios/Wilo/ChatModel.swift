@@ -12,26 +12,18 @@ final class ChatModel {
     private(set) var error: String?
     /// Set when this account isn't on the invite list yet: Wilo's waitlist words, shown instead of the chat.
     private(set) var waitlist: String?
-    /// Wilo opens an empty day with a greeting and two chips; the server never sees it until you answer.
+    /// Set when the chat opens on an empty day; the greeting shows only for a new account (`greets`).
     var greeting = false
     /// The greeting shows on an empty chat, once the workouts are in: before that a returning account would look new.
-    var greets: Bool { greeting && log.messages.isEmpty && tracker.fetched }
+    var greets: Bool { greeting && log.messages.isEmpty && tracker.fetched && !tracker.hasTracked }
     /// After "Bad" or "Great": asking what to do better, or what made it great.
     private(set) var ratingNote: String?
     private(set) var thanks: String?
 
-    /// The empty day's greeting, by how far along this account is (#305): a new one (nothing finished yet) is asked
-    /// how Wilo can help; someone coming back gets "Welcome back", and "Plan my week" once they've finished two.
-    var greetingText: String {
-        tracker.finishedCount == 0 ? "I'm Wilo. Want me to track what you're doing, or tell you what to do?" : "Hi! Welcome back"
-    }
-    var chips: [String] {
-        switch tracker.finishedCount {
-        case 0: ["Track what I'm doing", "Tell me what to do"]
-        case 1: ["Same workout as last time", "Track what I'm doing"]
-        default: ["Same workout as last time", "Track what I'm doing", "Plan my week"]
-        }
-    }
+    /// The greeting is for a new account only (#305): nothing tracked yet, so Wilo asks how it can help, on two buttons.
+    /// Anyone who has tracked with Wilo just gets the chat box: they lead.
+    static let greetingText = "I'm Wilo. Want me to track what you're doing, or tell you what to do?"
+    static let chips = ["Track what I'm doing", "Tell me what to do"]
 
     /// Help while a workout is on screen (#305): the changes people ask for most, and near the end, with sets left
     /// unticked, clearing them. None on a finished workout or another day.
@@ -73,7 +65,7 @@ final class ChatModel {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !busy else { return }
         refreshDay()
-        if greets { log.messages.append(ChatMessage(role: .coach, text: greetingText)) }
+        if greets { log.messages.append(ChatMessage(role: .coach, text: Self.greetingText)) }
         greeting = false
         undoable = false
         log.messages.append(ChatMessage(role: .me, text: text))

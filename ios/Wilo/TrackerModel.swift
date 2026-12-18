@@ -82,8 +82,16 @@ final class TrackerModel {
         }
     }
 
-    /// How many workouts this account has finished: picks the greeting on an empty day (#305).
-    var finishedCount: Int { workouts.filter { $0.status == "done" }.count }
+    /// Has this account ever tracked anything (a finished workout, or a set ticked Done)? If not, it's new: the
+    /// empty day opens with the first-open greeting (#305). Ticking without ever tapping Finish still counts.
+    var hasTracked: Bool {
+        workouts.contains { w in
+            w.status == "done" || w.log.contains { e in
+                if case .list(let sets) = e.sets { return sets.contains { $0.done == true } }
+                return false
+            }
+        }
+    }
 
     // MARK: Personal records (#236), flagged the moment a set is checked
 

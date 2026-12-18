@@ -60,12 +60,8 @@ struct ChatSheet: View {
         if let w = chat.waitlist {
             Bubble(message: ChatMessage(role: .coach, text: w))
         } else if chat.greets {
-            Bubble(message: ChatMessage(role: .coach, text: chat.greetingText))
-            ChoiceRow(choices: chat.chips, picked: nil, open: !chat.busy) { c in tap(); Task { await chat.send(c) } }
-        } else if chat.log.messages.isEmpty && chat.helpChips.isEmpty {
-            Text("Ask your coach: plan this week, swap an exercise, how did bench go?\nHold a message to copy it.")
-                .font(.subheadline).foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity).multilineTextAlignment(.center).padding(.vertical, 24)
+            Bubble(message: ChatMessage(role: .coach, text: ChatModel.greetingText))
+            ChoiceRow(choices: ChatModel.chips, picked: nil, open: !chat.busy) { c in tap(); Task { await chat.send(c) } }
         }
     }
 
