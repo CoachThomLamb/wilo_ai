@@ -30,7 +30,7 @@ Wilo's workout edits in a chat carry its thread and turn id (training.CHAT_TURN 
 
 Env: ANTHROPIC_API_KEY (Render dashboard), WILO_CHAT_MODEL (default claude-sonnet-5-5), WILO_CHAT_EFFORT
 (default medium), WILO_CHAT_UIDS, WILO_CHAT_DAILY_LIMIT (default 100), WILO_CHAT_SPEND_LIMIT (dollars per user,
-default 5), WILO_CHAT_UNCAPPED (no spend cap; default the config uid), WILO_TZ (default America/Toronto).
+default 1), WILO_CHAT_UNCAPPED (no spend cap; default the config uid), WILO_TZ (default America/Toronto).
 """
 
 import json
@@ -55,7 +55,7 @@ EFFORT = os.environ.get('WILO_CHAT_EFFORT', 'medium')
 DAILY_LIMIT = int(os.environ.get('WILO_CHAT_DAILY_LIMIT', 100))
 # Total a user's chat may cost us, in dollars, before the coach stops answering. A setting, not code: change it on
 # Render. The owner (WILO_CHAT_UNCAPPED, default the uid in config/wilo.json) has no cap.
-SPEND_LIMIT = float(os.environ.get('WILO_CHAT_SPEND_LIMIT', 5))
+SPEND_LIMIT = float(os.environ.get('WILO_CHAT_SPEND_LIMIT', 1))
 # What a signed-in account that isn't on WILO_CHAT_UIDS sees (only with WILO_CHAT_OPEN=0), right after sign-in and if it tries to chat.
 WAITLIST_REPLY = ("Thanks for signing up! If you're on the invite list, your account will be activated shortly. "
                   "If you aren't, stay tuned: we'll email you once Wilo goes into public beta.")
