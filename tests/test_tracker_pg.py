@@ -93,8 +93,9 @@ class TrackerApiTest(ServerTestCase):
         w = self.workouts()[doc_id]
         self.assertEqual((w['status'], w['log'], len(w['exercises'])), ('planned', [], 3))
         log = [{**x, 'note': ''} for x in w['exercises']]  # the tracker copies the plan into its log
-        self.assertEqual(self.save({'docId': doc_id, 'status': 'in progress', 'log': tick(log, lbs=140)}).json(), {'ok': True})
+        out = self.save({'docId': doc_id, 'status': 'in progress', 'log': tick(log, lbs=140)}).json()
         w = self.workouts()[doc_id]
+        self.assertEqual(out, {'ok': True, 'updatedAt': w['updatedAt']})  # the client's next base (#302)
         self.assertEqual(w['status'], 'in progress')
         self.assertEqual(w['log'][0]['sets'][0], {'lbs': 140, 'reps': 5, 'done': True})
         self.assertEqual(w['exercises'][0]['sets'][0], {'lbs': 135, 'reps': 5, 'done': False})  # the plan is the coach's
@@ -164,6 +165,31 @@ class TrackerApiTest(ServerTestCase):
         self.assertTrue(w['log'][0]['sets'][0]['done'])  # what was logged stays
         self.save({'docId': doc_id, 'log': tick(log, i=1)})
         self.assertEqual(self.workouts()[doc_id]['logBase'], before + 1)
+
+    def test_a_save_built_on_an_older_copy_is_refused(self):
+        # #302: the web saved a day-old draft over a finished workout; the phone did the same stepping through days.
+        doc_id = self.plan()
+        w = self.workouts()[doc_id]
+        log = [{**x, 'note': ''} for x in w['exercises']]
+        first = self.save({'docId': doc_id, 'status': 'in progress', 'log': tick(log, lbs=140),
+                           'baseUpdatedAt': w.get('updatedAt')})
+        self.assertEqual(first.status_code, 200, first.text)
+        base = first.json()['updatedAt']
+        # Another device edits on top of that copy.
+        self.assertEqual(self.save({'docId': doc_id, 'log': tick(log, lbs=190), 'baseUpdatedAt': base}).status_code, 200)
+        # This one still holds the older copy: refused, nothing written, and the server's copy comes back.
+        r = self.save({'docId': doc_id, 'status': 'done', 'log': tick(log, lbs=140), 'baseUpdatedAt': base})
+        self.assertEqual(r.status_code, 409, r.text)
+        self.assertEqual(r.json()['error'], 'stale')
+        now = self.workouts()[doc_id]
+        self.assertEqual(r.json()['workout'], now)  # same shape as an entry of /tracker/workouts
+        self.assertEqual((now['status'], now['log'][0]['sets'][0]['lbs']), ('in progress', 190))
+        # Rebased on that copy, it goes through. A base in another format is compared as an instant.
+        other_format = now['updatedAt'].replace('Z', '+00:00')
+        self.assertEqual(self.save({'docId': doc_id, 'status': 'done', 'baseUpdatedAt': other_format}).status_code, 200)
+        # Older clients (no baseUpdatedAt) are still accepted; a base that can't be read is refused.
+        self.assertEqual(self.save({'docId': doc_id, 'rating': 'great'}).status_code, 200)
+        self.assertEqual(self.save({'docId': doc_id, 'rating': 'ok', 'baseUpdatedAt': 'yesterday'}).status_code, 409)
 
     def test_a_workout_with_no_plan_is_made_on_its_first_save(self):
         log = [{'exId': 'u-1', 'name': 'Pushups', 'sets': [{'lbs': '', 'reps': 20, 'done': True}]}]
