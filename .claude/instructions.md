@@ -44,7 +44,7 @@ still matters: it's how Wilo gets better.
     hosted connector with OAuth sign-in (`wilo/auth.py`).
   - `wilo/chat.py`: the coach chat behind the tracker's chat sheet. `POST /chat` runs Claude over the same tools;
     spend cap, invite list and "How's Wilo doing?" ratings live here.
-  - `wilo/coach.md`: **the only place for coaching instructions.** Thom writes it.
+  - `wilo/coach.md`: **the only place for coaching instructions.** Claude may rewrite it once Thom and Claude have worked out the behavior; Thom approves.
 - **Pages (`fe/`, Firebase Hosting, served at hiwilo.com and wilo2-1ee44.web.app):** `landing.html` (signed-out
   visitors land here), `index.html` (the tracker: opens on today,
   ‹ › to other days, log sets, Finish; a day with no workout opens with Wilo's chat, #224), `day.html` (the Day page),
