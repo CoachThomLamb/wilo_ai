@@ -40,7 +40,10 @@ struct ChatSheet: View {
                 .onChange(of: chat.busy) { scrollDown(proxy) }
                 .onAppear { proxy.scrollTo("end") }
             }
-            .background(Color.clear)  // the sheet's see-through background shows the workout behind
+            .background(Color.clear)
+            // The NavigationStack paints a solid background of its own: clear it, so the sheet's see-through
+            // background shows the workout behind, changing as the coach changes it.
+            .modifier(ClearNavigationBackground())
             .safeAreaInset(edge: .bottom) { inputBar }
             .navigationTitle("Wilo")
             .navigationBarTitleDisplayMode(.inline)
@@ -231,5 +234,12 @@ private struct Flow: Layout {
             rows[rows.count - 1] = r
         }
         return rows
+    }
+}
+
+/// iOS 18+: clear the NavigationStack's own background (on 17 the chat stays solid).
+private struct ClearNavigationBackground: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) { content.containerBackground(.clear, for: .navigation) } else { content }
     }
 }

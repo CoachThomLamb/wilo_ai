@@ -22,9 +22,9 @@ struct WorkoutView: View {
     var body: some View {
         NavigationStack {
             content
-                .navigationTitle(tracker.current == nil ? "Wilo" : "")
-                .navigationBarTitleDisplayMode(.inline)
                 .toolbar { toolbar }
+                // One bar on top (#305): account, ‹ day ›, Done. No navigation bar above it.
+                .toolbar(.hidden, for: .navigationBar)
                 // Under the day bar and rest countdown, so the PR banner never hides them.
                 .overlay(alignment: .top) { PRBanner() }
                 .safeAreaInset(edge: .top, spacing: 0) { topBar }
@@ -32,7 +32,6 @@ struct WorkoutView: View {
                 .refreshable { await tracker.refresh() }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Theme.stone)
-                .toolbarBackground(Theme.stone, for: .navigationBar)
         }
         .sheet(isPresented: $chatting) {
             ChatSheet()
@@ -40,7 +39,7 @@ struct WorkoutView: View {
                 .presentationDetents([.height(190), .medium, .large], selection: $chatSize)
                 .presentationBackgroundInteraction(.enabled(upThrough: .medium))
                 // See-through, so the workout shows under the chat while you talk.
-                .presentationBackground(Theme.stone.opacity(0.72))
+                .presentationBackground(Theme.stone.opacity(0.55))
         }
         .onChange(of: phase) { _, now in if now == .active { jump += 1 } }
         // Chat-first (#222): a day with nothing on it opens with Wilo's chat, full, Wilo speaking first.
@@ -140,41 +139,51 @@ struct WorkoutView: View {
     }
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
-        ToolbarItem(placement: .topBarLeading) {
-            Menu {
-                if let email = session.email { Text(email) }
-                Button("Refresh", systemImage: "arrow.clockwise") { Task { await tracker.refresh() } }
-                #if DEBUG
-                if DemoServer.enabled {
-                    Button("Demo: coach changes the plan", systemImage: "person.badge.clock") { DemoServer.coachChange() }
-                }
-                #endif
-                #if DEBUG
-                Toggle("Local server (localhost:8000)", isOn: Binding(get: { session.useLocalServer },
-                                                                      set: { session.useLocalServer = $0 }))
-                #endif
-                Button("Rest timer: \(restLabel)", systemImage: "timer") {
-                    let steps = TrackerModel.restSteps
-                    tracker.restSeconds = steps[((steps.firstIndex(of: tracker.restSeconds) ?? 0) + 1) % steps.count]
-                }
-                Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right") {
-                    tracker.signedOut()
-                    chat.signedOut()
-                    session.signOut()
-                }
-                Button("Delete account…", systemImage: "trash", role: .destructive) { confirmDelete = true }
-            } label: {
-                Image(systemName: "person.crop.circle")
-            }
-        }
-        if let c = tracker.current {
-            ToolbarItem(placement: .topBarTrailing) {
-                if c.finished { Button("Done ✓") { confirmReopen = true } }
-            }
-        }
         ToolbarItemGroup(placement: .keyboard) {
             Spacer()
             Button("Done") { typing = false }
+        }
+    }
+
+    /// The account menu: the person icon at the left of the day bar.
+    private var accountMenu: some View {
+        Menu {
+            if let email = session.email { Text(email) }
+            Button("Refresh", systemImage: "arrow.clockwise") { Task { await tracker.refresh() } }
+            #if DEBUG
+            if DemoServer.enabled {
+                Button("Demo: coach changes the plan", systemImage: "person.badge.clock") { DemoServer.coachChange() }
+            }
+            #endif
+            #if DEBUG
+            Toggle("Local server (localhost:8000)", isOn: Binding(get: { session.useLocalServer },
+                                                                  set: { session.useLocalServer = $0 }))
+            #endif
+            Button("Rest timer: \(restLabel)", systemImage: "timer") {
+                let steps = TrackerModel.restSteps
+                tracker.restSeconds = steps[((steps.firstIndex(of: tracker.restSeconds) ?? 0) + 1) % steps.count]
+            }
+            Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right") {
+                tracker.signedOut()
+                chat.signedOut()
+                session.signOut()
+            }
+            Button("Delete account…", systemImage: "trash", role: .destructive) { confirmDelete = true }
+        } label: {
+            Image(systemName: "person.crop.circle")
+        }
+        .font(.system(size: 22))
+        .foregroundStyle(Theme.moss)
+        .frame(width: 40, height: 40)
+        .accessibilityLabel("Account")
+    }
+
+    /// "Done ✓" at the right of the day bar on a finished workout: tap to reopen it.
+    @ViewBuilder private var doneBadge: some View {
+        if let c = tracker.current, c.finished {
+            Button("Done ✓") { confirmReopen = true }
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Theme.moss)
         }
     }
 
@@ -225,7 +234,7 @@ struct WorkoutView: View {
     /// ‹ day › and, while resting, the rest countdown right under it: readable at a glance.
     private var topBar: some View {
         VStack(spacing: 0) {
-            if tracker.loaded { DayBar() }
+            if tracker.loaded { DayBar(leading: accountMenu, trailing: doneBadge) }
             if let until = tracker.restUntil { RestBar(until: until) }
         }
     }
@@ -279,21 +288,25 @@ struct WorkoutView: View {
 }
 
 /// ‹ day ›: step through other days' workouts, like the web's timeline bar. Tap the day to come back to today.
-private struct DayBar: View {
+private struct DayBar<Leading: View, Trailing: View>: View {
     @Environment(TrackerModel.self) private var tracker
     @State private var moving = false
+    let leading: Leading
+    let trailing: Trailing
 
     var body: some View {
         let today = TrackerModel.today()
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
+            leading.frame(width: 64, alignment: .leading)
             step(-1, "chevron.left", "Earlier workout")
             Button { move { await tracker.goToday() } } label: {
                 VStack(spacing: 2) {
                     Text(dayLabel(tracker.dayShown, today: today))
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.primary)
-                    if !tracker.dayState.isEmpty || tracker.dayShown != today {
-                        Text(tracker.dayShown != today && tracker.dayState.isEmpty ? "Tap for today" : tracker.dayState)
+                    // "Done" is the badge on the right; the other states go under the day.
+                    if (!tracker.dayState.isEmpty && tracker.dayState != "Done") || (tracker.dayShown != today && tracker.dayState.isEmpty) {
+                        Text(tracker.dayState.isEmpty ? "Tap for today" : tracker.dayState)
                             .font(.system(size: 12))
                             .foregroundStyle(tracker.dayState == "Done" ? Theme.moss : Theme.bark)
                     }
@@ -304,6 +317,7 @@ private struct DayBar: View {
             .buttonStyle(.plain)
             .accessibilityHint(tracker.dayShown == today ? "" : "Goes back to today")
             step(1, "chevron.right", "Later workout")
+            trailing.frame(width: 64, alignment: .trailing)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
@@ -315,7 +329,7 @@ private struct DayBar: View {
         Button { move { await tracker.go(delta) } } label: {
             Image(systemName: symbol)
                 .font(.system(size: 18, weight: .semibold))
-                .frame(width: 48, height: 40)
+                .frame(width: 40, height: 36)
                 .background(Theme.field, in: RoundedRectangle(cornerRadius: 10))
                 .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.bark.opacity(0.25)))
         }

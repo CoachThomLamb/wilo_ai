@@ -108,7 +108,7 @@ public func localDay(_ d: Date, calendar: Calendar = .current) -> String {
     return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
 }
 
-/// "Today · Tue, Dec 15", "Yesterday · Mon, Dec 14", "Wed, Dec 9"; "No date" for an empty key.
+/// "Today", or the day itself ("Mon, Dec 14"): short, to fit the one top bar. "No date" for an empty key.
 public func dayLabel(_ key: String, today: String, calendar: Calendar = .current) -> String {
     let f = DateFormatter()
     f.calendar = calendar
@@ -118,12 +118,7 @@ public func dayLabel(_ key: String, today: String, calendar: Calendar = .current
     let diff = calendar.dateComponents([.day], from: t, to: d).day ?? 0
     f.setLocalizedDateFormatFromTemplate("EEEMMMd")
     let date = f.string(from: d)
-    switch diff {
-    case -1: return "Yesterday · " + date
-    case 0: return "Today · " + date
-    case 1: return "Tomorrow · " + date
-    default: return date
-    }
+    return diff == 0 ? "Today" : date
 }
 
 private func parseISODate(_ s: String) -> Date? {
