@@ -438,6 +438,7 @@
     state.finishedAt = state.finished ? w.finishedAt || null : null;
     state.workoutId = w.id || null;
     state.workoutName = w.name;
+    state.baseUpdatedAt = w.updatedAt || null;
     // Picking up a workout started on another phone: carry on from its log.
     const log = (w.log || []).length ? w.log : null;
     state.logBase = log ? w.logBase || 0 : planVersion(w);
@@ -491,7 +492,10 @@
 
   // Exercise videos (#152). media.demos: exercise name -> {key, type, url} (or null: none), asked once per name.
   const media = { coach: false, demos: {}, asked: false };
-  const state = { docId: null, logBase: 0, workoutId: null, workoutName: '', finished: false, finishedAt: null, startedAt: null, exercises: [] };
+  // baseUpdatedAt: the server's updatedAt of the copy on screen; sentSig: sig() as the server last had it. Both go in
+  // the draft, so after a reload an old draft isn't mistaken for unsent edits (#302).
+  const state = { docId: null, logBase: 0, workoutId: null, workoutName: '', finished: false, finishedAt: null, startedAt: null,
+    exercises: [], baseUpdatedAt: null, sentSig: null };
 
   // The workout on screen and where you are in it, sent with each coach chat message (chat.js → wilo/chat.py
   // screen_line), so the coach knows which workout you mean. "Next up" is the first set not ticked. null with
@@ -869,6 +873,9 @@
       state.finished = !!saved.state.finished;
       state.finishedAt = saved.state.finishedAt || null;
       state.startedAt = saved.state.startedAt || null;
+      state.baseUpdatedAt = saved.state.baseUpdatedAt || null;
+      // A draft from before #302 has no sentSig: count it as sent, so the server's copy replaces it.
+      state.sentSig = saved.state.sentSig || sig();
       if (state.workoutName) document.getElementById('sessName').value = state.workoutName;
       const t = new Date(saved.savedAt).toLocaleString([], {
         month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'
@@ -972,8 +979,17 @@
     let create = false;   // this save has to create the doc
     if (state.docId) {
       try {
-        await window.__store.save(state.docId, fields);
+        const out = await window.__store.save(state.docId, { ...fields, baseUpdatedAt: state.baseUpdatedAt });
+        state.baseUpdatedAt = out.updatedAt || state.baseUpdatedAt;
       } catch (err) {
+        // Changed somewhere else since this copy was loaded (#302): show the server's copy, never overwrite it.
+        if (err.code === 409 && err.workout) {
+          loadWorkout(err.workout);
+          state.sentSig = sig();
+          persist();
+          draw();
+          throw new Error('it changed somewhere else, so the latest is loaded');
+        }
         if (err.code !== 'not-found') throw err;   // our own unplanned doc whose first save never landed
         create = true;
       }
@@ -985,7 +1001,8 @@
     if (create) {
       const base = { id: state.workoutId || 'log_' + stamp.getTime(), name: state.workoutName || 'Workout',
         assignedFor: iso };
-      await window.__store.create(state.docId, { ...base, ...fields });
+      const out = await window.__store.create(state.docId, { ...base, ...fields });
+      state.baseUpdatedAt = out.updatedAt || null;
     }
     return state.docId;
   }
@@ -997,7 +1014,6 @@
   // Nothing changed since the day was opened or last saved: nothing to save,
   // so stepping through old workouts doesn't rewrite them.
   let cloudTimer = null;
-  let savedSig = null;
   const sig = () => JSON.stringify([state.workoutId, state.workoutName, state.exercises]);
   function queueCloudSave() {
     clearTimeout(cloudTimer);
@@ -1006,11 +1022,12 @@
       if (!state.workoutId || !a || !a.currentUser()) return;
       if (!state.exercises.some(x => x.sets.some(s => s.done))) return;
       const mark = sig();
-      if (mark === savedSig) return;
+      if (mark === state.sentSig) return;
       const stamp = new Date();
       try {
         await saveWorkout(state.finished ? 'done' : 'in progress', stamp);
-        savedSig = mark;
+        state.sentSig = mark;
+        persist();
         if (Date.now() < noteUntil) return;
         savedEl.textContent = 'Synced to WILO ' + stamp.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
         savedEl.classList.remove('ok', 'err');
@@ -1197,7 +1214,14 @@
     fetched = { workouts };
     let redraw = false;
     const cur = state.docId && fetched.workouts.find(w => w.docId === state.docId);
-    if (cur) {
+    const newer = cur && cur.doc.updatedAt && (!state.baseUpdatedAt || Date.parse(cur.doc.updatedAt) > Date.parse(state.baseUpdatedAt));
+    if (newer && sig() === state.sentSig) {
+      // Changed on the web, another phone or by the coach, and nothing here is unsent: show the server's copy (#302).
+      loadWorkout({ docId: cur.docId, ...cur.doc });
+      state.sentSig = sig();
+      persist();
+      redraw = true;
+    } else if (cur) {
       const prev = loadedWorkout && loadedWorkout.docId === cur.docId ? loadedWorkout : null;
       loadedWorkout = { docId: cur.docId, ...cur.doc };
       // Renamed in the doc (by the coach or an admin) since we last saw it, or since the draft was saved:
@@ -1271,19 +1295,20 @@
   function openStop(s) {
     if (s.kind === 'draft') return;
     loadWorkout({ docId: s.docId, ...s.doc });
-    savedSig = sig();
+    state.sentSig = sig();
   }
 
   // Before leaving a day: save its logged sets now (the quiet save, without
   // the wait). If that fails, stay, so nothing logged is left behind.
   async function saveBeforeLeaving() {
     clearTimeout(cloudTimer);
-    if (sig() === savedSig || !state.exercises.some(x => x.sets.some(s => s.done))) return true;
+    if (sig() === state.sentSig || !state.exercises.some(x => x.sets.some(s => s.done))) return true;
     if (!state.workoutId) return confirm("This workout isn't from a plan, so it isn't saved to WILO. Leave it?");
     const stamp = new Date(), mark = sig();
     try {
       await saveWorkout(state.finished ? 'done' : 'in progress', stamp);
-      savedSig = mark;
+      state.sentSig = mark;
+      persist();
       return true;
     } catch (err) {
       note("Couldn't save this workout, so you're still on it (" + (err.code || err.message || err) + ')', 'err');
