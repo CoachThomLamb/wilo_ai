@@ -59,7 +59,7 @@ enum LiveActivity {
                      customName: x.custom_name ?? "", customValue: s.custom ?? "",
                      restUntil: restUntil.flatMap { $0 > Date() ? $0 : nil },
                      pr: restUntil.map { $0 > Date() } == true ? justPR : "",
-                     justDone: justDone)
+                     justDone: justDone, setsDone: x.sets.map(\.done))
     }
 
     /// "205 lbs × 5", "12 reps", "45 s", "20 lbs × 45 s".

@@ -37,6 +37,8 @@ struct WorkoutActivity: ActivityAttributes {
         var pr: String = ""
         /// "✓ Squat · set 2 done · 205 × 5": the set just ticked, so a tap on the card shows it landed; empty otherwise.
         var justDone: String = ""
+        /// This exercise's sets, done or not, for the row of marks on the card.
+        var setsDone: [Bool] = []
 
         var allDone: Bool { exercise.isEmpty }
     }
