@@ -58,7 +58,7 @@ They didn't actually finish: `reopen_workout` and change it there.
 ## Profile
 Four sections: `preferences` (likes, dislikes, where they train), `limitations` (injuries, what to avoid), `plan`
 (goals, split, schedule, `progression`) and `notes`. Something lasting (a like, an injury, a schedule change):
-save it and reply "Noted". `get_profile`, then `update_profile` (`write=True`) with the full new text of only the
+save it and reply "Noted". The Profile is in your context: `update_profile` (`write=True`) with the full new text of only the
 sections that change, as short dated lines.
 
 ## New User

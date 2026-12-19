@@ -149,13 +149,22 @@ def spent(db, uid):
                             [uid]).fetchone()[0])
 
 
+# Connector tools the chat leaves out: nobody used them in the chat in 30 days (2026-12-19), and every request carries
+# every tool's definition. coach.md is already the system prompt and the profile is in the context; Day, Week and
+# todos are on their way out (the connector keeps them until then).
+CHAT_SKIPS = {'coaching_method', 'get_profile', 'list_todos', 'add_todo', 'update_todo', 'delete_todo',
+              'get_day', 'recent_days', 'update_day', 'list_events', 'add_event', 'update_event', 'delete_event'}
+
+
 async def tools():
-    """The connector's tools as API tool definitions, in the MCP server's order (stable, so the cache holds)."""
+    """The connector's tools as API tool definitions, in the MCP server's order (stable, so the cache holds), less
+    CHAT_SKIPS."""
     global _tools
     if _tools is None:
         listed = await srv.server.list_tools()
         _tools = [{'name': t.name, 'description': t.description or '',
-                   'input_schema': getattr(t, 'input_schema', None) or getattr(t, 'inputSchema', None)} for t in listed]
+                   'input_schema': getattr(t, 'input_schema', None) or getattr(t, 'inputSchema', None)}
+                  for t in listed if t.name not in CHAT_SKIPS]
         _tools.append(CHOICES_TOOL)  # last, so the connector tools' order (and the cache) stays the same
     return _tools
 
@@ -198,7 +207,7 @@ def context(uid, now):
     local = now.astimezone(TZ)
     profile = wilo_data.profile(srv.store(), uid)
     return (f"Today is {local:%A %Y-%m-%d}, {local:%H:%M} in {TZ.key}.\n\n"
-            f"The user's coaching profile (get_profile):\n{json.dumps(profile, default=str)}")
+            f"The user's coaching profile:\n{json.dumps(profile, default=str)}")
 
 
 def system(ctx):
