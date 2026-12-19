@@ -92,11 +92,16 @@ class ChatTest(DatabaseTestCase):
         self.assertNotIn('cache_control', req['system'][1])
         self.assertEqual(req['cache_control'], {'type': 'ephemeral', 'ttl': '1h'})
         self.assertIn('Today is', req['system'][1]['text'])
-        connector = [t.name for t in __import__('asyncio').run(srv.server.list_tools())]
-        # The connector's tools in their order, then the chat-only offer_choices last (#246), so the cache holds.
+        connector = [t.name for t in __import__('asyncio').run(srv.server.list_tools()) if t.name not in chat.CHAT_SKIPS]
+        # The connector's tools in their order (less the ones the chat skips), then offer_choices last (#246).
         self.assertEqual([t['name'] for t in req['tools']], connector + [chat.CHOICES])
         self.assertNotIn(chat.CHOICES, connector)
         self.assertNotIn('choices', r.json())
+
+    def test_unused_tools_stay_out_of_the_chat(self):
+        names = [t['name'] for t in __import__('asyncio').run(chat.tools())]
+        self.assertFalse(chat.CHAT_SKIPS & set(names))
+        self.assertTrue({'change_workout', 'assign_workout', 'update_profile', chat.CHOICES} <= set(names))
 
     def test_the_workout_on_screen_goes_before_the_message(self):
         fake = self.claude(message('end_turn', text('Go.')))
