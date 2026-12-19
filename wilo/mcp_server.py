@@ -170,13 +170,6 @@ class SetOp(TypedDict):
 Op = Annotated[AddOp | RemoveOp | MoveOp | SetOp, Field(discriminator='op')]
 
 
-def workout_schema() -> dict[str, Any]:
-    """The JSON Schemas of what assign_workout and change_workout take: an exercise with its planned sets, and a
-    change op (add, remove, move, set). The same shapes are in those tools' parameters."""
-    from pydantic import TypeAdapter
-    return {'exercise': TypeAdapter(Exercise).json_schema(), 'op': TypeAdapter(Op).json_schema()}
-
-
 def recent_workouts(status: Literal['planned', 'in progress', 'done'] | None = None, limit: int = 5) -> dict[str, Any]:
     """The user's workouts (at most 7), optionally only one status. planned: earliest day first (today's is first
     unless an earlier one was skipped); otherwise newest first. Each is the workout (id, name, date, status: planned,
@@ -327,7 +320,7 @@ def delete_event(doc_id: str) -> dict[str, Any]:
     return wilo_data.delete_event(db(), current_uid(), doc_id)
 
 
-TOOLS = [coaching_method, get_profile, update_profile, workout_schema, current_workout, training_summary, recent_workouts, get_workout, exercise_history, exercise_names,
+TOOLS = [coaching_method, get_profile, update_profile, current_workout, training_summary, recent_workouts, get_workout, exercise_history, exercise_names,
          assign_workout, change_workout, reopen_workout, delete_workout, list_todos, add_todo, update_todo, delete_todo, get_day, recent_days, update_day,
          list_events, add_event, update_event, delete_event]
 

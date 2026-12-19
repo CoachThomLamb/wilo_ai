@@ -445,8 +445,3 @@ class McpTest(PgTestCase):
             with self.subTest(label), self.assertRaises(ToolError):
                 asyncio.run(srv.server.call_tool(tool, args))
         self.assertEqual(self.count('training.edits WHERE reason IS NOT NULL'), 0)
-
-    def test_workout_schema_points_at_the_tools_shapes(self):
-        shapes = self.call('workout_schema')
-        self.assertEqual(sorted(shapes['exercise']['properties']), ['cue', 'name', 'rest_seconds', 'sets', 'tag_keys', 'timed'])
-        self.assertEqual(sorted(shapes['op']['discriminator']['mapping']), ['add', 'move', 'remove', 'set'])
