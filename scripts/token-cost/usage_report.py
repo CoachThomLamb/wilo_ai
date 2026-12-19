@@ -67,7 +67,7 @@ def main():
     if total['$']:
         print('\nwhere the dollars go (at Sonnet 5.5 prices):',
               ', '.join(f'{k} {100 * total[k] * p / 1e6 / total["$"]:.0f}%'
-                        for k, p in zip(('in', 'read', 'write', 'out'), (2.00, 0.20, 4.00, 10.00))))
+                        for k, p in zip(('in', 'read', 'write', 'out'), (2.00, 0.10, 4.00, 10.00))))
     print('\nper user (email from Firebase Auth, printed here only):')
     for uid, v in sorted(users.items(), key=lambda kv: -kv[1]['$']):
         try:
