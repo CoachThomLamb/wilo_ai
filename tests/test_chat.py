@@ -355,6 +355,10 @@ class ChatTest(DatabaseTestCase):
         call = {'model': 'claude-unknown', 'usage': {'input_tokens': 1_000_000}}
         self.assertEqual(token_cost.call_cost(call), max(p[0] for p in token_cost.PRICES.values()))
 
+    def test_sonnet_cache_reads_cost_ten_cents_a_million(self):
+        call = {'model': 'claude-sonnet-5-5', 'usage': {'cache_read_input_tokens': 1_000_000}}
+        self.assertAlmostEqual(token_cost.call_cost(call), 0.10)
+
     def test_cors_preflight_only_for_tracker_hosts(self):
         ok = self.http.options('/chat', headers={'Origin': 'https://wilo2-1ee44--pr-12-abc.web.app'})
         self.assertEqual(ok.status_code, 204)
