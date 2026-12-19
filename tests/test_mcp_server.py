@@ -15,7 +15,7 @@ from test_wilo_data import FakeDB, MINIMAL, done
 from wilo import mcp_server as srv
 
 ME, OTHER = 'thom', 'someone-else'
-TOOLS = {'coaching_method', 'get_profile', 'update_profile', 'workout_schema', 'current_workout', 'training_summary',
+TOOLS = {'coaching_method', 'get_profile', 'update_profile', 'current_workout', 'training_summary',
          'recent_workouts', 'get_workout',
          'exercise_history', 'exercise_names', 'assign_workout', 'change_workout', 'reopen_workout', 'delete_workout',
          'list_todos', 'add_todo', 'update_todo', 'delete_todo', 'get_day', 'recent_days', 'update_day',
@@ -53,9 +53,6 @@ class ServerTest(DatabaseTestCase):
             schema = getattr(t, 'input_schema', None) or getattr(t, 'inputSchema', {})
             with self.subTest(t.name):
                 self.assertNotIn('uid', json.dumps(schema).lower())
-
-    def test_schema_tool_returns_the_shapes_the_write_tools_take(self):
-        self.assertEqual(sorted(call('workout_schema')), ['exercise', 'op'])
 
     def test_coaching_method_returns_the_method_file(self):
         self.assertEqual(call('coaching_method')['method'], (srv.HERE / 'coach.md').read_text())

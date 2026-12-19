@@ -13,7 +13,7 @@ Agreed 2026-10-03 (instructions added 2026-10-07). Every part of WILO belongs to
 
 What follows from it:
 - **If code can do it, code does it.** The LLM never writes code at runtime, and never talks to Firestore directly. It calls fixed commands or tools.
-- **The data shape is defined once,** in the schema file. Code validates against it, and the LLM reads it (the `workout_schema` tool) before writing a workout.
+- **The data shape is defined once,** in the schema file. Code validates against it, and the LLM reads it in the write tools' parameters.
 - **Instructions live apart from code,** the way the schema does for data: one place, editable without touching Python, read by the LLM. Code docstrings are for developers. (Not there yet: #40.)
 - **The LLM's part stays thin:** "call this tool with this JSON." Instructions that describe the data by hand drift; that's what happened to the old `workout_reader.md`.
 - **Judgment stays with the LLM and Thom:** which names mean the same exercise, what to change after a review, how hard to push. Code doesn't guess at these.
