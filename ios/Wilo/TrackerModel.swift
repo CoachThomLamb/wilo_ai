@@ -47,6 +47,7 @@ final class TrackerModel {
     /// Resting until then: checking a set starts the rest timer (#274), shown in the app and on the lock screen.
     private(set) var restUntil: Date? {
         didSet {
+            restPaused = nil   // any new rest, or none, ends a pause; pauseRest sets it again after
             if restUntil == nil { RestAlert.cancel(); LiveActivity.justPR = "" }
             restEnd?.cancel()
             guard let until = restUntil else { return }
@@ -60,6 +61,23 @@ final class TrackerModel {
         }
     }
     private var restEnd: Task<Void, Never>?
+    /// A paused rest: the seconds that were left. Tapping the rest bar pauses it and taps again resume it; while
+    /// paused there's no rest-done alert, and the lock screen card shows the next set.
+    private(set) var restPaused: TimeInterval?
+
+    func toggleRestPause() {
+        if let left = restPaused {
+            restUntil = Date().addingTimeInterval(left)
+        } else if let until = restUntil, until > Date() {
+            let pr = LiveActivity.justPR
+            restUntil = nil
+            LiveActivity.justPR = pr
+            restPaused = until.timeIntervalSinceNow
+        } else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if !browsing { LiveActivity.sync(current, restUntil: restUntil) }
+        RestAlert.schedule(until: restUntil, next: current)
+    }
     /// The rest between sets, in seconds; 0 is off. Kept on the phone. The web's steps: off, 1:00, 1:30, 2:00, 3:00.
     var restSeconds: Int = UserDefaults.standard.object(forKey: "restSeconds") as? Int ?? 90 {
         didSet { UserDefaults.standard.set(restSeconds, forKey: "restSeconds") }

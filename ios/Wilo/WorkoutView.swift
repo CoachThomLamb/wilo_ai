@@ -241,7 +241,12 @@ struct WorkoutView: View {
     private var topBar: some View {
         VStack(spacing: 0) {
             if tracker.loaded { DayBar(account: accountMenu, badge: doneBadge) }
-            if let until = tracker.restUntil { RestBar(until: until) }
+            if tracker.restUntil != nil || tracker.restPaused != nil {
+                RestBar(until: tracker.restUntil, paused: tracker.restPaused) {
+                    withAnimation(.spring(duration: 0.35)) { tracker.toggleRestPause() }
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
         }
     }
 
@@ -539,21 +544,39 @@ private struct AmountField: View {
 }
 
 /// Resting between sets: a countdown that counts from the clock, so it's right after the phone sleeps (#274).
+/// Tap to pause: the bar turns grey with a pause sign and the time stops; tap again to carry on.
 private struct RestBar: View {
-    let until: Date
+    let until: Date?
+    let paused: TimeInterval?
+    let tap: () -> Void
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { ctx in
-            let left = Int(until.timeIntervalSince(ctx.date).rounded(.up))
-            Text(left > 0 ? "Rest \(Self.clock(left))" : "Rest done: next set")
-                .font(.system(size: 26, weight: .bold).monospacedDigit())
-                .foregroundStyle(left > 0 ? Theme.moss : Theme.clay)
+        Button(action: tap) {
+            TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                let left = paused.map { Int($0.rounded(.up)) } ?? Int((until ?? ctx.date).timeIntervalSince(ctx.date).rounded(.up))
+                let isPaused = paused != nil
+                let tint = isPaused ? Theme.bark : (left > 0 ? Theme.moss : Theme.clay)
+                HStack(spacing: 10) {
+                    if isPaused {
+                        Image(systemName: "pause.fill")
+                            .font(.system(size: 20, weight: .bold))
+                            .transition(.scale.combined(with: .opacity))
+                    }
+                    Text(isPaused ? "Paused \(Self.clock(left))" : left > 0 ? "Rest \(Self.clock(left))" : "Rest done: next set")
+                        .font(.system(size: 26, weight: .bold).monospacedDigit())
+                        .contentTransition(.numericText())
+                }
+                .foregroundStyle(tint)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 10)
-                .background((left > 0 ? Theme.moss : Theme.clay).opacity(0.14))
+                .background(tint.opacity(isPaused ? 0.22 : 0.14))
                 .background(Theme.stone)
                 .overlay(alignment: .bottom) { Rectangle().fill(Theme.bark.opacity(0.2)).frame(height: 1) }
+                .contentShape(Rectangle())
+            }
         }
+        .buttonStyle(.plain)
+        .accessibilityHint(paused != nil ? "Resumes the rest" : "Pauses the rest")
     }
 
     static func clock(_ secs: Int) -> String { "\(secs / 60):" + String(format: "%02d", secs % 60) }
