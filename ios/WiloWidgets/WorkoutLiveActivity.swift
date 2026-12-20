@@ -78,11 +78,10 @@ private struct LockScreenView: View {
     let state: WorkoutActivity.ContentState
     let resting: Date?
 
-    /// One status line on top, so the card fits the height iOS allows: a new PR, else the set you just ticked,
-    /// else the coach's cue.
+    /// One status line on top, so the card fits the height iOS allows: a new PR, else the exercise's custom field
+    /// (seat 4, band) and the coach's cue. No "set done" line: the marks already show it (#315).
     private var status: (text: String, strong: Bool)? {
         if !state.pr.isEmpty && (resting != nil || state.allDone) { return (state.pr, true) }
-        if !state.justDone.isEmpty { return (state.justDone, true) }
         if state.allDone { return nil }
         let custom = state.customName.isEmpty ? "" : "\(state.customName) \(state.customValue.isEmpty ? "–" : state.customValue)"
         let line = [custom, state.cue].filter { !$0.isEmpty }.joined(separator: " · ")
