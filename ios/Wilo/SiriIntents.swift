@@ -49,25 +49,15 @@ struct WiloShortcuts: AppShortcutsProvider {
     }
 }
 
-/// What Siri says, from the same state the lock screen card shows.
+/// What Siri says, from the same state the lock screen card shows. The wording is WiloCore's `Speech` (tested there).
 @MainActor
 enum Spoken {
     static func next(_ tracker: TrackerModel) -> String {
-        guard let c = tracker.current else { return "No workout for today yet. Ask Wilo to plan one." }
-        if c.finished { return "Today's workout is finished. Nice work." }
+        guard let c = tracker.current else { return Speech.noWorkout }
+        if c.finished { return Speech.finished }
         let s = LiveActivity.state(c, restUntil: tracker.restUntil)
-        if s.allDone { return "That's every set. Finish the workout in the app when you're ready." }
-        var parts: [String] = []
-        if let until = s.restUntil {
-            let left = Int(until.timeIntervalSinceNow.rounded())
-            if left > 0 { parts.append("Rest \(duration(left)) more.") }
-        }
-        parts.append("\(s.exercise), \(s.setLabel.lowercased()): \(amounts(s)).")
-        if !s.cue.isEmpty {
-            let cue = s.cue.replacingOccurrences(of: " · ", with: ". ")
-            parts.append(".!?".contains(cue.last ?? ".") ? cue : cue + ".")
-        }
-        return parts.joined(separator: " ")
+        let left = s.restUntil.map { Int($0.timeIntervalSinceNow.rounded()) }
+        return Speech.next(speech(s), restLeft: left)
     }
 
     static func logged(_ tracker: TrackerModel) async -> String {
@@ -79,25 +69,14 @@ enum Spoken {
         // A personal record? Say so first (#236).
         let x = tracker.current?.exercises.first { $0.exId == s.exId }
         let pr = x.map { x in s.set < x.sets.count && isPR(x, x.sets[s.set], in: tracker.prs) } == true
-        let logged = pr ? "Logged. New personal record!" : "Logged."
-        if after.allDone { return "\(logged) That was the last set. Finish the workout in the app when you're ready." }
-        let rest = tracker.restUntil.map { Int($0.timeIntervalSinceNow.rounded()) }.flatMap { $0 > 0 ? $0 : nil }
-        let restText = rest.map { " Rest \(duration($0))." } ?? ""
-        return "\(logged)\(restText) Next: \(after.exercise), \(after.setLabel.lowercased()): \(amounts(after))."
+        let rest = tracker.restUntil.map { Int($0.timeIntervalSinceNow.rounded()) }
+        return Speech.logged(pr: pr, next: speech(after), restLeft: rest)
     }
 
-    /// "205 pounds for 5 reps", "45 seconds", "12 reps".
-    private static func amounts(_ s: WorkoutActivity.ContentState) -> String {
-        let unit = s.amountUnit == "s" ? "seconds" : (s.amount == "1" ? "rep" : "reps")
-        let amount = "\(s.amount) \(unit)"
-        guard let w = s.weight, w != "0" else { return amount }
-        return "\(w) pounds for \(amount)"
-    }
-
-    private static func duration(_ seconds: Int) -> String {
-        if seconds < 60 { return "\(seconds) seconds" }
-        let m = seconds / 60, r = seconds % 60
-        let mins = m == 1 ? "1 minute" : "\(m) minutes"
-        return r == 0 ? mins : "\(mins) \(r) seconds"
+    /// The card's next set, or nil when every set is done.
+    private static func speech(_ s: WorkoutActivity.ContentState) -> Speech.Set? {
+        guard !s.allDone else { return nil }
+        return Speech.Set(exercise: s.exercise, setLabel: s.setLabel, weight: s.weight, amount: s.amount,
+                          amountUnit: s.amountUnit, cue: s.cue)
     }
 }
