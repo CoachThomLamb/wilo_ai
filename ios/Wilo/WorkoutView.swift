@@ -34,13 +34,14 @@ struct WorkoutView: View {
                 .background(Theme.stone)
         }
         .sheet(isPresented: $chatting) {
-            ChatSheet()
+            ChatSheet(size: $chatSize)
                 // Pulling down steps it smaller (full, half, then just the title and the message box) before it closes.
                 .presentationDetents([.height(190), .medium, .tall], selection: $chatSize)
                 .presentationBackgroundInteraction(.enabled(upThrough: .medium))
-                // A swipe down moves the sheet, not the messages (#313): the chat sits scrolled to the bottom, so
-                // without this a swipe scrolled back through old messages and the sheet stayed put.
-                .presentationContentInteraction(.resizes)
+                // A swipe in the messages scrolls them; the sheet resizes from its header (ChatSheet.header) and grabber.
+                // (#313 had swipes resize everywhere, which took the scroll away at half height.)
+                .presentationContentInteraction(.scrolls)
+                .presentationDragIndicator(.hidden)
                 // See-through, so the workout shows under the chat while you talk.
                 .presentationBackground(Theme.stone.opacity(0.55))
         }

@@ -5,6 +5,8 @@ import WiloCore
 /// full to read. Wilo's buttons send a tap as your answer; hold a message to copy it (native text selection).
 struct ChatSheet: View {
     @Environment(ChatModel.self) private var chat
+    /// The sheet's size: the header drags it or steps it with its button; the messages only scroll.
+    @Binding var size: PresentationDetent
     @State private var text = ""
     @State private var note = ""
     @FocusState private var typing: Bool
@@ -39,14 +41,19 @@ struct ChatSheet: View {
                     .padding(16)
                 }
                 .scrollDismissesKeyboard(.interactively)
+                // The newest message sits at the bottom of whatever height the sheet has, so at half height you see
+                // the end of the conversation above the workout.
+                .defaultScrollAnchor(.bottom)
                 .onChange(of: chat.log.messages.count) { scrollDown(proxy) }
                 .onChange(of: chat.busy) { scrollDown(proxy) }
                 .onAppear { proxy.scrollTo("end") }
+                .onChange(of: size) { scrollDown(proxy) }
             }
             .background(Color.clear)
             // The NavigationStack paints a solid background of its own: clear it, so the sheet's see-through
             // background shows the workout behind, changing as the coach changes it.
             .modifier(ClearNavigationBackground())
+            .safeAreaInset(edge: .top, spacing: 0) { header }
             .safeAreaInset(edge: .bottom) { if agreed { inputBar } }
             // No top bar (#305): swipe down to close; a new chat starts each day by itself.
             .toolbar(.hidden, for: .navigationBar)
@@ -60,6 +67,33 @@ struct ChatSheet: View {
             Bubble(message: ChatMessage(role: .coach, text: ChatModel.greetingText))
             ChoiceRow(choices: ChatModel.chips, picked: nil, open: !chat.busy) { c in tap(); Task { await chat.send(c) } }
         }
+    }
+
+    /// The handle: drag it to resize or close the sheet, or tap the button to go between half and tall. Kept apart
+    /// from the messages so a swipe in the conversation scrolls it and never resizes the sheet.
+    private var header: some View {
+        VStack(spacing: 6) {
+            Capsule().fill(Theme.bark.opacity(0.35)).frame(width: 40, height: 5).padding(.top, 8)
+            HStack {
+                Text("Wilo").font(.headline).foregroundStyle(Theme.moss)
+                Spacer()
+                Button {
+                    tap()
+                    withAnimation(.snappy) { size = size == .tall ? .medium : .tall }
+                } label: {
+                    Image(systemName: size == .tall ? "chevron.down" : "chevron.up")
+                        .font(.body.weight(.semibold)).frame(width: 44, height: 32)
+                }
+                .tint(Theme.moss)
+                .accessibilityLabel(size == .tall ? "Make the chat smaller" : "Make the chat bigger")
+            }
+            .padding(.horizontal, 16)
+        }
+        .padding(.bottom, 6)
+        .frame(maxWidth: .infinity)
+        .background(Theme.stone.opacity(0.92))
+        .overlay(alignment: .bottom) { Divider() }
+        .contentShape(Rectangle())
     }
 
     /// Before the first message: what the coach is and where your words go.
