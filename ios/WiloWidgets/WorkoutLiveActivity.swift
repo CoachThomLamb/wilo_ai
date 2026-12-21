@@ -78,39 +78,51 @@ private struct LockScreenView: View {
     let state: WorkoutActivity.ContentState
     let resting: Date?
 
+    /// One status line on top, so the card fits the height iOS allows: a new PR, else the exercise's custom field
+    /// (seat 4, band) and the coach's cue. No "set done" line: the marks already show it (#315).
+    private var status: (text: String, strong: Bool)? {
+        if !state.pr.isEmpty && (resting != nil || state.allDone) { return (state.pr, true) }
+        if state.allDone { return nil }
+        let custom = state.customName.isEmpty ? "" : "\(state.customName) \(state.customValue.isEmpty ? "–" : state.customValue)"
+        let line = [custom, state.cue].filter { !$0.isEmpty }.joined(separator: " · ")
+        return line.isEmpty ? nil : (line, false)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // The set you just ticked: shows the tap landed.
-            if !state.justDone.isEmpty {
-                Text(state.justDone).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.moss).lineLimit(1)
-                    .id(state.justDone)
+        VStack(alignment: .leading, spacing: 8) {
+            if let s = status {
+                Text(s.text)
+                    .font(s.strong ? .subheadline.weight(.semibold) : .caption)
+                    .foregroundStyle(s.strong ? AnyShapeStyle(Theme.moss) : AnyShapeStyle(.secondary))
+                    .lineLimit(1)
+                    .id(s.text)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
-            // The exercise and set; no workout name (#305).
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Text(state.allDone ? "All sets done" : state.exercise).font(.headline).lineLimit(1)
-                if !state.allDone {
-                    Text(state.setLabel).font(.subheadline).foregroundStyle(Theme.bark).lineLimit(1).layoutPriority(1)
+            // The exercise and set; no workout name (#305). Resting: the countdown on the right, big enough to
+            // read from the bench; otherwise the sets done.
+            HStack(alignment: .center, spacing: 6) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(state.allDone ? "All sets done" : state.exercise).font(.headline).lineLimit(1)
+                    if !state.allDone {
+                        if state.setsDone.isEmpty {
+                            Text(state.setLabel).font(.subheadline).foregroundStyle(Theme.bark).lineLimit(1)
+                        } else {
+                            SetMarks(done: state.setsDone, current: state.set).padding(.top, 4)
+                                .accessibilityLabel(state.setLabel)
+                        }
+                    }
                 }
+                .id("\(state.exId)-\(state.set)")
+                .transition(.push(from: .bottom))
                 Spacer(minLength: 4)
-                Text("\(state.done)/\(state.total)").font(.subheadline.monospacedDigit()).foregroundStyle(Theme.bark)
-                    .contentTransition(.numericText(value: Double(state.done)))
-            }
-            // Ticking a set slides the next one up into place.
-            .id("\(state.exId)-\(state.set)")
-            .transition(.push(from: .bottom))
-            // Resting: the countdown, big enough to read from the bench.
-            if let until = resting {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text("Rest").font(.headline).foregroundStyle(Theme.bark)
-                    RestClock(until: until, width: 120, alignment: .leading)
-                        .font(.system(size: 44, weight: .bold).monospacedDigit())
+                if let until = resting {
+                    RestClock(until: until, width: 96)
+                        .font(.system(size: 36, weight: .bold).monospacedDigit())
                         .foregroundStyle(Theme.moss)
+                } else {
+                    Text("\(state.done)/\(state.total)").font(.subheadline.monospacedDigit()).foregroundStyle(Theme.bark)
+                        .contentTransition(.numericText(value: Double(state.done)))
                 }
-            }
-            // The PR you just set, while you rest (#236).
-            if !state.pr.isEmpty && (resting != nil || state.allDone) {
-                Text(state.pr).font(.subheadline.weight(.semibold)).foregroundStyle(Theme.moss).lineLimit(1)
             }
             if state.allDone {
                 Text("Open Wilo to finish.").font(.subheadline).foregroundStyle(.secondary)
@@ -122,23 +134,27 @@ private struct LockScreenView: View {
                 }
                 .id("\(state.exId)-\(state.set)")
                 .transition(.push(from: .bottom))
-                if !state.customName.isEmpty || !state.cue.isEmpty {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        if !state.customName.isEmpty {
-                            (Text(state.customName + " ").foregroundStyle(Theme.bark)
-                             + Text(state.customValue.isEmpty ? "–" : state.customValue).fontWeight(.semibold))
-                                .font(.caption)
-                                .lineLimit(1)
-                                .fixedSize()
-                        }
-                        if !state.cue.isEmpty {
-                            Text(state.cue).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                        }
-                    }
-                }
             }
         }
-        .padding(14)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+    }
+}
+
+/// One mark per set of this exercise: filled when done, ringed for the one up next, faint for the rest.
+private struct SetMarks: View {
+    let done: [Bool]
+    let current: Int
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(done.indices, id: \.self) { i in
+                Capsule()
+                    .fill(done[i] ? Theme.moss : Theme.bark.opacity(i == current ? 0 : 0.3))
+                    .overlay(Capsule().stroke(Theme.moss, lineWidth: i == current && !done[i] ? 2 : 0))
+                    .frame(width: done.count > 8 ? 10 : 18, height: 8)
+            }
+        }
     }
 }
 

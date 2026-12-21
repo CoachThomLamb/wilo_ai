@@ -9,8 +9,6 @@ enum LiveActivity {
     private static var last: WorkoutActivity.ContentState?
     /// "🏆 New PR · Squat: 205 × 5" after checking a PR set; shown on the card while resting (TrackerModel.flagPR).
     static var justPR = ""
-    /// "✓ Squat · set 2 done · 205 × 5": the last set ticked, shown on the card until the next tick or untick.
-    static var justDone = ""
 
     static func sync(_ c: TrackerModel.Current?, restUntil: Date? = nil) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
@@ -45,8 +43,7 @@ enum LiveActivity {
         let total = shown.reduce(0) { $0 + $1.sets.count }
         let done = shown.reduce(0) { $0 + $1.sets.filter(\.done).count }
         guard let n = nextSet(c.exercises) else {
-            return .init(exercise: "", detail: "", setLabel: "", exId: "", set: 0, done: done, total: total, pr: justPR,
-                         justDone: justDone)
+            return .init(exercise: "", detail: "", setLabel: "", exId: "", set: 0, done: done, total: total, pr: justPR)
         }
         let x = c.exercises[n.exercise]
         let s = x.sets[n.set]
@@ -59,7 +56,7 @@ enum LiveActivity {
                      customName: x.custom_name ?? "", customValue: s.custom ?? "",
                      restUntil: restUntil.flatMap { $0 > Date() ? $0 : nil },
                      pr: restUntil.map { $0 > Date() } == true ? justPR : "",
-                     justDone: justDone)
+                     setsDone: x.sets.map(\.done))
     }
 
     /// "205 lbs × 5", "12 reps", "45 s", "20 lbs × 45 s".

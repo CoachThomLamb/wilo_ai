@@ -33,7 +33,7 @@ final class TrackerModel {
         var unsent: Bool { sent != nil && exercises != sent }
     }
 
-    private(set) var current: Current?
+    private(set) var current: Current? { didSet { if current != oldValue { updatePRs() } } }
     /// Every workout from the server, for ‹ day › (the web's timeline).
     private(set) var workouts: [Workout] = []
     /// You stepped to another day with ‹ ›: stay on it (no jumping back to today) and leave the lock screen card,
@@ -47,6 +47,7 @@ final class TrackerModel {
     /// Resting until then: checking a set starts the rest timer (#274), shown in the app and on the lock screen.
     private(set) var restUntil: Date? {
         didSet {
+            restPaused = nil   // any new rest, or none, ends a pause; pauseRest sets it again after
             if restUntil == nil { RestAlert.cancel(); LiveActivity.justPR = "" }
             restEnd?.cancel()
             guard let until = restUntil else { return }
@@ -60,6 +61,23 @@ final class TrackerModel {
         }
     }
     private var restEnd: Task<Void, Never>?
+    /// A paused rest: the seconds that were left. Tapping the rest bar pauses it and taps again resume it; while
+    /// paused there's no rest-done alert, and the lock screen card shows the next set.
+    private(set) var restPaused: TimeInterval?
+
+    func toggleRestPause() {
+        if let left = restPaused {
+            restUntil = Date().addingTimeInterval(left)
+        } else if let until = restUntil, until > Date() {
+            let pr = LiveActivity.justPR
+            restUntil = nil
+            LiveActivity.justPR = pr
+            restPaused = until.timeIntervalSinceNow
+        } else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if !browsing { LiveActivity.sync(current, restUntil: restUntil) }
+        RestAlert.schedule(until: restUntil, next: current)
+    }
     /// The rest between sets, in seconds; 0 is off. Kept on the phone. The web's steps: off, 1:00, 1:30, 2:00, 3:00.
     var restSeconds: Int = UserDefaults.standard.object(forKey: "restSeconds") as? Int ?? 90 {
         didSet { UserDefaults.standard.set(restSeconds, forKey: "restSeconds") }
@@ -97,12 +115,15 @@ final class TrackerModel {
 
     /// The records from every other workout (GET /tracker/records?exclude=this one); nil until they load, or if they
     /// couldn't: then nothing is flagged, as the web shows no PRs when the records can't be read.
-    private(set) var records: Records?
+    private(set) var records: Records? { didSet { updatePRs() } }
     private var recordsFor: String?
-    /// This workout's PRs so far: the sets on screen that beat the records (the web's Finish card list).
-    var prs: [PR] {
-        guard let records, let c = current else { return [] }
-        return mergeRecords(records, c.exercises).prs
+    /// This workout's PRs so far: the sets on screen that beat the records (the web's Finish card list). Worked out
+    /// once per change, not by every set row on every redraw (#314).
+    private(set) var prs: [PR] = []
+
+    private func updatePRs() {
+        let now = records.flatMap { r in current.map { mergeRecords(r, $0.exercises).prs } } ?? []
+        if now != prs { prs = now }
     }
     /// The PR you just set, for the banner; cleared after a few seconds.
     private(set) var newPR: PR?
@@ -337,9 +358,6 @@ final class TrackerModel {
             c.exercises[e].sets[s].done.toggle()
             if c.exercises[e].sets[s].done && c.startedAt == nil { c.startedAt = Date() }
         }
-        if let x = current?.exercises[e] {
-            LiveActivity.justDone = x.sets[s].done ? "✓ \(x.name) · set \(s + 1) done · \(LiveActivity.detail(x, s))" : ""
-        }
         // A tap you can feel (#305): light for a set, firmer for an exercise's last one; a PR's buzz beats both.
         // Unticking: nothing.
         if !flagPR(e, s), let x = current?.exercises[e], x.sets[s].done {
@@ -452,8 +470,8 @@ final class TrackerModel {
                                         now.logBase = c.logBase; now.assignedFor = c.assignedFor }
             now.sent = c.sent
             now.base = c.base
-            current = now
-            writeDraft()
+            // Only when something changed: every assignment redraws the whole workout (#314).
+            if now != current { current = now; writeDraft() }
         }
         return c
     }

@@ -11,6 +11,27 @@
 			</array>
 		</dict>
 	</array>
+	<key>INAlternativeAppNames</key>
+	<array>
+		<dict>
+			<key>INAlternativeAppName</key>
+			<string>Willow</string>
+			<key>INAlternativeAppNamePronunciationHint</key>
+			<string>willow</string>
+		</dict>
+		<dict>
+			<key>INAlternativeAppName</key>
+			<string>Wylo</string>
+			<key>INAlternativeAppNamePronunciationHint</key>
+			<string>why low</string>
+		</dict>
+		<dict>
+			<key>INAlternativeAppName</key>
+			<string>Weelo</string>
+			<key>INAlternativeAppNamePronunciationHint</key>
+			<string>wee low</string>
+		</dict>
+	</array>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSAppTransportSecurity</key>

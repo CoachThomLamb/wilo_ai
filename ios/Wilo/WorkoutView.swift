@@ -38,6 +38,9 @@ struct WorkoutView: View {
                 // Pulling down steps it smaller (full, half, then just the title and the message box) before it closes.
                 .presentationDetents([.height(190), .medium, .tall], selection: $chatSize)
                 .presentationBackgroundInteraction(.enabled(upThrough: .medium))
+                // A swipe down moves the sheet, not the messages (#313): the chat sits scrolled to the bottom, so
+                // without this a swipe scrolled back through old messages and the sheet stayed put.
+                .presentationContentInteraction(.resizes)
                 // See-through, so the workout shows under the chat while you talk.
                 .presentationBackground(Theme.stone.opacity(0.55))
         }
@@ -87,12 +90,11 @@ struct WorkoutView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     titleBlock(c)
-                    ForEach(Array(c.exercises.enumerated()), id: \.element.id) { e, x in
-                        if !x.removed {
-                            ExerciseSection(exercise: x, index: e, next: next?.exercise == e ? next?.set : nil,
-                                            typing: $typing)
-                            .id(e)
-                        }
+                    // Keyed by exId, removed ones left out, so a coach change (an exercise added, removed, moved)
+                    // can't leave the lazy list holding a card under another one's place (#316).
+                    ForEach(Shown.rows(c.exercises)) { r in
+                        ExerciseSection(exercise: r.exercise, index: r.index,
+                                        next: next?.exercise == r.index ? next?.set : nil, typing: $typing)
                     }
                     if c.isActive {
                         Button { typing = false; finishing = true } label: {
@@ -118,8 +120,9 @@ struct WorkoutView: View {
             .onChange(of: tracker.flashed) { _, lit in
                 // The coach changed the workout while the chat is full: drop it to half so the change shows.
                 if !lit.isEmpty && chatting && chatSize == .tall { chatSize = .medium }
-                guard let e = tracker.current?.exercises.firstIndex(where: { lit.contains($0.exId) }) else { return }
-                withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(e, anchor: .top) }
+                guard let id = tracker.current?.exercises.first(where: { lit.contains($0.exId) && !$0.removed })?.exId
+                else { return }
+                withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(id, anchor: .top) }
             }
             }
         } else if tracker.loaded {
@@ -226,10 +229,11 @@ struct WorkoutView: View {
     /// Scroll so the exercise with the next set to do sits at the top. Not on a finished workout or another day.
     private func goToNext(_ proxy: ScrollViewProxy, _ c: TrackerModel.Current, animated: Bool) {
         guard !c.finished, !tracker.browsing, let n = nextSet(c.exercises), n.exercise > 0 else { return }
+        let id = c.exercises[n.exercise].exId
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(150))  // after the list lays out
-            if animated { withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(n.exercise, anchor: .top) } }
-            else { proxy.scrollTo(n.exercise, anchor: .top) }
+            if animated { withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(id, anchor: .top) } }
+            else { proxy.scrollTo(id, anchor: .top) }
         }
     }
 
@@ -237,7 +241,12 @@ struct WorkoutView: View {
     private var topBar: some View {
         VStack(spacing: 0) {
             if tracker.loaded { DayBar(account: accountMenu, badge: doneBadge) }
-            if let until = tracker.restUntil { RestBar(until: until) }
+            if tracker.restUntil != nil || tracker.restPaused != nil {
+                RestBar(until: tracker.restUntil, paused: tracker.restPaused) {
+                    withAnimation(.spring(duration: 0.35)) { tracker.toggleRestPause() }
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
         }
     }
 
@@ -349,6 +358,17 @@ private struct DayBar<Account: View, Badge: View>: View {
         guard !moving else { return }
         moving = true
         Task { await action(); moving = false }
+    }
+}
+
+/// The exercises on screen (not removed), with their place in the log, keyed by exId.
+private struct Shown: Identifiable {
+    let index: Int
+    let exercise: Exercise
+    var id: String { exercise.exId }
+
+    static func rows(_ exercises: [Exercise]) -> [Shown] {
+        exercises.indices.filter { !exercises[$0].removed }.map { Shown(index: $0, exercise: exercises[$0]) }
     }
 }
 
@@ -524,21 +544,39 @@ private struct AmountField: View {
 }
 
 /// Resting between sets: a countdown that counts from the clock, so it's right after the phone sleeps (#274).
+/// Tap to pause: the bar turns grey with a pause sign and the time stops; tap again to carry on.
 private struct RestBar: View {
-    let until: Date
+    let until: Date?
+    let paused: TimeInterval?
+    let tap: () -> Void
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { ctx in
-            let left = Int(until.timeIntervalSince(ctx.date).rounded(.up))
-            Text(left > 0 ? "Rest \(Self.clock(left))" : "Rest done: next set")
-                .font(.system(size: 26, weight: .bold).monospacedDigit())
-                .foregroundStyle(left > 0 ? Theme.moss : Theme.clay)
+        Button(action: tap) {
+            TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                let left = paused.map { Int($0.rounded(.up)) } ?? Int((until ?? ctx.date).timeIntervalSince(ctx.date).rounded(.up))
+                let isPaused = paused != nil
+                let tint = isPaused ? Theme.bark : (left > 0 ? Theme.moss : Theme.clay)
+                HStack(spacing: 10) {
+                    if isPaused {
+                        Image(systemName: "pause.fill")
+                            .font(.system(size: 20, weight: .bold))
+                            .transition(.scale.combined(with: .opacity))
+                    }
+                    Text(isPaused ? "Paused \(Self.clock(left))" : left > 0 ? "Rest \(Self.clock(left))" : "Rest done: next set")
+                        .font(.system(size: 26, weight: .bold).monospacedDigit())
+                        .contentTransition(.numericText())
+                }
+                .foregroundStyle(tint)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 10)
-                .background((left > 0 ? Theme.moss : Theme.clay).opacity(0.14))
+                .background(tint.opacity(isPaused ? 0.22 : 0.14))
                 .background(Theme.stone)
                 .overlay(alignment: .bottom) { Rectangle().fill(Theme.bark.opacity(0.2)).frame(height: 1) }
+                .contentShape(Rectangle())
+            }
         }
+        .buttonStyle(.plain)
+        .accessibilityHint(paused != nil ? "Resumes the rest" : "Pauses the rest")
     }
 
     static func clock(_ secs: Int) -> String { "\(secs / 60):" + String(format: "%02d", secs % 60) }
