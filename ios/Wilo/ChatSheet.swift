@@ -8,12 +8,15 @@ struct ChatSheet: View {
     @State private var text = ""
     @State private var note = ""
     @FocusState private var typing: Bool
+    /// Asked once, before anything goes to the AI (App Store guideline 5.1.2(i)).
+    @AppStorage("aiConsent") private var agreed = false
 
     var body: some View {
         NavigationStack {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
+                      if !agreed { consent } else {
                         intro
                         ForEach(Array(chat.log.messages.enumerated()), id: \.element.id) { i, m in
                             Bubble(message: m)
@@ -31,6 +34,7 @@ struct ChatSheet: View {
                         }
                         rating
                         Color.clear.frame(height: 1).id("end")
+                      }
                     }
                     .padding(16)
                 }
@@ -43,7 +47,7 @@ struct ChatSheet: View {
             // The NavigationStack paints a solid background of its own: clear it, so the sheet's see-through
             // background shows the workout behind, changing as the coach changes it.
             .modifier(ClearNavigationBackground())
-            .safeAreaInset(edge: .bottom) { inputBar }
+            .safeAreaInset(edge: .bottom) { if agreed { inputBar } }
             // No top bar (#305): swipe down to close; a new chat starts each day by itself.
             .toolbar(.hidden, for: .navigationBar)
         }
@@ -56,6 +60,24 @@ struct ChatSheet: View {
             Bubble(message: ChatMessage(role: .coach, text: ChatModel.greetingText))
             ChoiceRow(choices: ChatModel.chips, picked: nil, open: !chat.busy) { c in tap(); Task { await chat.send(c) } }
         }
+    }
+
+    /// Before the first message: what the coach is and where your words go.
+    private var consent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Wilo's coach is an AI").font(.title3.weight(.semibold))
+            Text("To reply, Wilo sends your messages and the workouts it looks at to Anthropic, the company that makes the AI model. Anthropic doesn't use them to train its models.")
+            Link("Privacy policy", destination: URL(string: "https://hiwilo.com/privacy.html")!).tint(Theme.moss)
+            Button {
+                tap(); withAnimation { agreed = true }
+            } label: {
+                Text("OK, chat with Wilo").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent).tint(Theme.moss).controlSize(.large)
+            Text("You can still track workouts without the chat.").font(.footnote).foregroundStyle(.secondary)
+        }
+        .padding(16)
+        .background(Theme.card, in: RoundedRectangle(cornerRadius: 18))
     }
 
     /// Undo after the coach changed the workout, then the help buttons, when nothing else is waiting on an answer.
