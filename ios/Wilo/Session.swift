@@ -162,10 +162,14 @@ final class Session {
 private final class AppleCode: NSObject, ASAuthorizationControllerDelegate,
                                ASAuthorizationControllerPresentationContextProviding {
     private var done: CheckedContinuation<String, Error>?
+    /// Held until Apple answers: a controller nobody holds goes away and reports a cancel at once.
+    private var controller: ASAuthorizationController?
 
     func request() async throws -> String {
         let request = ASAuthorizationAppleIDProvider().createRequest()
         let controller = ASAuthorizationController(authorizationRequests: [request])
+        self.controller = controller
+        defer { self.controller = nil }
         controller.delegate = self
         controller.presentationContextProvider = self
         return try await withCheckedThrowingContinuation { c in
