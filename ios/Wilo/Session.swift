@@ -11,6 +11,8 @@ final class Session {
     /// False when GoogleService-Info.plist is missing: sign-in can't work.
     let configured: Bool
     private(set) var email: String?
+    /// The signed-in Firebase uid: RootView clears what the last account left on the phone when it changes.
+    private(set) var uid: String?
     private(set) var signedIn = false
     var error: String?
 
@@ -41,10 +43,12 @@ final class Session {
         let user = Auth.auth().currentUser
         signedIn = user != nil
         email = user?.email
+        uid = user?.uid
         listener = Auth.auth().addStateDidChangeListener { [weak self] _, user in
             MainActor.assumeIsolated {
                 self?.signedIn = user != nil
                 self?.email = user?.email
+                self?.uid = user?.uid
             }
         }
     }
