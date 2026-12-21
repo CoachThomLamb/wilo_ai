@@ -143,8 +143,10 @@ final class Session {
             try await api.deleteAccount()
         } catch let f as WiloAPI.Failure where f.status == 403 {
             return "This account can't be deleted from the app."
+        } catch let f as WiloAPI.Failure {
+            return "Couldn't delete the account (\(f.message), HTTP \(f.status)). Try again."
         } catch {
-            return "Couldn't delete the account (\(error.localizedDescription)). Nothing was deleted; try again."
+            return "Couldn't delete the account (\(error.localizedDescription)). Try again."
         }
         signOut()
         return nil
