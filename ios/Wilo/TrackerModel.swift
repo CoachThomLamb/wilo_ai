@@ -534,6 +534,11 @@ final class TrackerModel {
         records = nil
         recordsFor = nil
         saveTask?.cancel()
+        // Nothing of this account stays on the phone for the next one: the workout, its draft, the lock card, the
+        // rest alert.
+        current = nil
+        writeDraft()
+        RestAlert.cancel()
         loaded = false
         fetched = false
     }

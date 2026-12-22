@@ -11,6 +11,8 @@ final class Session {
     /// False when GoogleService-Info.plist is missing: sign-in can't work.
     let configured: Bool
     private(set) var email: String?
+    /// The signed-in Firebase uid: RootView clears what the last account left on the phone when it changes.
+    private(set) var uid: String?
     private(set) var signedIn = false
     var error: String?
 
@@ -41,10 +43,12 @@ final class Session {
         let user = Auth.auth().currentUser
         signedIn = user != nil
         email = user?.email
+        uid = user?.uid
         listener = Auth.auth().addStateDidChangeListener { [weak self] _, user in
             MainActor.assumeIsolated {
                 self?.signedIn = user != nil
                 self?.email = user?.email
+                self?.uid = user?.uid
             }
         }
     }
@@ -125,14 +129,73 @@ final class Session {
     /// Deletes the account on the server (every workout, chat and note, then the sign-in), then signs out here.
     /// Returns an error to show, or nil when it's gone.
     func deleteAccount() async -> String? {
+        // Signed in with Apple: revoke Wilo's Apple token first (5.1.1(v)), while still signed in to Firebase.
+        // Apple needs a fresh authorization code for that, so it asks once more. Cancelling it stops the delete;
+        // a failed revoke doesn't: the account still goes.
+        if Auth.auth().currentUser?.providerData.contains(where: { $0.providerID == "apple.com" }) == true {
+            do {
+                let code = try await AppleCode().request()
+                do { try await Auth.auth().revokeToken(withAuthorizationCode: code) }
+                catch { NSLog("Apple token revoke failed: \(error.localizedDescription)") }
+            } catch let e as ASAuthorizationError where e.code == .canceled {
+                return "Nothing was deleted."
+            } catch {
+                NSLog("Apple authorization for revoke failed: \(error.localizedDescription)")
+            }
+        }
         do {
             try await api.deleteAccount()
         } catch let f as WiloAPI.Failure where f.status == 403 {
             return "This account can't be deleted from the app."
+        } catch let f as WiloAPI.Failure {
+            return "Couldn't delete the account (\(f.message), HTTP \(f.status)). Try again."
         } catch {
-            return "Couldn't delete the account (\(error.localizedDescription)). Nothing was deleted; try again."
+            return "Couldn't delete the account (\(error.localizedDescription)). Try again."
         }
         signOut()
         return nil
+    }
+}
+
+/// Asks Apple for a fresh authorization code (to revoke the token when the account is deleted).
+@MainActor
+private final class AppleCode: NSObject, ASAuthorizationControllerDelegate,
+                               ASAuthorizationControllerPresentationContextProviding {
+    private var done: CheckedContinuation<String, Error>?
+    /// Held until Apple answers: a controller nobody holds goes away and reports a cancel at once.
+    private var controller: ASAuthorizationController?
+
+    func request() async throws -> String {
+        let request = ASAuthorizationAppleIDProvider().createRequest()
+        let controller = ASAuthorizationController(authorizationRequests: [request])
+        self.controller = controller
+        defer { self.controller = nil }
+        controller.delegate = self
+        controller.presentationContextProvider = self
+        return try await withCheckedThrowingContinuation { c in
+            done = c
+            controller.performRequests()
+        }
+    }
+
+    nonisolated func authorizationController(controller: ASAuthorizationController,
+                                             didCompleteWithAuthorization authorization: ASAuthorization) {
+        let code = (authorization.credential as? ASAuthorizationAppleIDCredential)?.authorizationCode
+            .flatMap { String(data: $0, encoding: .utf8) }
+        MainActor.assumeIsolated {
+            if let code { done?.resume(returning: code) }
+            else { done?.resume(throwing: ASAuthorizationError(.failed)) }
+            done = nil
+        }
+    }
+
+    nonisolated func authorizationController(controller: ASAuthorizationController, didCompleteWithError error: Error) {
+        MainActor.assumeIsolated { done?.resume(throwing: error); done = nil }
+    }
+
+    nonisolated func presentationAnchor(for controller: ASAuthorizationController) -> ASPresentationAnchor {
+        MainActor.assumeIsolated {
+            UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first ?? ASPresentationAnchor()
+        }
     }
 }

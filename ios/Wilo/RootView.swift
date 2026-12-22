@@ -18,6 +18,21 @@ struct RootView: View {
                 }
                 .task(id: session.email) { await chat.checkAccess() }
                 .task { RestAlert.askOnce() }
+                // Another account than last time (signed out some other way than the menu, or a different person):
+                // the last one's workout and chat don't show, and the AI notice is asked again.
+                .onChange(of: session.uid, initial: true) { _, uid in
+                    guard let uid else { return }
+                    let d = UserDefaults.standard
+                    let last = d.string(forKey: "lastUid")
+                    if last != uid {
+                        if last != nil {
+                            tracker.signedOut()
+                            chat.signedOut()
+                            d.removeObject(forKey: "aiConsent")
+                        }
+                        d.set(uid, forKey: "lastUid")
+                    }
+                }
         } else {
             SignInView()
         }
