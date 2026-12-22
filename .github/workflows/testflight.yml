@@ -1,0 +1,50 @@
+# Build the iPhone app from main and upload it to TestFlight. Run by hand: Actions > TestFlight > Run workflow.
+# The repo is public, so the key lives in the "testflight" environment, which only main may use; nothing here runs on
+# pull requests. Its three secrets are an App Store Connect API key with the Admin role (Apple's cloud signing needs
+# Admin; an App Manager key fails with "No iOS Distribution signing certificate"):
+#   ASC_KEY_P8 (the whole .p8 file), ASC_KEY_ID, ASC_ISSUER_ID
+# The build number is 100 + this workflow's run number, so nobody has to bump it. The version (1.0) is the project's.
+name: TestFlight
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency: testflight
+jobs:
+  upload:
+    if: github.ref == 'refs/heads/main'
+    runs-on: xcode-27
+    timeout-minutes: 45
+    environment: testflight
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Archived unsigned: signing here would make a new development certificate on every run, until Apple's limit.
+      - name: Archive
+        run: |
+          xcodebuild -project Wilo.xcodeproj -scheme Wilo -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/Wilo.xcarchive" \
+            CURRENT_PROJECT_VERSION=$((100 + GITHUB_RUN_NUMBER)) CODE_SIGNING_ALLOWED=NO archive
+      # The export reads the entitlements (Sign in with Apple) from the app's signature, so give it a local one.
+      - name: Keep the entitlements
+        run: |
+          codesign --force --sign - --entitlements Wilo.entitlements \
+            "$RUNNER_TEMP/Wilo.xcarchive/Products/Applications/Wilo.app"
+      - name: Sign and upload
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          key="$RUNNER_TEMP/asc.p8"
+          trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s\n' "$ASC_KEY_P8" > "$key")
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/Wilo.xcarchive" \
+            -exportOptionsPlist ExportOptions.plist -exportPath "$RUNNER_TEMP/export" -allowProvisioningUpdates \
+            -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
