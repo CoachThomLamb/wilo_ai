@@ -18,6 +18,8 @@ struct WorkoutView: View {
     /// Bumped to scroll the workout to the set you're on: opening the app (or its lock screen card), a new workout,
     /// the chat opening over the bottom half.
     @State private var jump = 0
+    /// Where each card is on screen, read only when one moves (not observed: scrolling mustn't redraw the workout).
+    @State private var places = Places()
 
     var body: some View {
         NavigationStack {
@@ -99,11 +101,13 @@ struct WorkoutView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     titleBlock(c)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { places.title = $0 }
                     // Keyed by exId, removed ones left out, so a coach change (an exercise added, removed, moved)
                     // can't leave the lazy list holding a card under another one's place (#316).
                     ForEach(Shown.rows(c.exercises)) { r in
                         ExerciseSection(exercise: r.exercise, index: r.index,
                                         next: next?.exercise == r.index ? next?.set : nil, typing: $typing)
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: { places.cards[r.id] = $0 }
                     }
                     if c.isActive {
                         Button { typing = false; finishing = true } label: {
@@ -120,9 +124,17 @@ struct WorkoutView: View {
                         .padding(.bottom, 24)
                     }
                 }
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: { places.list = $0 }
             }
             .scrollDismissesKeyboard(.interactively)
             .background(Theme.stone)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { places.height = $0 }
+            // You did a later exercise first and it moved up: scroll with it, so it stays under your finger.
+            .onChange(of: tracker.move) { _, m in
+                guard let m, let at = places.anchor(m.exId, in: Shown.rows(tracker.current?.exercises ?? []).map(\.id))
+                else { return }
+                proxy.scrollTo(m.exId, anchor: at)
+            }
             .onAppear { goToNext(proxy, c, animated: false) }
             .onChange(of: jump) { goToNext(proxy, c, animated: true) }
             // Show, don't tell (#305): bring the card the chat just changed into the half the chat leaves.
@@ -367,6 +379,26 @@ private struct DayBar<Account: View, Badge: View>: View {
         guard !moving else { return }
         moving = true
         Task { await action(); moving = false }
+    }
+}
+
+/// The cards' places in the scroll view, and its height, to keep a card where it is when the list changes order.
+private final class Places {
+    var cards: [String: CGRect] = [:]
+    /// All of the list: its top is above 0 once you've scrolled.
+    var list = CGRect.zero
+    var height: CGFloat = 0
+    var title: CGFloat = 0
+
+    /// The anchor that scrollTo needs to leave a moved card where it was on screen (it lines up the same fraction of
+    /// the card and of the screen), or as near as the list's top and bottom allow: scrollTo itself would go past them.
+    func anchor(_ id: String, in order: [String]) -> UnitPoint? {
+        guard let card = cards[id], height > 0 else { return nil }
+        let fromTop = title + order.prefix { $0 != id }.reduce(0) { $0 + (cards[$1]?.height ?? 0) }
+        let furthest = max(0, list.height - height)   // how far the list can scroll
+        let y = min(max(card.minY, fromTop - furthest), fromTop)
+        let room = height - card.height
+        return abs(room) < 1 ? .top : UnitPoint(x: 0, y: y / room)
     }
 }
 

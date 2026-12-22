@@ -303,7 +303,7 @@ final class TrackerModel {
         // The coach changed the plan since this log last saw it: merge it into what you've logged (#68, #145).
         if !c.finished && w.planVersion > c.logBase {
             let before = c.exercises
-            c.exercises = mergePlan(c.exercises, plan: w.exercises, prevPlan: c.plan)
+            c.exercises = startedFirst(mergePlan(c.exercises, plan: w.exercises, prevPlan: c.plan), order: before)
             c.logBase = w.planVersion
             c.plan = w.exercises
             current = c
@@ -329,7 +329,7 @@ final class TrackerModel {
         var ex = exercises(of: w)
         var logBase = w.log.isEmpty ? w.planVersion : (w.logBase ?? 0)
         if !w.log.isEmpty && w.status != "done" && w.planVersion > logBase {
-            ex = mergePlan(ex, plan: w.exercises)
+            ex = startedFirst(mergePlan(ex, plan: w.exercises), order: ex)
             logBase = w.planVersion
         }
         return Current(docId: w.docId, name: w.name ?? "Workout", assignedFor: w.assignedFor, exercises: ex,
@@ -348,8 +348,27 @@ final class TrackerModel {
         }
     }
 
+    /// The exercise a check just moved (movedToStarted), for the screen to stay on it. `n` makes each move new.
+    struct Move: Equatable { var exId: String; var n: Int }
+    private(set) var move: Move?
+    /// The order before that move and after it, so unchecking a mistaken tap puts the exercise back.
+    @ObservationIgnored private var undoMove: (exId: String, before: [String], after: [String])?
+
+    private func reorder(_ c: inout Current, checked e: Int) {
+        let id = c.exercises[e].exId, before = c.exercises.map(\.exId)
+        if c.exercises[e].sets.contains(where: \.done) {
+            c.exercises = movedToStarted(c.exercises, e)
+            let after = c.exercises.map(\.exId)
+            if after != before { undoMove = (id, before, after) }
+        } else if let u = undoMove, u.exId == id {
+            undoMove = nil
+            if u.after == before { c.exercises.sort { u.before.firstIndex(of: $0.exId)! < u.before.firstIndex(of: $1.exId)! } }
+        }
+        if c.exercises.map(\.exId) != before { move = Move(exId: id, n: (move?.n ?? 0) + 1) }
+    }
+
     func toggle(_ e: Int, _ s: Int) {
-        guard let was = current?.exercises[e].sets[s].done else { return }
+        guard let was = current?.exercises[e].sets[s].done, let id = current?.exercises[e].exId else { return }
         if !was && !browsing { start() }   // checking a set starts the workout too
         // Rest after a set you check, unless it was the last one; unchecking stops it.
         restUntil = was ? nil : (restSeconds > 0 ? Date().addingTimeInterval(TimeInterval(restSeconds)) : nil)
@@ -357,7 +376,9 @@ final class TrackerModel {
         edit { c in
             c.exercises[e].sets[s].done.toggle()
             if c.exercises[e].sets[s].done && c.startedAt == nil { c.startedAt = Date() }
+            if !browsing && !c.finished { reorder(&c, checked: e) }
         }
+        let e = current?.exercises.firstIndex { $0.exId == id } ?? e   // where it is now
         // A tap you can feel (#305): light for a set, firmer for an exercise's last one; a PR's buzz beats both.
         // Unticking: nothing.
         if !flagPR(e, s), let x = current?.exercises[e], x.sets[s].done {
@@ -457,7 +478,8 @@ final class TrackerModel {
                 guard let w = f.staleWorkout else { throw f }
                 let server = make(w)
                 var next = server
-                next.exercises = rebase(local: c.exercises, sent: c.sent ?? server.exercises, server: server.exercises)
+                next.exercises = startedFirst(rebase(local: c.exercises, sent: c.sent ?? server.exercises,
+                                                     server: server.exercises), order: c.exercises)
                 next.active = c.active
                 next.startedAt = server.startedAt ?? c.startedAt
                 next.finished = c.finished

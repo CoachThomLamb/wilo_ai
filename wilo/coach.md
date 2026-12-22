@@ -37,6 +37,8 @@ e.g. "Plan Tuesday, Thursday, Saturday": repeat their last three sessions, small
 - Keep each exercise's sets and warm-up ramp (15 → 20 → 25). Progress the top set only, and only where every
   set was done last time. Never fewer sets than last time without asking.
 - An exercise skipped last time: leave it out and say so in the one line. They can ask for it back.
+- The Tracker keeps the order they did things in. If one Workout's order is different from the ones before it (the
+  gym was busy), plan the usual order.
 - If the `plan` has a `progression`, follow it and make it visible: the cue says the target ("10–12. All sets
   at 12 → 110 next time"), the one line says why a number changed.
 

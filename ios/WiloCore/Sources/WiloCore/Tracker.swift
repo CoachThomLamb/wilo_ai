@@ -70,6 +70,30 @@ public func nextSet(_ exercises: [Exercise]) -> (exercise: Int, set: Int)? {
     return open.first { $0.exercise * 10_000 + $0.set > furthest } ?? open.first
 }
 
+// MARK: The order you do them in (a busy gym)
+
+private func started(_ x: Exercise) -> Bool { !x.removed && x.sets.contains(where: \.done) }
+
+/// You just checked the first set of exercise `e`: it goes right after the last exercise you'd started (first, if
+/// none), so the ones you skipped come after it, in their order, and next. Any other check moves nothing.
+public func movedToStarted(_ exercises: [Exercise], _ e: Int) -> [Exercise] {
+    guard started(exercises[e]), exercises[e].sets.filter(\.done).count == 1 else { return exercises }
+    var out = exercises
+    let x = out.remove(at: e)
+    out.insert(x, at: (out.lastIndex(where: started) ?? -1) + 1)
+    return out
+}
+
+/// After a coach change or a newer server copy: the exercises you've started stay first, in the order you did them
+/// (`order`: the list before); the rest follow as given.
+public func startedFirst(_ exercises: [Exercise], order: [Exercise]) -> [Exercise] {
+    let place = Dictionary(order.enumerated().map { ($1.exId, $0) }, uniquingKeysWith: { a, _ in a })
+    let first = exercises.enumerated().filter { started($0.element) }
+        .sorted { (place[$0.element.exId] ?? .max, $0.offset) < (place[$1.element.exId] ?? .max, $1.offset) }
+        .map(\.element)
+    return first + exercises.filter { !started($0) }
+}
+
 /// "Squat 225×5", "Push-up 12 reps", "Dead hang 45s": a set as the lock screen and the chat say it.
 public func setText(_ x: Exercise, _ i: Int) -> String {
     let s = x.sets[i]

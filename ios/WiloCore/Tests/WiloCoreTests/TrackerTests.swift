@@ -82,6 +82,36 @@ final class TrackerTests: XCTestCase {
         XCTAssertEqual(nextSet(ex)?.set, 0)
     }
 
+    /// "A B C" as exercises with two sets each; a digit is how many sets are done ("A1"), "-" is taken out.
+    private func list(_ s: String) -> [Exercise] {
+        s.split(separator: " ").map { t in
+            let done = t.dropFirst().first.flatMap { Int(String($0)) } ?? 0
+            let sets = (0..<2).map { LoggedSet(lbs: .number(100), reps: .number(8), done: $0 < done, custom: nil) }
+            return Exercise(exId: String(t.first!), name: String(t.first!), timed: false, cue: "", note: "",
+                            custom_name: nil, removed: t.hasSuffix("-"), media: [], sets: sets)
+        }
+    }
+    private func ids(_ x: [Exercise]) -> String { x.map(\.exId).joined(separator: " ") }
+
+    func testStartingALaterExerciseMovesItUp() {
+        let busy = movedToStarted(list("A2 B C1 D"), 2)
+        XCTAssertEqual(ids(busy), "A C B D", "after the ones you've started")
+        XCTAssertEqual(nextSet(busy)?.exercise, 1, "still on C")
+        XCTAssertEqual(nextSet(list("A2 C2 B D"))?.exercise, 2, "then the skipped one")
+        XCTAssertEqual(ids(movedToStarted(list("A B C1"), 2)), "C A B", "nothing started: first")
+        XCTAssertEqual(ids(movedToStarted(list("A2 B1 C"), 1)), "A B C", "in order: nothing moves")
+        XCTAssertEqual(ids(movedToStarted(list("A2 B C2"), 2)), "A B C", "only its first check moves it")
+        XCTAssertEqual(ids(movedToStarted(list("A1 B1 C"), 0)), "B A C", "goes after the last one started")
+        XCTAssertEqual(ids(movedToStarted(list("A2 X1- B C1"), 3)), "A C X B", "one you took out doesn't count")
+    }
+
+    func testCoachChangeKeepsYourOrder() {
+        XCTAssertEqual(ids(startedFirst(list("A2 B N C1 D"), order: list("A2 C1 B D"))), "A C B N D")
+        XCTAssertEqual(ids(startedFirst(list("A B C"), order: list("C B A"))), "A B C", "nothing started: the plan's order")
+        XCTAssertEqual(ids(startedFirst(list("A1 C1 D B"), order: list("C1 A1 B D"))), "C A D B",
+                       "the coach still orders what's left")
+    }
+
     func testSaveSendsWhatTheWebSends() throws {
         let ex = exercises(of: try workouts()[0])
         let save = WiloAPI.Save(docId: "11-dec-legs", log: ex, logBase: 1, status: "in progress",
