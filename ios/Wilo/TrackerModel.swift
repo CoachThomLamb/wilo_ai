@@ -348,8 +348,8 @@ final class TrackerModel {
         }
     }
 
-    /// The exercise a check just moved (movedToStarted), for the screen to stay on it. `n` makes each move new.
-    struct Move: Equatable { var exId: String; var n: Int }
+    /// The exercise a check just moved (movedToStarted), for the screen to stay on it, and the order before (exIds). `n` makes each move new.
+    struct Move: Equatable { var exId: String; var before: [String]; var n: Int }
     private(set) var move: Move?
     /// The order before that move and after it, so unchecking a mistaken tap puts the exercise back.
     @ObservationIgnored private var undoMove: (exId: String, before: [String], after: [String])?
@@ -364,7 +364,7 @@ final class TrackerModel {
             undoMove = nil
             if u.after == before { c.exercises.sort { u.before.firstIndex(of: $0.exId)! < u.before.firstIndex(of: $1.exId)! } }
         }
-        if c.exercises.map(\.exId) != before { move = Move(exId: id, n: (move?.n ?? 0) + 1) }
+        if c.exercises.map(\.exId) != before { move = Move(exId: id, before: before, n: (move?.n ?? 0) + 1) }
     }
 
     func toggle(_ e: Int, _ s: Int) {

@@ -20,6 +20,10 @@ struct WorkoutView: View {
     @State private var jump = 0
     /// Where each card is on screen, read only when one moves (not observed: scrolling mustn't redraw the workout).
     @State private var places = Places()
+    /// While an exercise moves up: how far each card still is from its new place, and the one that moved, lifted.
+    @State private var slides: [String: CGFloat] = [:]
+    @State private var lifted: String?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         NavigationStack {
@@ -101,13 +105,20 @@ struct WorkoutView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     titleBlock(c)
+                        .offset(y: slides[Places.titleId] ?? 0)
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { places.title = $0 }
                     // Keyed by exId, removed ones left out, so a coach change (an exercise added, removed, moved)
                     // can't leave the lazy list holding a card under another one's place (#316).
                     ForEach(Shown.rows(c.exercises)) { r in
                         ExerciseSection(exercise: r.exercise, index: r.index,
                                         next: next?.exercise == r.index ? next?.set : nil, typing: $typing)
+                            // The others pass behind the one that moved.
+                            .background(Theme.stone)
+                            .scaleEffect(lifted == r.id ? 1.02 : 1)
+                            .shadow(color: .black.opacity(lifted == r.id ? 0.35 : 0), radius: 14, y: 4)
+                            .offset(y: slides[r.id] ?? 0)
                             .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: { places.cards[r.id] = $0 }
+                            .zIndex(lifted == r.id ? 1 : 0)
                     }
                     if c.isActive {
                         Button { typing = false; finishing = true } label: {
@@ -129,11 +140,22 @@ struct WorkoutView: View {
             .scrollDismissesKeyboard(.interactively)
             .background(Theme.stone)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { places.height = $0 }
-            // You did a later exercise first and it moved up: scroll with it, so it stays under your finger.
+            // You did a later exercise first and it moved up: scroll with it, so it stays under your finger, and
+            // slide the others from where they were to their new places behind it.
             .onChange(of: tracker.move) { _, m in
-                guard let m, let at = places.anchor(m.exId, in: Shown.rows(tracker.current?.exercises ?? []).map(\.id))
+                let after = Shown.rows(tracker.current?.exercises ?? []).map(\.id)
+                guard let m, let to = places.move(m.exId, before: m.before.filter(after.contains), after: after)
                 else { return }
-                proxy.scrollTo(m.exId, anchor: at)
+                proxy.scrollTo(m.exId, anchor: to.anchor)
+                guard !reduceMotion else { return }
+                slides = to.slides
+                lifted = m.exId
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(20))   // once they're drawn where they were
+                    withAnimation(.spring(duration: 0.55, bounce: 0.12)) { slides = [:] }
+                    try? await Task.sleep(for: .milliseconds(450))
+                    if tracker.move == m { withAnimation(.easeOut(duration: 0.25)) { lifted = nil } }
+                }
             }
             .onAppear { goToNext(proxy, c, animated: false) }
             .onChange(of: jump) { goToNext(proxy, c, animated: true) }
@@ -390,16 +412,26 @@ private final class Places {
     var height: CGFloat = 0
     var title: CGFloat = 0
 
-    /// The anchor that scrollTo needs to leave a moved card where it was on screen (it lines up the same fraction of
-    /// the card and of the screen), or as near as the list's top and bottom allow: scrollTo itself would go past them.
-    func anchor(_ id: String, in order: [String]) -> UnitPoint? {
+    private func top(_ id: String, _ order: [String]) -> CGFloat {
+        title + order.prefix { $0 != id }.reduce(0) { $0 + (cards[$1]?.height ?? 0) }
+    }
+
+    /// A card moved from its place in `before` to its place in `after`. The anchor that scrollTo needs to leave it
+    /// where it was on screen (it lines up the same fraction of the card and of the screen), or as near as the list's
+    /// top and bottom allow: scrollTo itself would go past them. And how far each card, and the title, is then from
+    /// where it was, to slide it from there.
+    func move(_ id: String, before: [String], after: [String]) -> (anchor: UnitPoint, slides: [String: CGFloat])? {
         guard let card = cards[id], height > 0 else { return nil }
-        let fromTop = title + order.prefix { $0 != id }.reduce(0) { $0 + (cards[$1]?.height ?? 0) }
+        let fromTop = top(id, after)
         let furthest = max(0, list.height - height)   // how far the list can scroll
         let y = min(max(card.minY, fromTop - furthest), fromTop)
+        let was = card.minY - top(id, before), now = y - fromTop   // the list's top on screen
+        var slides = [Self.titleId: was - now]
+        for k in after { slides[k] = max(-height, min(height, was + top(k, before) - now - top(k, after))) }
         let room = height - card.height
-        return abs(room) < 1 ? .top : UnitPoint(x: 0, y: y / room)
+        return (abs(room) < 1 ? .top : UnitPoint(x: 0, y: y / room), slides)
     }
+    static let titleId = "title"
 }
 
 /// The exercises on screen (not removed), with their place in the log, keyed by exId.
