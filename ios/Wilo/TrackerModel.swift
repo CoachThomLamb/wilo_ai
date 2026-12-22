@@ -419,6 +419,17 @@ final class TrackerModel {
     func setNote(_ e: Int, _ v: String) { edit { $0.exercises[e].note = v } }
     func setCustom(_ e: Int, _ s: Int, _ v: String) { edit { $0.exercises[e].sets[s].custom = v.isEmpty ? nil : v } }
 
+    /// + Add Exercise: at the end; checking its first set moves it up, like any other.
+    func addExercise(_ x: Exercise) { edit { $0.exercises.append(x) } }
+
+    /// Takes out one you added. Marked, not dropped, so a newer copy from the server can't bring it back.
+    func removeAdded(_ exId: String) {
+        edit { c in
+            guard let e = c.exercises.firstIndex(where: { $0.exId == exId && $0.exId.hasPrefix("u-") }) else { return }
+            c.exercises[e].removed = true
+        }
+    }
+
     /// + Add Set: a copy of the last set, not done.
     func addSet(_ e: Int) {
         edit { c in

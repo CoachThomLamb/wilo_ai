@@ -112,6 +112,28 @@ final class TrackerTests: XCTestCase {
                        "the coach still orders what's left")
     }
 
+    func testPastExercisesForAddExercise() throws {
+        let w = try decodeWorkouts(Data(#"""
+        {"workouts": [
+         {"docId": "a", "status": "done", "assignedFor": "2026-12-01", "exercises": [], "log": [
+           {"exId": "1", "name": "Squat", "sets": [{"lbs": 185, "reps": 5, "done": true}]},
+           {"exId": "2", "name": "Dead hang", "timed": true, "sets": [{"lbs": "", "reps": 40, "done": true}]}]},
+         {"docId": "b", "status": "done", "assignedFor": "2026-12-08", "exercises": [], "log": [
+           {"exId": "3", "name": "squat ", "note": "sore", "sets": [{"lbs": 205, "reps": 5, "done": true}, {"lbs": 225, "reps": 5}]},
+           {"exId": "4", "name": "Lunge", "sets": [{"lbs": 40, "reps": 8}]}]}]}
+        """#.utf8))
+        let past = pastExercises(w)
+        XCTAssertEqual(past.map(\.name), ["squat", "Dead hang"], "latest first, once each, only what was done")
+        XCTAssertEqual(past[0].sets, [LoggedSet(lbs: .number(205), reps: .number(5), done: false, custom: nil)])
+        XCTAssertEqual(past[0].note, "")
+        XCTAssertTrue(past[1].timed)
+        XCTAssertTrue(past.allSatisfy { $0.exId.hasPrefix("u-") })
+        let new = newExercise("Goblet squat")
+        XCTAssertEqual(new.sets, [LoggedSet(lbs: .blank, reps: .number(8), done: false, custom: nil)], "you pick the weight")
+        XCTAssertEqual(ids(mergePlan(list("A1") + [new], plan: [ExerciseDef(exId: "A", name: "A")])), "A " + new.exId,
+                       "a coach change keeps it")
+    }
+
     func testSaveSendsWhatTheWebSends() throws {
         let ex = exercises(of: try workouts()[0])
         let save = WiloAPI.Save(docId: "11-dec-legs", log: ex, logBase: 1, status: "in progress",

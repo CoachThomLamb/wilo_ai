@@ -94,6 +94,31 @@ public func startedFirst(_ exercises: [Exercise], order: [Exercise]) -> [Exercis
     return first + exercises.filter { !started($0) }
 }
 
+// MARK: + Add Exercise
+
+/// The exercises you've done, latest first, one per name (any case): each as you last did it, with those sets to do
+/// again. For + Add Exercise to offer.
+public func pastExercises(_ workouts: [Workout]) -> [Exercise] {
+    var seen = Set<String>(), out: [Exercise] = []
+    for w in timeline(workouts).reversed() {
+        for x in w.log.map({ makeExercise($0) }) where !x.removed {
+            let name = x.name.trimmingCharacters(in: .whitespaces), did = x.sets.filter(\.done)
+            guard !name.isEmpty, !did.isEmpty, seen.insert(name.lowercased()).inserted else { continue }
+            out.append(newExercise(name, like: x, sets: did))
+        }
+    }
+    return out
+}
+
+/// An exercise you add yourself, with an id of its own ("u-", as on the web). One you've never done starts with a set
+/// of 8 and no weight: you pick it.
+public func newExercise(_ name: String, like x: Exercise? = nil, sets: [LoggedSet] = []) -> Exercise {
+    let sets = sets.isEmpty ? [LoggedSet(lbs: .blank, reps: .number(8), done: false, custom: nil)] : sets
+    return Exercise(exId: "u-" + UUID().uuidString.prefix(8).lowercased(), name: name, timed: x?.timed ?? false, cue: "",
+                    note: "", custom_name: x?.custom_name, removed: false, media: [],
+                    sets: sets.map { var s = $0; s.done = false; return s })
+}
+
 /// "Squat 225×5", "Push-up 12 reps", "Dead hang 45s": a set as the lock screen and the chat say it.
 public func setText(_ x: Exercise, _ i: Int) -> String {
     let s = x.sets[i]

@@ -8,6 +8,9 @@ struct WorkoutView: View {
     @Environment(TrackerModel.self) private var tracker
     @Environment(ChatModel.self) private var chat
     @State private var finishing = false
+    @State private var adding = false
+    /// The exercise you just added, to scroll to it.
+    @State private var added: String?
     @State private var chatting = false
     @State private var chatSize: PresentationDetent = .medium
     @State private var confirmReopen = false
@@ -73,6 +76,11 @@ struct WorkoutView: View {
             if chatting && old == nil && new != nil { chatSize = .medium }
             jump += 1
         }
+        .sheet(isPresented: $adding) {
+            AddExerciseSheet { tracker.addExercise($0); added = $0.exId }
+                .presentationDetents([.large])
+                .presentationBackground(Theme.stone)
+        }
         .sheet(isPresented: $finishing) { FinishSheet().presentationDetents([.medium, .large]).presentationBackground(Theme.stone) }
         // App Store 5.1.1(v): the account and everything in it can be deleted from the app.
         .alert("Delete your account?", isPresented: $confirmDelete) {
@@ -120,6 +128,20 @@ struct WorkoutView: View {
                             .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: { places.cards[r.id] = $0 }
                             .zIndex(lifted == r.id ? 1 : 0)
                     }
+                    if !c.finished && !tracker.browsing {
+                        Button { typing = false; adding = true } label: {
+                            Text("+ Add Exercise")
+                                .font(.system(size: 16, weight: .medium))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 13)
+                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.moss.opacity(0.6)))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Theme.moss)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
+                    }
                     if c.isActive {
                         Button { typing = false; finishing = true } label: {
                             Text("Finish")
@@ -158,6 +180,14 @@ struct WorkoutView: View {
                 }
             }
             .onAppear { goToNext(proxy, c, animated: false) }
+            .onChange(of: added) { _, id in
+                guard let id else { return }
+                added = nil
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(350))   // the sheet is on its way down
+                    withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(id, anchor: .center) }
+                }
+            }
             .onChange(of: jump) { goToNext(proxy, c, animated: true) }
             // Show, don't tell (#305): bring the card the chat just changed into the half the chat leaves.
             .onChange(of: tracker.flashed) { _, lit in
@@ -459,10 +489,26 @@ private struct ExerciseSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(exercise.name)
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(Theme.moss)
-                .padding(.bottom, 4)
+            HStack(alignment: .firstTextBaseline) {
+                Text(exercise.name)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(Theme.moss)
+                Spacer()
+                // One you added by mistake: out again, until you've done a set of it.
+                if exercise.exId.hasPrefix("u-") && !exercise.sets.contains(where: \.done) {
+                    Button { tracker.removeAdded(exercise.exId) } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 14, weight: .semibold))
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 6)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Theme.bark)
+                    .accessibilityLabel("Remove \(exercise.name)")
+                }
+            }
+            .padding(.bottom, 4)
             // Your note, typed while you train (the web's "Add note"); one quiet line when empty.
             TextField("Add note", text: Binding(get: { exercise.note }, set: { tracker.setNote(index, $0) }), axis: .vertical)
                 .font(.system(size: 15))
