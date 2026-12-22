@@ -35,8 +35,16 @@ struct WorkoutView: View {
         }
         .sheet(isPresented: $chatting) {
             ChatSheet(size: $chatSize)
-                // Pulling down steps it smaller (full, half, then just the title and the message box) before it closes.
-                .presentationDetents([.height(190), .medium, .tall], selection: $chatSize)
+                // The moss outline marks where the chat ends and the workout begins. Over the header, which is opaque.
+                .overlay {
+                    RoundedRectangle(cornerRadius: 28, style: .continuous)
+                        .strokeBorder(Theme.moss.opacity(0.7), lineWidth: 2)
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                }
+                .presentationCornerRadius(28)
+                // Full or half; pulling down from half closes it. The chat bar under the workout opens it again.
+                .presentationDetents([.medium, .tall], selection: $chatSize)
                 .presentationBackgroundInteraction(.enabled(upThrough: .medium))
                 // A swipe in the messages scrolls them; the sheet resizes from its header (ChatSheet.header) and grabber.
                 // (#313 had swipes resize everywhere, which took the scroll away at half height.)
