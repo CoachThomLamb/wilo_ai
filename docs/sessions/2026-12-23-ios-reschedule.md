@@ -28,3 +28,9 @@ Branch `claude/reschedule-workouts-55be81`, cut from `feat/busy-gym-order` (buil
 - Edits made before the first tick (weights, an added exercise) live only on the phone, for the workout on screen:
   stepping to another day drops them. A move keeps them only while the workout stays on screen.
 - `fe/week.html` reads workouts from Firestore, not Postgres, so it can't show a move (nor the coach's changes).
+
+## Checked in the simulator (demo mode)
+
+A move to a free day, to a day with a workout (`-demoNext`), with the chat open, after Start (the lock screen card goes),
+and a failed save (`-demoMoveFails`). Finished workouts and ones with a ticked set offer no Reschedule. Not checked:
+Siri by voice, the real server, a real phone.

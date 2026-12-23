@@ -37,7 +37,7 @@ struct RescheduleSheet: View {
                         .datePickerStyle(.graphical)
                         .tint(Theme.moss)
                         .disabled(saving)
-                    Text("Now on \(dayLabel(day, today: today)).").foregroundStyle(Theme.bark)
+                    Text("Now: \(dayLabel(day, today: today))").foregroundStyle(Theme.bark)
                     if !there.isEmpty {
                         Text("\(there.formatted(.list(type: .and))) \(there.count == 1 ? "is" : "are") already on that day. You'll have both.")
                     }
