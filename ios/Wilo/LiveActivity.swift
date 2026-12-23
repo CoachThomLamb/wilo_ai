@@ -32,6 +32,11 @@ enum LiveActivity {
         }
     }
 
+    /// Takes one workout's card off the lock screen (it moved to another day); another workout's stays.
+    static func end(_ docId: String) {
+        endAll(Activity<WorkoutActivity>.activities.filter { $0.attributes.docId == docId })
+    }
+
     private static func endAll(_ activities: [Activity<WorkoutActivity>]) {
         guard !activities.isEmpty else { return }
         last = nil

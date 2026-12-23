@@ -70,8 +70,16 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
              "finishedAt": day(3) + "T18:00:00Z"],
             ["docId": "demo-push", "name": "Push", "status": "done", "assignedFor": day(1), "exercises": push, "log": push,
              "rating": "good", "finishedAt": day(1) + "T18:00:00Z"],
-        ].suffix(keep))
+        ].suffix(keep)) + next
     }()
+
+    /// `-demoNext`: a workout planned for tomorrow too, to reschedule onto an occupied day.
+    private static var next: [[String: Any]] {
+        guard ProcessInfo.processInfo.arguments.contains("-demoNext") else { return [] }
+        let day = Calendar.current.date(byAdding: .day, value: 1, to: Date())!
+        return [["docId": "demo-next", "name": "Upper body", "status": "planned", "assignedFor": localDay(day), "log": [],
+                 "exercises": [["exId": "n1", "name": "Overhead press", "sets": [["lbs": 95, "reps": 8], ["lbs": 95, "reps": 8]]]]]]
+    }
 
     /// The plan before the last coach change, for "Undo".
     nonisolated(unsafe) private static var undoPlan: [[String: Any]]?
@@ -199,6 +207,27 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
             Self.lock.unlock()
             reply(200, try! JSONSerialization.data(withJSONObject: ["ok": true, "updatedAt": stamp]))
             for o in open { o.client?.urlProtocol(o, didLoad: Data("data: changed\n\n".utf8)) }
+        case "/tracker/move":
+            // As the server: only a planned workout. `-demoMoveFails`: the server is down for it.
+            let body = request.httpBody ?? request.httpBodyStream.map(Self.read) ?? Data()
+            let m = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+            if ProcessInfo.processInfo.arguments.contains("-demoMoveFails") { return reply(503, Data("{}".utf8)) }
+            Self.lock.lock()
+            let at = Self.past.firstIndex { $0["docId"] as? String == m["docId"] as? String }
+            guard let day = m["day"] as? String, at != nil || Self.doc["docId"] as? String == m["docId"] as? String else {
+                Self.lock.unlock()
+                return reply(404, Data(#"{"error":"not found"}"#.utf8))
+            }
+            guard (at.map { Self.past[$0] } ?? Self.doc)["status"] as? String == "planned" else {
+                Self.lock.unlock()
+                return reply(409, Data(#"{"error":"not planned"}"#.utf8))
+            }
+            if let at { Self.past[at]["assignedFor"] = day } else { Self.doc["assignedFor"] = day }
+            let open = Self.streams
+            Self.lock.unlock()
+            // The live update first, as the real one can be: the app must keep the workout on screen.
+            for o in open { o.client?.urlProtocol(o, didLoad: Data("data: changed\n\n".utf8)) }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { [self] in reply(200, Data(#"{"ok":true}"#.utf8)) }
         case "/tracker/records":
             // Worked out from the other workouts, as the server does (records_from_history): squat best 195 × 5.
             let exclude = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?

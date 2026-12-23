@@ -25,6 +25,8 @@ struct WorkoutView: View {
     @State private var replacing: Exercise?
     @State private var deleting: Exercise?
     @State private var reordering = false
+    /// The workout to move to another day, from Reschedule by its name.
+    @State private var rescheduling: TrackerModel.Current?
 
     var body: some View {
         NavigationStack {
@@ -86,6 +88,11 @@ struct WorkoutView: View {
         }
         .sheet(isPresented: $reordering) {
             ReorderSheet(exercises: (tracker.current?.exercises ?? []).filter { !$0.removed }) { tracker.reorder($0) }
+                .presentationDetents([.large])
+                .presentationBackground(Theme.stone)
+        }
+        .sheet(item: $rescheduling) { w in
+            RescheduleSheet(docId: w.docId, name: w.name, day: tracker.dayShown)
                 .presentationDetents([.large])
                 .presentationBackground(Theme.stone)
         }
@@ -349,8 +356,22 @@ struct WorkoutView: View {
     /// The workout's name, big, with the save status under it (the web's header).
     private func titleBlock(_ c: TrackerModel.Current) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(c.name.isEmpty ? "Workout" : c.name)
-                .font(.system(size: 28, weight: .bold))
+            HStack(alignment: .firstTextBaseline) {
+                Text(c.name.isEmpty ? "Workout" : c.name)
+                    .font(.system(size: 28, weight: .bold))
+                Spacer()
+                if tracker.canReschedule {
+                    Button { typing = false; chatting = false; rescheduling = c } label: {
+                        Label("Reschedule", systemImage: "calendar")
+                            .font(.system(size: 14, weight: .medium))
+                            .fixedSize()
+                            .padding(.vertical, 8)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Theme.moss)
+                }
+            }
             if !tracker.status.isEmpty {
                 Text(tracker.status)
                     .font(.system(size: 12))

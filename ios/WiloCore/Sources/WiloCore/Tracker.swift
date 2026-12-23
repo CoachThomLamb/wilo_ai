@@ -208,6 +208,42 @@ public func dayLabel(_ key: String, today: String, calendar: Calendar = .current
     return diff == 0 ? "Today" : date
 }
 
+// MARK: Reschedule
+
+private func gregorian(_ zone: TimeZone) -> Calendar {
+    var c = Calendar(identifier: .gregorian)
+    c.timeZone = zone
+    return c
+}
+
+/// Noon on a YYYY-MM-DD day in the phone's time zone, for a date picker: noon exists on every day, so a clock change
+/// can't push it to the day before or after. Nil for anything else.
+public func dayDate(_ key: String, zone: TimeZone = .current) -> Date? {
+    let p = key.prefix(10).split(separator: "-").compactMap { Int($0) }
+    guard p.count == 3 else { return nil }
+    return gregorian(zone).date(from: DateComponents(year: p[0], month: p[1], day: p[2], hour: 12))
+}
+
+/// The day a picked date is on, YYYY-MM-DD, whatever calendar the phone is set to (assignedFor is always Gregorian).
+public func pickedDay(_ d: Date, zone: TimeZone = .current) -> String { localDay(d, calendar: gregorian(zone)) }
+
+/// The day Reschedule starts on: the day after the workout's, or today for one whose day has passed.
+public func suggestedDay(from day: String, today: String) -> String {
+    guard day >= today, let d = dayDate(day), let next = gregorian(.current).date(byAdding: .day, value: 1, to: d) else { return today }
+    return pickedDay(next)
+}
+
+/// The other workouts on a day. Moving one there leaves them alone: a day can hold several.
+public func others(_ workouts: [Workout], on day: String, except docId: String) -> [Workout] {
+    timeline(workouts).filter { $0.docId != docId && dayKey($0) == day }
+}
+
+/// A workout for a later day with nothing ticked: not today's, so today's screen, the lock screen and Siri leave it out.
+public func isAhead(day: String?, today: String, exercises: [Exercise]) -> Bool {
+    guard let day, day.count >= 10 else { return false }
+    return day.prefix(10) > today.prefix(10) && !exercises.contains { $0.sets.contains(where: \.done) }
+}
+
 private func parseISODate(_ s: String) -> Date? {
     let f = ISO8601DateFormatter()
     f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

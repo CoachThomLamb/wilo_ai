@@ -7,8 +7,9 @@ import WiloCore
 @MainActor @Observable
 final class TrackerModel {
     /// What's on screen, and the draft on the phone (one JSON file, like the web's localStorage draft).
-    struct Current: Codable, Equatable {
+    struct Current: Codable, Equatable, Identifiable {
         var docId: String
+        var id: String { docId }
         var name: String
         var assignedFor: String?
         var exercises: [Exercise]
@@ -188,6 +189,64 @@ final class TrackerModel {
         await open(w)
     }
 
+    // MARK: Reschedule
+
+    /// The workout being moved: the live update of its new day can land before the answer, and must not take it off
+    /// the screen first.
+    private var moving: String?
+
+    /// Only a planned workout with nothing ticked, here or on the server: logged sets belong to the day they were done.
+    /// Start tapped by mistake is fine: moving it takes that back.
+    var canReschedule: Bool {
+        guard let c = current, !c.finished, !c.exercises.contains(where: { $0.sets.contains(where: \.done) }) else { return false }
+        return workouts.contains { $0.docId == c.docId && $0.status == "planned" }
+    }
+
+    /// Moves a planned workout to another day; it stays on screen, now on that day. Returns what went wrong, or nil. On
+    /// failure nothing here changes.
+    func reschedule(_ docId: String, to day: String) async -> String? {
+        moving = docId
+        defer { moving = nil }
+        do {
+            try await session.api.move(docId: docId, to: day)
+        } catch let f as WiloAPI.Failure {
+            if f.signIn { return "It wasn't moved: you've been signed out. Sign in again." }
+            guard f.status == 409 || f.message == "not found" else { return "It wasn't moved: Wilo had a problem. Try again in a bit." }
+            Task { await refresh() }   // it changed somewhere else: show how it is now
+            return f.status == 409 ? "It wasn't moved: it's already been started or finished." : "It wasn't moved: this workout was deleted."
+        } catch {
+            return "Couldn't reach Wilo, so the move isn't confirmed. Check your connection and try again."
+        }
+        if let i = workouts.firstIndex(where: { $0.docId == docId }) { workouts[i].assignedFor = day }
+        guard var c = current, c.docId == docId else { return nil }
+        c.assignedFor = day
+        if !c.exercises.contains(where: { $0.sets.contains(where: \.done) }) {
+            c.active = false
+            c.startedAt = nil
+            restUntil = nil
+            LiveActivity.end(docId)
+            browsing = todaysWorkout(workouts, today: Self.today())?.docId != docId
+        }
+        current = c
+        writeDraft()
+        setStatus("Moved to " + dayLabel(day, today: Self.today()))
+        return nil
+    }
+
+    /// The workout Siri talks about: the one on screen, unless that's one for a later day; then today's, if any.
+    /// Reads the workouts first when the app was just woken for Siri. False when they couldn't be read.
+    func todays() async -> (known: Bool, workout: Current?) {
+        guard let c = current, isAhead(c) else { return (true, current) }
+        if !fetched { await refresh() }
+        guard fetched else { return (false, nil) }
+        if let c = current, !isAhead(c) { return (true, c) }
+        return (true, todaysWorkout(workouts, today: Self.today()).map(make))
+    }
+
+    private func isAhead(_ c: Current) -> Bool {
+        !c.isActive && WiloCore.isAhead(day: c.assignedFor, today: Self.today(), exercises: c.exercises)
+    }
+
     /// Back to today's workout (or today's empty day).
     func goToday() async {
         if let w = todaysWorkout(workouts, today: Self.today()) {
@@ -287,6 +346,14 @@ final class TrackerModel {
             load(today)
             return
         }
+        // It's for a later day now (you, the coach or the web moved it) and nothing is ticked: today's screen lets it go,
+        // Start tapped or not. ‹ › still finds it.
+        if !browsing, moving != c.docId, w.status == "planned",
+           WiloCore.isAhead(day: w.assignedFor, today: Self.today(), exercises: c.exercises) {
+            restUntil = nil
+            load(today)
+            return
+        }
         // Nothing unsent on this phone: take the server's copy, so edits on the web (or by the coach) show here.
         if !c.unsent {
             var fresh = make(w)
@@ -304,6 +371,7 @@ final class TrackerModel {
             c.finishedAt = c.finishedAt ?? Self.date(w.finishedAt) ?? Date()
         }
         if let name = w.name, !name.isEmpty { c.name = name }
+        c.assignedFor = w.assignedFor ?? c.assignedFor   // moved to another day somewhere else
         // The coach changed the plan since this log last saw it: merge it into what you've logged (#68, #145).
         if !c.finished && w.planVersion > c.logBase {
             let before = c.exercises

@@ -52,8 +52,10 @@ struct WiloShortcuts: AppShortcutsProvider {
 /// What Siri says, from the same state the lock screen card shows.
 @MainActor
 enum Spoken {
-    static func next(_ tracker: TrackerModel) -> String {
-        guard let c = tracker.current else { return "No workout for today yet. Ask Wilo to plan one." }
+    static func next(_ tracker: TrackerModel) async -> String {
+        let (known, workout) = await tracker.todays()
+        guard known else { return "I can't reach Wilo right now. Try again in a minute." }
+        guard let c = workout else { return "No workout for today yet. Ask Wilo to plan one." }
         if c.finished { return "Today's workout is finished. Nice work." }
         let s = LiveActivity.state(c, restUntil: tracker.restUntil)
         if s.allDone { return "That's every set. Finish the workout in the app when you're ready." }
@@ -71,9 +73,12 @@ enum Spoken {
     }
 
     static func logged(_ tracker: TrackerModel) async -> String {
-        guard let c = tracker.current, !c.finished else { return next(tracker) }
+        // A later day's workout is on screen: a set logged now goes on today's.
+        guard let today = await tracker.todays().workout, !today.finished else { return await next(tracker) }
+        if tracker.current?.docId != today.docId { await tracker.goToday() }
+        guard let c = tracker.current, !c.finished else { return await next(tracker) }
         let s = LiveActivity.state(c)
-        guard !s.allDone else { return next(tracker) }
+        guard !s.allDone else { return await next(tracker) }
         await tracker.checkFromLockScreen(exId: s.exId, set: s.set)
         let after = LiveActivity.state(tracker.current ?? c)
         // A personal record? Say so first (#236).

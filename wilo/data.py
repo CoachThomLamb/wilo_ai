@@ -558,6 +558,26 @@ def save_log(conn, uid, doc_id, body, now):
     return {'ok': True, 'updatedAt': _iso(now)}
 
 
+def move(conn, uid, doc_id, day):
+    """The user moves a planned workout to `day` (YYYY-MM-DD, their calendar day), as change does for the coach. Only
+    a planned one: sets logged belong to the day they were done. Other workouts on that day are left alone: a day can
+    hold several. updated_at stays, as when the coach moves one, so an open draft of it doesn't turn stale.
+    Returns {'ok': True, 'assignedFor'} or {'ok': False, 'error': 'bad day' / 'not found' / 'not planned', 'status'?}."""
+    try:
+        to = datetime.strptime(day, '%Y-%m-%d').date()
+    except (TypeError, ValueError):
+        return {'ok': False, 'error': 'bad day'}
+    with conn.transaction():
+        found = _rows(conn, 'SELECT id, status FROM training.workouts WHERE uid = %s AND doc_id = %s FOR UPDATE',
+                      [uid, doc_id])
+        if not found:
+            return {'ok': False, 'error': 'not found'}
+        if found[0]['status'] != 'planned':
+            return {'ok': False, 'error': 'not planned', 'status': found[0]['status']}
+        training.write(conn, TRACKER, 'workout', found[0]['id'], date=to)
+    return {'ok': True, 'assignedFor': to.isoformat()}
+
+
 def _stale(updated_at, base):
     """Whether the workout changed after base, the updatedAt the client loaded (as _iso gives it, to the ms).
     No base (an older client) or a row never saved: not stale."""
