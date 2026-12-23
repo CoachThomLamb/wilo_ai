@@ -42,7 +42,7 @@ enum LiveActivity {
         let shown = c.exercises.filter { !$0.removed }
         let total = shown.reduce(0) { $0 + $1.sets.count }
         let done = shown.reduce(0) { $0 + $1.sets.filter(\.done).count }
-        guard let n = nextSet(c.exercises) else {
+        guard let n = c.next else {
             return .init(exercise: "", detail: "", setLabel: "", exId: "", set: 0, done: done, total: total, pr: justPR)
         }
         let x = c.exercises[n.exercise]

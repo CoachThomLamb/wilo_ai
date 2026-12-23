@@ -5,6 +5,7 @@ import WiloCore
 struct AddExerciseSheet: View {
     @Environment(TrackerModel.self) private var tracker
     @Environment(\.dismiss) private var dismiss
+    var title = "Add exercise"
     let add: (Exercise) -> Void
     @State private var name = ""
     @State private var past: [Exercise] = []
@@ -21,7 +22,7 @@ struct AddExerciseSheet: View {
     var body: some View {
         VStack(spacing: 12) {
             HStack {
-                Text("Add exercise").font(.title3.bold())
+                Text(title).font(.title3.bold())
                 Spacer()
                 Button("Cancel") { dismiss() }.foregroundStyle(Theme.moss)
             }

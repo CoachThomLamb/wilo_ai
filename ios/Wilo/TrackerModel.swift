@@ -23,6 +23,9 @@ final class TrackerModel {
         /// opening Wilo just shows the day. Optional so drafts from before it still read.
         var active: Bool?
         var isActive: Bool { active == true && !finished }
+        /// The exercise you're at (exId): the last one you ticked, or the one a skip put in front. Decides the next set.
+        var at: String?
+        var next: (exercise: Int, set: Int)? { nextSet(exercises, at: at) }
         /// The log as the server last had it (loaded or saved). The phone has unsent edits only when `exercises`
         /// differs from it; otherwise the server's copy wins, so what you log on the web shows here too. Kept in the
         /// draft, so a relaunch still knows. nil in drafts from before it: treated as nothing unsent.
@@ -288,6 +291,7 @@ final class TrackerModel {
         if !c.unsent {
             var fresh = make(w)
             fresh.active = fresh.finished ? false : c.active
+            fresh.at = c.at
             fresh.startedAt = fresh.startedAt ?? c.startedAt
             if fresh != c {
                 let lit = changedCards(old: c.exercises, new: fresh.exercises)
@@ -303,7 +307,7 @@ final class TrackerModel {
         // The coach changed the plan since this log last saw it: merge it into what you've logged (#68, #145).
         if !c.finished && w.planVersion > c.logBase {
             let before = c.exercises
-            c.exercises = startedFirst(mergePlan(c.exercises, plan: w.exercises, prevPlan: c.plan), order: before)
+            c.exercises = mergeInYourOrder(before, plan: w.exercises, prevPlan: c.plan)
             c.logBase = w.planVersion
             c.plan = w.exercises
             current = c
@@ -329,7 +333,7 @@ final class TrackerModel {
         var ex = exercises(of: w)
         var logBase = w.log.isEmpty ? w.planVersion : (w.logBase ?? 0)
         if !w.log.isEmpty && w.status != "done" && w.planVersion > logBase {
-            ex = startedFirst(mergePlan(ex, plan: w.exercises), order: ex)
+            ex = mergeInYourOrder(ex, plan: w.exercises)
             logBase = w.planVersion
         }
         return Current(docId: w.docId, name: w.name ?? "Workout", assignedFor: w.assignedFor, exercises: ex,
@@ -348,25 +352,6 @@ final class TrackerModel {
         }
     }
 
-    /// The exercise a check just moved (movedToStarted), for the screen to stay on it, and the order before (exIds). `n` makes each move new.
-    struct Move: Equatable { var exId: String; var before: [String]; var n: Int }
-    private(set) var move: Move?
-    /// The order before that move and after it, so unchecking a mistaken tap puts the exercise back.
-    @ObservationIgnored private var undoMove: (exId: String, before: [String], after: [String])?
-
-    private func reorder(_ c: inout Current, checked e: Int) {
-        let id = c.exercises[e].exId, before = c.exercises.map(\.exId)
-        if c.exercises[e].sets.contains(where: \.done) {
-            c.exercises = movedToStarted(c.exercises, e)
-            let after = c.exercises.map(\.exId)
-            if after != before { undoMove = (id, before, after) }
-        } else if let u = undoMove, u.exId == id {
-            undoMove = nil
-            if u.after == before { c.exercises.sort { u.before.firstIndex(of: $0.exId)! < u.before.firstIndex(of: $1.exId)! } }
-        }
-        if c.exercises.map(\.exId) != before { move = Move(exId: id, before: before, n: (move?.n ?? 0) + 1) }
-    }
-
     func toggle(_ e: Int, _ s: Int) {
         guard let was = current?.exercises[e].sets[s].done, let id = current?.exercises[e].exId else { return }
         if !was && !browsing { start() }   // checking a set starts the workout too
@@ -376,16 +361,21 @@ final class TrackerModel {
         edit { c in
             c.exercises[e].sets[s].done.toggle()
             if c.exercises[e].sets[s].done && c.startedAt == nil { c.startedAt = Date() }
-            if !browsing && !c.finished { reorder(&c, checked: e) }
+            // What's next follows what you tick, wherever it is in the list. A mistaken tick undone doesn't count.
+            c.at = c.exercises[e].sets.contains(where: \.done) ? id : nil
         }
-        let e = current?.exercises.firstIndex { $0.exId == id } ?? e   // where it is now
         // A tap you can feel (#305): light for a set, firmer for an exercise's last one; a PR's buzz beats both.
         // Unticking: nothing.
         if !flagPR(e, s), let x = current?.exercises[e], x.sets[s].done {
             UIImpactFeedbackGenerator(style: x.sets.allSatisfy(\.done) ? .medium : .light).impactOccurred()
         }
         if !browsing { LiveActivity.sync(current, restUntil: restUntil) }
-        if nextSet(current?.exercises ?? []) == nil { restUntil = nil; LiveActivity.sync(current) }
+        nextChanged()
+    }
+
+    /// What's next may have changed: the rest alert names it, and with nothing left there's no rest.
+    private func nextChanged() {
+        if current?.next == nil { restUntil = nil; LiveActivity.sync(current) }
         RestAlert.schedule(until: restUntil, next: current)
     }
 
@@ -422,12 +412,54 @@ final class TrackerModel {
     /// + Add Exercise: at the end; checking its first set moves it up, like any other.
     func addExercise(_ x: Exercise) { edit { $0.exercises.append(x) } }
 
-    /// Takes out one you added. Marked, not dropped, so a newer copy from the server can't bring it back.
-    func removeAdded(_ exId: String) {
+    // MARK: The menu on each exercise
+
+    private func isNext(_ c: Current, _ e: Int) -> Bool { c.next?.exercise == e }
+
+    func canSkip(_ e: Int) -> Bool { current.map { $0.exercises.indices.contains(e) && skipPast($0.exercises, e) != nil } ?? false }
+
+    /// Skip: under the next exercise with sets left. If it was up, that one is now.
+    func skip(_ exId: String) {
         edit { c in
-            guard let e = c.exercises.firstIndex(where: { $0.exId == exId && $0.exId.hasPrefix("u-") }) else { return }
+            guard let e = c.exercises.firstIndex(where: { $0.exId == exId }), let to = skipPast(c.exercises, e) else { return }
+            if isNext(c, e) { c.at = c.exercises[to].exId }
+            c.exercises.insert(c.exercises.remove(at: e), at: to)
+        }
+        nextChanged()
+    }
+
+    /// Marked, not dropped, so a coach change or a newer copy from the server can't bring it back.
+    func delete(_ exId: String) {
+        edit { c in
+            guard let e = c.exercises.firstIndex(where: { $0.exId == exId }) else { return }
             c.exercises[e].removed = true
         }
+        nextChanged()
+    }
+
+    /// Another exercise in its place. Sets you'd done of the old one stay, above it.
+    func replace(_ exId: String, with x: Exercise) {
+        edit { c in
+            guard let e = c.exercises.firstIndex(where: { $0.exId == exId }) else { return }
+            if isNext(c, e) { c.at = x.exId }
+            let did = c.exercises[e].sets.filter(\.done)
+            if did.isEmpty { c.exercises[e].removed = true } else { c.exercises[e].sets = did }
+            c.exercises.insert(x, at: e + 1)
+        }
+        nextChanged()
+    }
+
+    /// Your order, from the Reorder screen. Next is the one you're in the middle of, else the first with sets left.
+    func reorder(_ ids: [String]) {
+        edit { c in
+            let was = c.exercises.map(\.exId)
+            c.exercises = ordered(c.exercises, like: ids)
+            guard c.exercises.map(\.exId) != was else { return }
+            let here = c.exercises.first { $0.exId == c.at && !$0.removed }
+            if let here, here.sets.contains(where: \.done), here.sets.contains(where: { !$0.done }) { return }
+            c.at = firstOpen(c.exercises)
+        }
+        nextChanged()
     }
 
     /// + Add Set: a copy of the last set, not done.
@@ -489,8 +521,13 @@ final class TrackerModel {
                 guard let w = f.staleWorkout else { throw f }
                 let server = make(w)
                 var next = server
-                next.exercises = startedFirst(rebase(local: c.exercises, sent: c.sent ?? server.exercises,
-                                                     server: server.exercises), order: c.exercises)
+                let sent = c.sent ?? server.exercises
+                next.exercises = rebase(local: c.exercises, sent: sent, server: server.exercises)
+                // You moved some since the last save: your order.
+                if c.exercises.map(\.exId) != sent.map(\.exId) {
+                    next.exercises = ordered(next.exercises, like: c.exercises.map(\.exId))
+                }
+                next.at = c.at
                 next.active = c.active
                 next.startedAt = server.startedAt ?? c.startedAt
                 next.finished = c.finished

@@ -21,12 +21,10 @@ struct WorkoutView: View {
     /// Bumped to scroll the workout to the set you're on: opening the app (or its lock screen card), a new workout,
     /// the chat opening over the bottom half.
     @State private var jump = 0
-    /// Where each card is on screen, read only when one moves (not observed: scrolling mustn't redraw the workout).
-    @State private var places = Places()
-    /// While an exercise moves up: how far each card still is from its new place, and the one that moved, lifted.
-    @State private var slides: [String: CGFloat] = [:]
-    @State private var lifted: String?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// From an exercise's menu: the one to replace from the list, the one to delete (asked when it has sets done).
+    @State private var replacing: Exercise?
+    @State private var deleting: Exercise?
+    @State private var reordering = false
 
     var body: some View {
         NavigationStack {
@@ -81,6 +79,23 @@ struct WorkoutView: View {
                 .presentationDetents([.large])
                 .presentationBackground(Theme.stone)
         }
+        .sheet(item: $replacing) { old in
+            AddExerciseSheet(title: "Replace \(old.name)") { tracker.replace(old.exId, with: $0); added = $0.exId }
+                .presentationDetents([.large])
+                .presentationBackground(Theme.stone)
+        }
+        .sheet(isPresented: $reordering) {
+            ReorderSheet(exercises: (tracker.current?.exercises ?? []).filter { !$0.removed }) { tracker.reorder($0) }
+                .presentationDetents([.large])
+                .presentationBackground(Theme.stone)
+        }
+        .alert("Delete \(deleting?.name ?? "")?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+               presenting: deleting) { x in
+            Button("Delete", role: .destructive) { tracker.delete(x.exId) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("The sets you've done go with it.")
+        }
         .sheet(isPresented: $finishing) { FinishSheet().presentationDetents([.medium, .large]).presentationBackground(Theme.stone) }
         // App Store 5.1.1(v): the account and everything in it can be deleted from the app.
         .alert("Delete your account?", isPresented: $confirmDelete) {
@@ -108,28 +123,20 @@ struct WorkoutView: View {
 
     @ViewBuilder private var content: some View {
         if let c = tracker.current {
-            let next = nextSet(c.exercises)
+            let next = c.next
             ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     titleBlock(c)
-                        .offset(y: slides[Places.titleId] ?? 0)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { places.title = $0 }
                     // Keyed by exId, removed ones left out, so a coach change (an exercise added, removed, moved)
                     // can't leave the lazy list holding a card under another one's place (#316).
                     ForEach(Shown.rows(c.exercises)) { r in
                         ExerciseSection(exercise: r.exercise, index: r.index,
-                                        next: next?.exercise == r.index ? next?.set : nil, typing: $typing)
-                            // The others pass behind the one that moved.
-                            .background(Theme.stone)
-                            .scaleEffect(lifted == r.id ? 1.02 : 1)
-                            .shadow(color: .black.opacity(lifted == r.id ? 0.35 : 0), radius: 14, y: 4)
-                            .offset(y: slides[r.id] ?? 0)
-                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: { places.cards[r.id] = $0 }
-                            .zIndex(lifted == r.id ? 1 : 0)
+                                        next: next?.exercise == r.index ? next?.set : nil, typing: $typing,
+                                        menu: c.finished || tracker.browsing ? nil : { menu($0, r.exercise) })
                     }
                     if !c.finished && !tracker.browsing {
-                        Button { typing = false; adding = true } label: {
+                        Button { typing = false; chatting = false; adding = true } label: {
                             Text("+ Add Exercise")
                                 .font(.system(size: 16, weight: .medium))
                                 .frame(maxWidth: .infinity)
@@ -143,7 +150,7 @@ struct WorkoutView: View {
                         .padding(.vertical, 14)
                     }
                     if c.isActive {
-                        Button { typing = false; finishing = true } label: {
+                        Button { typing = false; chatting = false; finishing = true } label: {
                             Text("Finish")
                                 .font(.system(size: 18, weight: .medium))
                                 .frame(maxWidth: .infinity)
@@ -157,28 +164,9 @@ struct WorkoutView: View {
                         .padding(.bottom, 24)
                     }
                 }
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .scrollView) } action: { places.list = $0 }
             }
             .scrollDismissesKeyboard(.interactively)
             .background(Theme.stone)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { places.height = $0 }
-            // You did a later exercise first and it moved up: scroll with it, so it stays under your finger, and
-            // slide the others from where they were to their new places behind it.
-            .onChange(of: tracker.move) { _, m in
-                let after = Shown.rows(tracker.current?.exercises ?? []).map(\.id)
-                guard let m, let to = places.move(m.exId, before: m.before.filter(after.contains), after: after)
-                else { return }
-                proxy.scrollTo(m.exId, anchor: to.anchor)
-                guard !reduceMotion else { return }
-                slides = to.slides
-                lifted = m.exId
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(20))   // once they're drawn where they were
-                    withAnimation(.spring(duration: 0.55, bounce: 0.12)) { slides = [:] }
-                    try? await Task.sleep(for: .milliseconds(450))
-                    if tracker.move == m { withAnimation(.easeOut(duration: 0.25)) { lifted = nil } }
-                }
-            }
             .onAppear { goToNext(proxy, c, animated: false) }
             .onChange(of: added) { _, id in
                 guard let id else { return }
@@ -291,6 +279,21 @@ struct WorkoutView: View {
         .background(Theme.stone)
     }
 
+    private func menu(_ action: ExerciseAction, _ x: Exercise) {
+        typing = false
+        switch action {
+        case .skip: tracker.skip(x.exId)
+        case .reorder: chatting = false; reordering = true   // iOS shows one sheet at a time: the chat closes first
+        case .delete: if x.sets.contains(where: \.done) { deleting = x } else { tracker.delete(x.exId) }
+        case .replace:
+            // Wilo asks what to put there, with a few options on buttons (coach.md). It can only change the plan's
+            // exercises, so one you added is replaced from the list; so is any while the chat isn't open to you.
+            if x.exId.hasPrefix("u-") || chat.waitlist != nil { chatting = false; replacing = x; return }
+            openChat(.medium)
+            Task { await chat.send("Replace \(x.name). What are my options?") }
+        }
+    }
+
     private func openChat(_ size: PresentationDetent) {
         typing = false
         chat.refreshDay()
@@ -301,7 +304,7 @@ struct WorkoutView: View {
 
     /// Scroll so the exercise with the next set to do sits at the top. Not on a finished workout or another day.
     private func goToNext(_ proxy: ScrollViewProxy, _ c: TrackerModel.Current, animated: Bool) {
-        guard !c.finished, !tracker.browsing, let n = nextSet(c.exercises), n.exercise > 0 else { return }
+        guard !c.finished, !tracker.browsing, let n = c.next, n.exercise > 0 else { return }
         let id = c.exercises[n.exercise].exId
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(150))  // after the list lays out
@@ -434,36 +437,6 @@ private struct DayBar<Account: View, Badge: View>: View {
     }
 }
 
-/// The cards' places in the scroll view, and its height, to keep a card where it is when the list changes order.
-private final class Places {
-    var cards: [String: CGRect] = [:]
-    /// All of the list: its top is above 0 once you've scrolled.
-    var list = CGRect.zero
-    var height: CGFloat = 0
-    var title: CGFloat = 0
-
-    private func top(_ id: String, _ order: [String]) -> CGFloat {
-        title + order.prefix { $0 != id }.reduce(0) { $0 + (cards[$1]?.height ?? 0) }
-    }
-
-    /// A card moved from its place in `before` to its place in `after`. The anchor that scrollTo needs to leave it
-    /// where it was on screen (it lines up the same fraction of the card and of the screen), or as near as the list's
-    /// top and bottom allow: scrollTo itself would go past them. And how far each card, and the title, is then from
-    /// where it was, to slide it from there.
-    func move(_ id: String, before: [String], after: [String]) -> (anchor: UnitPoint, slides: [String: CGFloat])? {
-        guard let card = cards[id], height > 0 else { return nil }
-        let fromTop = top(id, after)
-        let furthest = max(0, list.height - height)   // how far the list can scroll
-        let y = min(max(card.minY, fromTop - furthest), fromTop)
-        let was = card.minY - top(id, before), now = y - fromTop   // the list's top on screen
-        var slides = [Self.titleId: was - now]
-        for k in after { slides[k] = max(-height, min(height, was + top(k, before) - now - top(k, after))) }
-        let room = height - card.height
-        return (abs(room) < 1 ? .top : UnitPoint(x: 0, y: y / room), slides)
-    }
-    static let titleId = "title"
-}
-
 /// The exercises on screen (not removed), with their place in the log, keyed by exId.
 private struct Shown: Identifiable {
     let index: Int
@@ -475,6 +448,8 @@ private struct Shown: Identifiable {
     }
 }
 
+private enum ExerciseAction { case skip, replace, reorder, delete }
+
 /// One exercise, laid out like the web tracker (fe/index.html): name, note, coach cue, then a compact set table.
 /// Flat on the page with a hairline under it; the note and cue take no room when there's none.
 private struct ExerciseSection: View {
@@ -484,28 +459,33 @@ private struct ExerciseSection: View {
     /// The set to do next, when it's in this exercise.
     let next: Int?
     var typing: FocusState<Bool>.Binding
+    /// Nil on a finished workout or another day: no menu.
+    let menu: ((ExerciseAction) -> Void)?
 
     private var custom: String? { exercise.custom_name.flatMap { $0.isEmpty ? nil : $0 } }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack(alignment: .firstTextBaseline) {
+            HStack {
                 Text(exercise.name)
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(Theme.moss)
                 Spacer()
-                // One you added by mistake: out again, until you've done a set of it.
-                if exercise.exId.hasPrefix("u-") && !exercise.sets.contains(where: \.done) {
-                    Button { tracker.removeAdded(exercise.exId) } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 14, weight: .semibold))
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 6)
+                if let menu {
+                    Menu {
+                        Button("Skip for now", systemImage: "arrow.turn.right.down") { menu(.skip) }
+                            .disabled(!tracker.canSkip(index))
+                        Button("Replace", systemImage: "arrow.triangle.2.circlepath") { menu(.replace) }
+                        Button("Reorder", systemImage: "arrow.up.arrow.down") { menu(.reorder) }
+                        Button("Delete", systemImage: "trash", role: .destructive) { menu(.delete) }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(Theme.bark)
+                            .frame(width: 40, height: 30)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(Theme.bark)
-                    .accessibilityLabel("Remove \(exercise.name)")
+                    .accessibilityLabel("\(exercise.name) options")
                 }
             }
             .padding(.bottom, 4)

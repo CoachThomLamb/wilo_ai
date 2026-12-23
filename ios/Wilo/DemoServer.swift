@@ -76,6 +76,24 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
     /// The plan before the last coach change, for "Undo".
     nonisolated(unsafe) private static var undoPlan: [[String: Any]]?
 
+    nonisolated(unsafe) private static var replacing = ""
+    private static let swaps = ["Hack squat", "Goblet squat", "Split squat"]
+
+    /// The coach takes `replacing` out of the plan and puts `name` in its place.
+    static func swap(for name: String) {
+        lock.lock()
+        var plan = doc["exercises"] as? [[String: Any]] ?? []
+        undoPlan = plan
+        if let i = plan.firstIndex(where: { $0["name"] as? String == replacing }) {
+            plan[i] = ["exId": "x\(plan.count + 20)", "name": name, "sets": [["lbs": "", "reps": 8], ["lbs": "", "reps": 8]]]
+        }
+        doc["exercises"] = plan
+        doc["changes"] = (doc["changes"] as? Int ?? 1) + 1
+        let open = streams
+        lock.unlock()
+        for s in open { s.client?.urlProtocol(s, didLoad: Data("data: changed\n\n".utf8)) }
+    }
+
     /// "Undo": the plan as it was before the coach's last change.
     static func undoChange() {
         lock.lock()
@@ -212,7 +230,15 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
                 let m = message.lowercased()
                 Self.lock.lock(); let none = Self.empty; Self.lock.unlock()
                 // The first-open and coming-back buttons (#305), as coach.md answers them.
-                if m == "track what i'm doing" {
+                if m.hasPrefix("replace ") {
+                    Self.replacing = message.dropFirst(8).components(separatedBy: ". ")[0]
+                    out["reply"] = "What do you want instead of \(Self.replacing)?"
+                    out["choices"] = Self.swaps
+                } else if Self.swaps.contains(message) {
+                    Self.swap(for: message)
+                    out["reply"] = "Done"
+                    out["tools"] = ["change_workout"]
+                } else if m == "track what i'm doing" {
                     out["reply"] = "What are you doing?"
                 } else if m == "tell me what to do" {
                     out["reply"] = "Where are you training?"

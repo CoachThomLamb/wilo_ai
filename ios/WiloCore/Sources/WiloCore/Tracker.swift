@@ -55,6 +55,22 @@ public func mergePlan(_ current: [Exercise], plan: [ExerciseDef], prevPlan: [Exe
     return dropped + merged + added
 }
 
+/// The next set when you're at exercise `at` (the last one you ticked, or the one a skip put in front): the rest of it,
+/// then the ones after it, then whatever is left from the top. With no `at`, by what's ticked alone (below).
+public func nextSet(_ exercises: [Exercise], at: String?) -> (exercise: Int, set: Int)? {
+    guard let at, let here = exercises.firstIndex(where: { $0.exId == at }) else { return nextSet(exercises) }
+    func open(_ e: Int, onward: Bool = false) -> (exercise: Int, set: Int)? {
+        let x = exercises[e]
+        guard !x.removed else { return nil }
+        let after = (x.sets.lastIndex(where: \.done) ?? -1) + 1
+        return (x.sets[after...].firstIndex { !$0.done } ?? (onward ? nil : x.sets.firstIndex { !$0.done })).map { (e, $0) }
+    }
+    if let n = open(here, onward: true) { return n }
+    for e in exercises.indices.dropFirst(here + 1) { if let n = open(e) { return n } }
+    for e in exercises.indices { if let n = open(e) { return n } }
+    return nil
+}
+
 /// Where the next set is: the first set not done, in order, skipping exercises you took out. Nil when every set is done.
 /// The first set not done after the furthest one done, so a skipped set doesn't pull you back to it. When
 /// nothing is left after that, the first set not done (the ones skipped).
@@ -70,28 +86,43 @@ public func nextSet(_ exercises: [Exercise]) -> (exercise: Int, set: Int)? {
     return open.first { $0.exercise * 10_000 + $0.set > furthest } ?? open.first
 }
 
-// MARK: The order you do them in (a busy gym)
+// MARK: Your order (Skip, Reorder)
 
-private func started(_ x: Exercise) -> Bool { !x.removed && x.sets.contains(where: \.done) }
+private func hasOpen(_ x: Exercise) -> Bool { !x.removed && x.sets.contains { !$0.done } }
 
-/// You just checked the first set of exercise `e`: it goes right after the last exercise you'd started (first, if
-/// none), so the ones you skipped come after it, in their order, and next. Any other check moves nothing.
-public func movedToStarted(_ exercises: [Exercise], _ e: Int) -> [Exercise] {
-    guard started(exercises[e]), exercises[e].sets.filter(\.done).count == 1 else { return exercises }
-    var out = exercises
-    let x = out.remove(at: e)
-    out.insert(x, at: (out.lastIndex(where: started) ?? -1) + 1)
+/// Skip: where exercise `e` goes, right after the next one with sets left. Nil when there's none.
+public func skipPast(_ exercises: [Exercise], _ e: Int) -> Int? {
+    exercises.indices.dropFirst(e + 1).first { hasOpen(exercises[$0]) }
+}
+
+/// The first exercise from the top with sets left.
+public func firstOpen(_ exercises: [Exercise]) -> String? { exercises.first(where: hasOpen)?.exId }
+
+/// `exercises` in the order of `ids`. One that isn't in `ids` (new, or taken out) stays after the one it followed.
+public func ordered(_ exercises: [Exercise], like ids: [String]) -> [Exercise] {
+    var out = ids.compactMap { id in exercises.first { $0.exId == id } }
+    for (i, x) in exercises.enumerated() where !out.contains(where: { $0.exId == x.exId }) {
+        let before = i == 0 ? nil : out.firstIndex { $0.exId == exercises[i - 1].exId }
+        out.insert(x, at: before.map { $0 + 1 } ?? 0)
+    }
     return out
 }
 
-/// After a coach change or a newer server copy: the exercises you've started stay first, in the order you did them
-/// (`order`: the list before); the rest follow as given.
-public func startedFirst(_ exercises: [Exercise], order: [Exercise]) -> [Exercise] {
-    let place = Dictionary(order.enumerated().map { ($1.exId, $0) }, uniquingKeysWith: { a, _ in a })
-    let first = exercises.enumerated().filter { started($0.element) }
-        .sorted { (place[$0.element.exId] ?? .max, $0.offset) < (place[$1.element.exId] ?? .max, $1.offset) }
-        .map(\.element)
-    return first + exercises.filter { !started($0) }
+/// mergePlan, keeping the order you put the exercises in, unless this change is the coach moving them.
+public func mergeInYourOrder(_ current: [Exercise], plan: [ExerciseDef], prevPlan: [ExerciseDef] = []) -> [Exercise] {
+    let merged = mergePlan(current, plan: plan, prevPlan: prevPlan)
+    let new = plan.compactMap(\.exId), old = prevPlan.compactMap(\.exId)
+    if old.filter(new.contains) != new.filter(old.contains) { return merged }
+    // One put in place of another takes its place in your order too: the only one in and the only one out, or the same
+    // place in the plan.
+    var ids = current.map(\.exId)
+    let gone = old.filter { !new.contains($0) }, came = new.filter { !old.contains($0) && !ids.contains($0) }
+    for id in came {
+        let i = new.firstIndex(of: id)!
+        let out = gone.count == 1 && came.count == 1 ? gone[0] : old.indices.contains(i) && gone.contains(old[i]) ? old[i] : nil
+        if let out, let at = ids.firstIndex(of: out) { ids.insert(id, at: at + 1) }
+    }
+    return ordered(merged, like: ids)
 }
 
 // MARK: + Add Exercise

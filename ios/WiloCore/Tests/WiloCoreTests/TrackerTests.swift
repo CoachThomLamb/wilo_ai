@@ -93,23 +93,37 @@ final class TrackerTests: XCTestCase {
     }
     private func ids(_ x: [Exercise]) -> String { x.map(\.exId).joined(separator: " ") }
 
-    func testStartingALaterExerciseMovesItUp() {
-        let busy = movedToStarted(list("A2 B C1 D"), 2)
-        XCTAssertEqual(ids(busy), "A C B D", "after the ones you've started")
-        XCTAssertEqual(nextSet(busy)?.exercise, 1, "still on C")
-        XCTAssertEqual(nextSet(list("A2 C2 B D"))?.exercise, 2, "then the skipped one")
-        XCTAssertEqual(ids(movedToStarted(list("A B C1"), 2)), "C A B", "nothing started: first")
-        XCTAssertEqual(ids(movedToStarted(list("A2 B1 C"), 1)), "A B C", "in order: nothing moves")
-        XCTAssertEqual(ids(movedToStarted(list("A2 B C2"), 2)), "A B C", "only its first check moves it")
-        XCTAssertEqual(ids(movedToStarted(list("A1 B1 C"), 0)), "B A C", "goes after the last one started")
-        XCTAssertEqual(ids(movedToStarted(list("A2 X1- B C1"), 3)), "A C X B", "one you took out doesn't count")
+    private func next(_ s: String, at: String?) -> String? {
+        let x = list(s)
+        return nextSet(x, at: at).map { x[$0.exercise].exId + "\($0.set + 1)" }
     }
 
-    func testCoachChangeKeepsYourOrder() {
-        XCTAssertEqual(ids(startedFirst(list("A2 B N C1 D"), order: list("A2 C1 B D"))), "A C B N D")
-        XCTAssertEqual(ids(startedFirst(list("A B C"), order: list("C B A"))), "A B C", "nothing started: the plan's order")
-        XCTAssertEqual(ids(startedFirst(list("A1 C1 D B"), order: list("C1 A1 B D"))), "C A D B",
-                       "the coach still orders what's left")
+    func testNextSetFollowsWhatYouTicked() {
+        XCTAssertEqual(next("A2 B C1 D", at: "C"), "C2", "the one you're on")
+        XCTAssertEqual(next("A2 B C2 D", at: "C"), "D1", "then the one after it")
+        XCTAssertEqual(next("A2 B C2 D2", at: "D"), "B1", "then what you passed over")
+        XCTAssertEqual(next("A2 C B1", at: "C"), "C1", "a started one you skipped waits its turn")
+        XCTAssertEqual(next("A2 C2 B1", at: "C"), "B2")
+        XCTAssertEqual(next("A2 B- C", at: "B"), "C1", "deleted the one you were on")
+        XCTAssertEqual(next("A2 B C", at: "gone"), "B1")
+        XCTAssertNil(next("A2 B2", at: "B"))
+    }
+
+    func testSkip() {
+        XCTAssertEqual(skipPast(list("A B C"), 0), 1)
+        XCTAssertEqual(skipPast(list("A B2 C- D"), 0), 3, "past the finished and deleted ones")
+        XCTAssertNil(skipPast(list("A B2"), 0), "nothing left to do first")
+    }
+
+    func testYourOrderSurvivesACoachChange() {
+        func plan(_ s: String) -> [ExerciseDef] { s.split(separator: " ").map { ExerciseDef(exId: String($0), name: String($0)) } }
+        XCTAssertEqual(ids(ordered(list("A B N C"), like: ["C", "B", "A"])), "C B N A", "a new one stays after the one it followed")
+        XCTAssertEqual(ids(mergeInYourOrder(list("C1 A B"), plan: plan("A B N C"), prevPlan: plan("A B C"))), "C A B N")
+        XCTAssertEqual(ids(mergeInYourOrder(list("C A B"), plan: plan("B A C"), prevPlan: plan("A B C"))), "B A C", "the coach moved them")
+        XCTAssertEqual(ids(mergeInYourOrder(list("C A B"), plan: plan("A C"), prevPlan: plan("A B C"))), "C A", "one dropped")
+        XCTAssertEqual(ids(mergeInYourOrder(list("C B A"), plan: plan("A N C"), prevPlan: plan("A B C"))), "C N A", "B swapped for N")
+        XCTAssertEqual(ids(mergeInYourOrder(list("C B A"), plan: plan("A C N"), prevPlan: plan("A B C"))), "C N A", "wherever the coach put it")
+        XCTAssertEqual(ids(mergeInYourOrder(list("C B1 A"), plan: plan("A N C"), prevPlan: plan("A B C"))), "C B N A", "after what you'd done of B")
     }
 
     func testPastExercisesForAddExercise() throws {
