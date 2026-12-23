@@ -93,6 +93,9 @@ final class ChatModel {
             error = "That chat ended. Send it again to start a new one."
         } catch let f as WiloAPI.Failure where f.signIn {
             error = "Sign in again to talk to Wilo."
+        } catch let f as WiloAPI.Failure {
+            // The server answered, but couldn't: its reason and the code, not "Failure error 1".
+            error = "Wilo couldn't answer: \(f.message) (\(f.status))."
         } catch {
             self.error = "Couldn't reach the coach (\(error.localizedDescription))."
         }
