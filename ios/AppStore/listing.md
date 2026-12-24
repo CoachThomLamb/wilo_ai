@@ -9,7 +9,7 @@ simulator's demo mode (`-demo`), so they show made-up workouts.
 - **Name:** Wilo
 - **Subtitle** (30 max): Workout tracker with a coach
 - **Category:** Health & Fitness. Secondary: Sports.
-- **Support URL:** https://hiwilo.com
+- **Support URL:** https://hiwilo.com/support.html
 - **Marketing URL:** https://hiwilo.com/landing.html
 - **Privacy Policy URL:** https://hiwilo.com/privacy.html
 - **Copyright:** 2026 Thom Lamb
@@ -26,7 +26,9 @@ Stop guessing what you did last time. Wilo keeps your training in one place and 
 TRACK EVERY SET
 • Your workout for the day, ready when you open the app
 • Check off sets as you go; change weight, reps or time with a tap
-• Rest timer starts when you check a set, with a sound or a spoken alert when it's done
+• Rest timer starts when you check a set, with a sound or a spoken alert when it's done; set the rest for each exercise
+• Gym busy? Reorder, skip, replace or add exercises as you go
+• Missed a day? Move the workout to another one
 • Your workout on the Lock Screen: the next set, the rest countdown and quick changes without unlocking
 
 KNOW WHEN YOU BEAT YOUR BEST
@@ -70,17 +72,18 @@ because of the AI chat.
 ## App Review notes
 
 > Wilo is a workout tracker with an AI coach (the chat uses Anthropic's Claude API). Sign in with Apple to
-> create an account; no demo account is needed. A new account starts with no workouts: open "Ask Wilo", tap
-> "OK, chat with Wilo" (the first time, the app says chat messages go to Anthropic and asks before sending
-> anything), then type "plan a workout for today" and the coach adds one to the screen. Tap Start workout, check sets, and the rest
-> timer and Lock Screen card appear. Account deletion: profile icon (top left) > Delete account.
+> create an account; no demo account is needed. A new account starts with no workouts, so the chat opens by itself.
+> The first time, it says chat messages go to Anthropic and asks before sending anything: tap "OK, chat with Wilo".
+> Then type "plan a workout for today". The coach may ask a question or two first, then puts the workout on the
+> screen. Tap Start workout and check sets, and the rest timer and Lock Screen card appear. Account deletion: profile
+> icon (top right) > Delete account.
 
 ## AI disclosure (guideline 5.1.2(i))
 
 Before the first chat message, the chat shows "Wilo's coach is an AI": messages and the workouts it reads go to
 Anthropic, with a link to the privacy policy and an "OK, chat with Wilo" button. Nothing goes to the AI until it's
-tapped. The privacy policy names Anthropic too. `ios/Wilo/PrivacyInfo.xcprivacy` lists the same data types as the
-App Privacy table above.
+tapped (from build 14; in build 13, Replace could send a message first, so don't submit 13). The privacy policy names Anthropic too.
+`ios/Wilo/PrivacyInfo.xcprivacy` lists the same data types as the App Privacy table above.
 
 ## Export compliance
 
