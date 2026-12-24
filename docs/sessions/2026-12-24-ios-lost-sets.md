@@ -38,7 +38,13 @@ next one, and two tests failed now and then.
 
 Tick a set, step to tomorrow, lock: the card stays on today's squat, and Done there ticks today's set 2, not tomorrow's
 workout. Back on today: ticks, rest timer and Finish are still there. A 19-digit weight is refused. Finish shows the
-right workout. **Not checked:** the real server, a real phone, Siri by voice, the sign-out alert on screen.
+right workout.
+
+## Checked on a real phone
+
+Thom ran a Release build of this branch on an iPhone 14 Plus against the real server: sets ticked in airplane mode, another
+day and back, then online again. It works. **Not confirmed there:** the lock screen buttons with another day open, Siri by
+voice, and the sign-out alert.
 
 ## Next
 
