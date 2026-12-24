@@ -72,11 +72,11 @@ because of the AI chat.
 ## App Review notes
 
 > Wilo is a workout tracker with an AI coach (the chat uses Anthropic's Claude API). Sign in with Apple to
-> create an account; no demo account is needed. A new account starts with no workouts: tap "Ask Wilo to plan one".
-> The first time, the app says chat messages go to Anthropic and asks before sending anything; tap "OK, chat with
-> Wilo" and your request is sent. The coach may ask a question or two first, then puts the workout on the screen. Tap
-> Start workout and check sets, and the rest timer and Lock Screen card appear. Account deletion: profile icon (top
-> right) > Delete account.
+> create an account; no demo account is needed. A new account starts with no workouts, so the chat opens by itself.
+> The first time, it says chat messages go to Anthropic and asks before sending anything: tap "OK, chat with Wilo".
+> Then type "plan a workout for today". The coach may ask a question or two first, then puts the workout on the
+> screen. Tap Start workout and check sets, and the rest timer and Lock Screen card appear. Account deletion: profile
+> icon (top right) > Delete account.
 
 ## AI disclosure (guideline 5.1.2(i))
 
