@@ -7,10 +7,53 @@ import unittest
 from pathlib import Path
 
 from pg_testdb import DatabaseTestCase
-from test_training import ex, hevy_doc, s, wilo_doc
-from wilo import data, training_load
+from wilo import data
 
 CASES = json.loads((Path(__file__).parent / 'fixtures' / 'records_cases.json').read_text())['cases']
+
+
+def ex(ex_id, name, sets, **kw):
+    return {'exId': ex_id, 'name': name, 'sets': sets, **kw}
+
+
+def s(reps, lbs='', done=False, custom=None):
+    return {'reps': reps, 'lbs': lbs, 'done': done, 'custom': custom}
+
+
+def wilo_doc():
+    """Planned A, B, C. The coach adds D, removes B, replaces C with E, moves D first, changes A's sets, renames
+    the workout. The user logs A (one planned set skipped, one extra), adds F, deletes G after adding it."""
+    plan = [ex('x1', 'Squat', [s(5, 100), s(5, 100), s(5, 100)]),
+            ex('x2', 'Row', [s(10, 50)], custom_name='Grip', cue='slow'),
+            ex('x3', 'Plank', [s(30)], timed=True)]
+    diffs = [{'at': '2026-11-01T10:00:00.000Z', 'ops': [
+        {'op': 'add', 'exercise': ex('x4', 'Curl', [s(12, 20)])},
+        {'op': 'remove', 'exId': 'x2'},
+        {'op': 'replace', 'exId': 'x3', 'exercise': ex('x5', 'Side plank', [s(20), s(20)], timed=True)}]},
+        {'at': '2026-11-01T11:00:00.000Z', 'ops': [
+            {'op': 'move', 'exId': 'x4', 'to': 0},
+            {'op': 'set', 'exId': 'x1', 'fields': {'sets': [s(3, 120), s(3, 120)]}},
+            {'op': 'workout', 'name': 'Legs+'}]}]
+    exercises = [ex('x4', 'Curl', [s(12, 20)]), ex('x1', 'Squat', [s(3, 120), s(3, 120)]),
+                 ex('x5', 'Side plank', [s(20), s(20)], timed=True)]
+    log = [ex('u-1', 'Calf raise ', [s(15, 0, True), s(15, '', True)], custom_name='Side',
+              media=[{'type': 'video'}]),
+           ex('u-2', 'Oops', [s(1)], removed=True),
+           ex('x1', 'Squat', [s(3, 120, True), s(3, 120, False), s(2, 120, True, 'L')], note='felt good',
+              custom_name='Side'),
+           ex('x4', 'Curl', [s(12, 20, True)]),
+           ex('x5', 'Side plank', [s(25, '', True)], timed=False)]
+    return {'id': 'w1', 'name': 'Legs+', 'status': 'done', 'assignedFor': '2026-11-01', 'createdAt': '2026-10-31T09:00:00.000Z',
+            'finishedAt': '2026-11-01T12:00:00.000Z', 'rating': 4, 'plan': plan, 'diffs': diffs, 'exercises': exercises,
+            'nextExId': 6, 'log': log, 'logBase': 2}
+
+
+def hevy_doc():
+    return {'id': 'hevy-1', 'name': 'Push', 'source': 'hevy', 'status': 'done', 'assignedFor': '2025-01-02',
+            'startedAt': '2025-01-02T10:00:00.000Z', 'finishedAt': '2025-01-02T11:00:00.000Z', 'plan': [], 'diffs': [],
+            'exercises': [], 'nextExId': 1, 'logBase': 0,
+            'log': [ex('u-m1', 'Bench Press (Barbell)', [s(10, 95, True, 'warmup'), s(5, 185, True, 'failure, RPE 9.5'),
+                                                          s(5, 185, True)], custom_name='Hevy')]}
 
 
 def front(records):
@@ -31,8 +74,7 @@ class RecordsTest(DatabaseTestCase):
         return out
 
     def load_workouts(self, docs_by_uid):
-        training_load.load(self.conn, [(uid, d['id'], d) for uid, ds in docs_by_uid.items() for d in ds],
-                           lambda _: None)
+        self.seed({(uid, d['id']): d for uid, ds in docs_by_uid.items() for d in ds})
 
     @staticmethod
     def plain_case(log):

@@ -1,7 +1,7 @@
 """
 Postgres for WILO (#241). The schema is modeled tables only, no JSON copy of Firestore (migrations/):
 training (workouts, exercises, sets, edits, lifts, records view), traces (the coach chat) and app (users, coach
-profiles, exercise media). wilo/pg_load.py filled them once from Firestore, read-only.
+profiles, exercise media). They were filled once from Firestore at the cutover (2026-12-08).
 
 The app's Postgres is WILO_DATABASE_URL: wilo/data.py reads and writes workouts and the profile here (store() in
 wilo/mcp_server.py), the chat keeps its threads and turns in traces (wilo/chat.py) and the tracker goes through the
@@ -9,36 +9,12 @@ server's API (wilo/tracker_api.py). Days, events, todos and sign-in stay on Fire
 
     connect(url)   a psycopg connection with the migrations applied
     migrate(conn)  apply each migrations/NNN_*.sql not applied yet, once, in order
-    plain(value)   a Firestore value as plain JSON (timestamps as ISO strings, like the rest of the data)
 """
 
-import base64
-from datetime import date, datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MIGRATIONS = ROOT / 'migrations'
-
-
-def plain(value):
-    """A Firestore value as JSON: timestamps as ISO strings (like the rest of the data), refs as their path,
-    bytes as base64. Everything the app writes itself is already plain JSON."""
-    if isinstance(value, dict):
-        return {str(k): plain(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [plain(v) for v in value]
-    if isinstance(value, datetime):
-        value = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-        return value.astimezone(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
-    if isinstance(value, date):
-        return value.isoformat()
-    if isinstance(value, bytes):
-        return base64.b64encode(value).decode()
-    if hasattr(value, 'path') and hasattr(value, 'id') and not isinstance(value, str):  # a DocumentReference
-        return value.path
-    if hasattr(value, 'latitude') and hasattr(value, 'longitude'):  # a GeoPoint
-        return {'latitude': value.latitude, 'longitude': value.longitude}
-    return value
 
 
 def migrate(conn):

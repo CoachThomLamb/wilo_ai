@@ -1,7 +1,6 @@
 """
-Chat traces on Postgres (#241, migrations/003_traces.sql, 006): one coach chat request as rows. Shared by the live
-chat (wilo/chat.py, with WILO_DATABASE_URL set) and the one-time Firestore loader (wilo/traces_load.py), so a turn
-is stored the same way whichever wrote it.
+Chat traces on Postgres (#241, migrations/003_traces.sql, 006): one coach chat request as rows, as the chat
+(wilo/chat.py) stores it.
 
     user_text(messages)                       what the user typed, the tracker's context line stripped
     tool_results(messages)                    tool_use id -> (content, is_error), across a thread

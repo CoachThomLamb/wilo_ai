@@ -2,8 +2,6 @@
 # The local Postgres of WILO (#241), in the docker container `wilo-pg` on 127.0.0.1:5432.
 #
 #   scripts/pg_local.sh start           start the container (makes it the first time, with a random password)
-#   scripts/pg_local.sh load [--write]  apply migrations/ and load Firestore into the tables (reads Firestore;
-#                                       dry run unless --write)
 #   scripts/pg_local.sh psql            open psql on it
 #   scripts/pg_local.sh url             print its DATABASE_URL
 #
@@ -11,7 +9,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 NAME=wilo-pg
-PY=${PY:-.venv/bin/python}
 
 password() {
   docker inspect "$NAME" --format '{{range .Config.Env}}{{println .}}{{end}}' | sed -n 's/^POSTGRES_PASSWORD=//p'
@@ -29,8 +26,7 @@ case "${1:-}" in
     fi
     until docker exec "$NAME" pg_isready -U wilo; do sleep 1; done
     ;;
-  load) shift; DATABASE_URL="$(url)" "$PY" -m wilo.pg_load "$@" ;;
   psql) docker exec -it "$NAME" psql -U wilo -d wilo ;;
   url) url ;;
-  *) sed -n '2,10p' "$0"; exit 2 ;;
+  *) sed -n '2,8p' "$0"; exit 2 ;;
 esac

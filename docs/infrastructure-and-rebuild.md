@@ -208,9 +208,8 @@ the container's settings). Production is planned on Render Postgres (#241).
   suggestions, the `records` view), `traces` (chat turns, Claude calls, tool calls, ratings; spend and daily usage
   are queries on them; `traces.expire_content(days)` blanks old message text) and `app` (users, coach profiles,
   exercise media). No JSON copy of Firestore. Not moved: days, events, todos, OAuth docs, the old backups.
-- Load: `scripts/pg_local.sh start`, then `scripts/pg_local.sh load` (dry run: counts the docs, ~1 read per 1,000),
-  then `scripts/pg_local.sh load --write` (one Firestore read per doc; Thom OKs it first). Needs
-  `.venv/bin/pip install -e .` once (psycopg). Safe to run again: each loader brings the tables up to date.
+- Load: done once at the cutover (2026-12-08). The one-time Firestore loaders (`wilo/pg_load.py` and the
+  `*_load.py` it ran) were deleted afterwards; they're in git history (`git show aa545b3:wilo/pg_load.py`).
 - A database made by the old stacked PRs (#245, #258, #259) has other migration names: drop and recreate it
   (`docker rm -f wilo-pg && docker volume rm wilo-pgdata`, then `start`).
 - Backups once it's on Render: `scripts/pg_backup.sh` (`pg_dump` to `~/Documents/wilo-backups/`).
@@ -235,7 +234,7 @@ the container's settings). Production is planned on Render Postgres (#241).
    `users/{uid}/coach/**` (keep days, events, todos, `users/{uid}`), deploy rules. A phone that missed the switch
    then can't write to the old store; its draft keeps the sets.
 7. Rollback: unset `WILO_DATABASE_URL` and revert the rules (anything logged on Postgres meanwhile is only there).
-8. After: delete the one-time loaders (#241 comment), turn on Render's daily backups, move the data check and admin
+8. After: delete the one-time loaders (done 2026-12-24), turn on Render's daily backups, move the data check and admin
    viewer to Postgres.
 
 ### 5.4 Python package `wilo/`

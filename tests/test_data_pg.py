@@ -285,7 +285,7 @@ class ReadTest(PgTestCase):
 
     def test_history_names_and_isolation(self):
         (h,) = wilo_data.history(self.conn, UID, 'push up', 5)
-        self.assertEqual(h, {'workout_id': self.wid(UID, 'pushups'), 'workout': 'w', 'status': 'done',
+        self.assertEqual(h, {'workout_id': self.wid(UID, 'pushups'), 'workout': 'w', 'date': '2026-10-02', 'status': 'done',
                              'finished_at': '2026-10-02T22:36:00.000Z', 'exercise_id': self.ex(UID, 'pushups', 'u-1'),
                              'name': 'Pushups ', 'origin': 'user', 'sets': [{'id': h['sets'][0]['id'], 'reps': 10, 'done': True}]})
         self.assertEqual(wilo_data.history(self.conn, OTHER, 'push up', 5)[0]['sets'][0]['reps'], 99)

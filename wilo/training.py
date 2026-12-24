@@ -5,8 +5,8 @@ edits log.
     write(conn, who, kind, target_id, **fields)   the one way to change the training tables: it changes the row
                                                   and appends its line to training.edits in one transaction
 
-Tracker, Wilo, a coach: every change goes through write(). The one exception is the loader
-(wilo/training_load.py), which rebuilds the rows from Firestore's workout docs and writes the import's own edit lines.
+Tracker, Wilo, a coach: every change goes through write(). (The one-time Firestore load at the cutover, since
+deleted, wrote its own rows and edit lines.)
 
 The rows are always the current state: a set holds the plan (planned_*) and what was done side by side, a
 skipped set stays with done = false, a removed exercise stays with status 'removed'. Nothing is deleted.
