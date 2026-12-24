@@ -132,6 +132,16 @@ public struct WiloAPI: Sendable {
                                              body: try JSONEncoder().encode(["docId": docId, "day": day])))
     }
 
+    /// Whether this account needs a subscription and has one (POST /plan): sends Apple's signed transactions, which the
+    /// server checks. 409: another Wilo account already uses that subscription.
+    public struct PlanStatus: Decodable, Equatable, Sendable { public var needed: Bool; public var active: Bool }
+
+    public func plan(_ signed: [String]) async throws -> PlanStatus {
+        var r = try await request("plan", method: "POST", body: try JSONEncoder().encode(["transactions": Array(signed.prefix(10))]))
+        r.timeoutInterval = 20   // it holds up the first screen after a sign-in
+        return try JSONDecoder().decode(PlanStatus.self, from: try await send(r))
+    }
+
     #if canImport(Darwin)
     /// Live updates (GET /tracker/events): yields each time the user's workouts change (the web, the coach, anyone),
     /// and once on connecting. Ends when the connection drops; the caller reconnects (the web waits 3 s).

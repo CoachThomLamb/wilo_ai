@@ -56,6 +56,19 @@ CREATE TABLE app.exercise_media (
     CONSTRAINT exercise_media_type_check CHECK ((type = ANY (ARRAY['video'::text, 'image'::text])))
 );
 
+CREATE TABLE app.subscriptions (
+    original_transaction_id text NOT NULL,
+    uid text NOT NULL,
+    product_id text NOT NULL,
+    environment text NOT NULL,
+    trial boolean NOT NULL,
+    period_start timestamp with time zone NOT NULL,
+    expires_at timestamp with time zone NOT NULL,
+    revoked_at timestamp with time zone,
+    signed_at timestamp with time zone NOT NULL,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
 CREATE TABLE app.users (
     uid text NOT NULL,
     name text,
@@ -394,6 +407,9 @@ ALTER TABLE ONLY app.coach_profiles
 ALTER TABLE ONLY app.exercise_media
     ADD CONSTRAINT exercise_media_pkey PRIMARY KEY (slug);
 
+ALTER TABLE ONLY app.subscriptions
+    ADD CONSTRAINT subscriptions_pkey PRIMARY KEY (original_transaction_id);
+
 ALTER TABLE ONLY app.users
     ADD CONSTRAINT users_pkey PRIMARY KEY (uid);
 
@@ -450,6 +466,8 @@ ALTER TABLE ONLY training.workouts
 
 ALTER TABLE ONLY training.workouts
     ADD CONSTRAINT workouts_uid_doc_id_key UNIQUE (uid, doc_id);
+
+CREATE INDEX subscriptions_uid ON app.subscriptions USING btree (uid);
 
 CREATE INDEX traces_feedback_uid ON traces.feedback USING btree (uid);
 

@@ -10,6 +10,7 @@ struct WiloApp: App {
     @State private var session: Session
     @State private var tracker: TrackerModel
     @State private var chat: ChatModel
+    @State private var plan: Plan
 
     init() {
         let configured = Self.configureFirebase()
@@ -18,6 +19,7 @@ struct WiloApp: App {
         let tracker = TrackerModel(session: session)
         _tracker = State(initialValue: tracker)
         _chat = State(initialValue: ChatModel(session: session, tracker: tracker))
+        _plan = State(initialValue: Plan(session: session))
         DoneSetIntent.handler = { docId, exId, set in
             await tracker.checkFromLockScreen(docId: docId, exId: exId, set: set)
         }
@@ -35,6 +37,7 @@ struct WiloApp: App {
                 .environment(session)
                 .environment(tracker)
                 .environment(chat)
+                .environment(plan)
                 .tint(Theme.moss)
                 .onOpenURL { _ = GIDSignIn.sharedInstance.handle($0) }
         }

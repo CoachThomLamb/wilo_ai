@@ -641,7 +641,7 @@ def _pg_save_sets(conn, ex_id, sets, timed, key, hevy):
 # Every Postgres table with a uid column: what delete_account removes. Workouts take their exercises, sets and edits
 # with them, and app.users its coach profile (ON DELETE CASCADE).
 ACCOUNT_TABLES = ('training.workouts', 'training.lift_names', 'traces.tool_calls', 'traces.llm_calls',
-                  'traces.feedback', 'traces.turns', 'traces.threads', 'app.users')
+                  'traces.feedback', 'traces.turns', 'traces.threads', 'app.subscriptions', 'app.users')
 
 
 def delete_account(conn, uid):

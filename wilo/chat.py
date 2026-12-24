@@ -31,7 +31,7 @@ Wilo's workout edits in a chat carry its thread and turn id (training.CHAT_TURN 
 
 Env: ANTHROPIC_API_KEY (Render dashboard), WILO_CHAT_MODEL (default claude-sonnet-5-5), WILO_CHAT_EFFORT
 (default medium), WILO_CHAT_UIDS, WILO_CHAT_DAILY_LIMIT (default 100), WILO_CHAT_SPEND_LIMIT (dollars per user,
-default 1), WILO_CHAT_UNCAPPED (no spend cap; default the config uid), WILO_TZ (default America/Toronto: the day
+default 1; with WILO_PAYWALL=1 the subscription's allowance instead, wilo/plans.py), WILO_CHAT_UNCAPPED (no spend cap; default the config uid), WILO_TZ (default America/Toronto: the day
 when a request names no time zone).
 """
 
@@ -46,7 +46,7 @@ from datetime import datetime, timedelta, timezone
 import anthropic
 
 from wilo import data as wilo_data
-from wilo import traces, training
+from wilo import plans, traces, training
 
 # The chat's cache lasts an hour, not the default 5 minutes (#143). A message after a rest longer than 5 minutes
 # rewrote the whole chat at 1.25x input price: 54% of the bill. A 1-hour write costs 2x, once; reads are 0.1x.
@@ -437,7 +437,11 @@ def add_chat_routes(s):
             return fail(400, f'send {{"message": "...", "chatId": optional}}, message up to {MAX_MESSAGE} characters')
         db, now, tz = srv.store(), datetime.now(timezone.utc), srv.zone(body.get('tz'))
         capped = uid not in uncapped_uids()
-        if capped and spent(db, uid) >= SPEND_LIMIT:
+        if capped and plans.paywall():
+            refused = plans.allowance(db, uid, now)
+            if refused:
+                return fail(402, refused)
+        elif capped and spent(db, uid) >= SPEND_LIMIT:
             return fail(402, SPEND_LIMIT_REPLY)
         if not use_quota(db, uid, now, tz):
             return fail(429, f"that's {DAILY_LIMIT} messages today; the coach is back tomorrow")

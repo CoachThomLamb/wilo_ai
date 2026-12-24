@@ -5,6 +5,7 @@ description = "WILO: workout data in Postgres, exposed to Claude as an MCP serve
 requires-python = ">=3.12"
 dependencies = [
     "anthropic",
+    "app-store-server-library",  # checks Apple's signature on a subscription (wilo/plans.py)
     "boto3",
     "firebase-admin",
     "mcp",
@@ -23,4 +24,4 @@ build-backend = "setuptools.build_meta"
 packages = ["wilo"]
 
 [tool.setuptools.package-data]
-wilo = ["login.html", "coach.md"]
+wilo = ["login.html", "coach.md", "certs/*.pem"]

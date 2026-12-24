@@ -6,18 +6,29 @@ struct RootView: View {
     @Environment(Session.self) private var session
     @Environment(TrackerModel.self) private var tracker
     @Environment(ChatModel.self) private var chat
+    @Environment(Plan.self) private var plan
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
         if session.signedIn {
-            WorkoutView()
+            Group {
+                // Never in the middle of a workout: the paywall waits until it's finished.
+                if plan.locked && tracker.current?.isActive != true {
+                    PaywallView(signOut: signOut, deleted: signedOut)
+                } else if plan.known {
+                    WorkoutView(signOut: signOut, signedOut: signedOut)
+                } else {
+                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity).background(Theme.stone)
+                }
+            }
+                .task(id: PlanKey(active: phase == .active, uid: session.uid)) { if phase == .active { await plan.sync() } }
                 // Live updates run only while the app is in front; they reconnect when it comes back (#270).
                 .task(id: LiveKey(active: phase == .active, local: session.useLocalServer)) {
                     guard phase == .active else { return }
                     await tracker.live()
                 }
                 .task(id: session.email) { await chat.checkAccess() }
-                .task { RestAlert.askOnce() }
+                .task(id: plan.known && !plan.locked) { if plan.known && !plan.locked { RestAlert.askOnce() } }
                 // Another account than last time (signed out some other way than the menu, or a different person):
                 // the last one's workout and chat don't show, and the AI notice is asked again.
                 .onChange(of: session.uid, initial: true) { _, uid in
@@ -28,6 +39,7 @@ struct RootView: View {
                         if last != nil {
                             tracker.signedOut()
                             chat.signedOut()
+                            plan.signedOut()
                             d.removeObject(forKey: "aiConsent")
                         }
                         d.set(uid, forKey: "lastUid")
@@ -38,6 +50,19 @@ struct RootView: View {
         }
     }
 
+    /// Clears what this account left on the phone.
+    private func signedOut() {
+        tracker.signedOut()
+        chat.signedOut()
+        plan.signedOut()
+    }
+
+    private func signOut() {
+        signedOut()
+        session.signOut()
+    }
+
+    private struct PlanKey: Equatable { var active: Bool; var uid: String? }
     private struct LiveKey: Equatable { var active: Bool; var local: Bool }
 }
 

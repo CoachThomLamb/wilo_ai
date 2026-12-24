@@ -251,6 +251,10 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
             client?.urlProtocol(self, didReceive: r, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: Data(": connected\n\n".utf8))
             Self.lock.lock(); Self.streams.append(self); Self.lock.unlock()
+        case "/plan":
+            // `-demoPaywall`: this account needs a subscription and has none.
+            let wall = ProcessInfo.processInfo.arguments.contains("-demoPaywall")
+            reply(200, Data(#"{"needed":\#(wall),"active":false}"#.utf8))
         case "/chat/access":
             reply(200, Data(#"{"open":true}"#.utf8))
         case "/chat/feedback":

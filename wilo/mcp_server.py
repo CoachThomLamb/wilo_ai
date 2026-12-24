@@ -355,6 +355,8 @@ def make_server(provider=None, issuer=None):
     add_chat_routes(s)
     from wilo.media import add_media_routes
     add_media_routes(s)
+    from wilo.plans import add_plan_routes
+    add_plan_routes(s)
     from wilo.tracker_api import add_tracker_routes
     add_tracker_routes(s)
     return s

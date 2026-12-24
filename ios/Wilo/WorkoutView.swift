@@ -1,4 +1,5 @@
 import SwiftUI
+import StoreKit
 import WiloCore
 
 /// Today's workout (or the one in progress): Start workout, check sets, edit lbs / reps / secs,
@@ -7,6 +8,10 @@ struct WorkoutView: View {
     @Environment(Session.self) private var session
     @Environment(TrackerModel.self) private var tracker
     @Environment(ChatModel.self) private var chat
+    @Environment(Plan.self) private var plan
+    let signOut: () -> Void
+    let signedOut: () -> Void
+    @State private var managing = false
     @State private var finishing = false
     @State private var adding = false
     /// The exercise you just added, to scroll to it.
@@ -107,23 +112,8 @@ struct WorkoutView: View {
             Text("The sets you've done go with it.")
         }
         .sheet(isPresented: $finishing) { FinishSheet().presentationDetents([.medium, .large]).presentationBackground(Theme.stone) }
-        // App Store 5.1.1(v): the account and everything in it can be deleted from the app.
-        .alert("Delete your account?", isPresented: $confirmDelete) {
-            Button("Delete everything", role: .destructive) {
-                Task {
-                    deleteError = await session.deleteAccount()
-                    if deleteError == nil { tracker.signedOut(); chat.signedOut() }
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("This deletes your workouts, your chats with Wilo and your coaching notes, then your sign-in. It can't be undone.")
-        }
-        .alert("Account not deleted", isPresented: Binding(get: { deleteError != nil }, set: { if !$0 { deleteError = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(deleteError ?? "")
-        }
+        .modifier(DeleteAccountAlerts(confirm: $confirmDelete, error: $deleteError, deleted: signedOut))
+        .manageSubscriptionsSheet(isPresented: $managing)
         .alert("Some sets aren't saved", isPresented: $confirmSignOut) {
             Button("Sign out anyway", role: .destructive) { signOut() }
             Button("Cancel", role: .cancel) {}
@@ -244,6 +234,9 @@ struct WorkoutView: View {
                 let steps = TrackerModel.restSteps
                 tracker.restSeconds = steps[((steps.firstIndex(of: tracker.restSeconds) ?? 0) + 1) % steps.count]
             }
+            if plan.needed && plan.active {
+                Button("Manage subscription", systemImage: "creditcard") { managing = true }
+            }
             Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right") {
                 Task { if await tracker.sendAll() { signOut() } else { confirmSignOut = true } }
             }
@@ -255,12 +248,6 @@ struct WorkoutView: View {
         .foregroundStyle(Theme.moss)
         .frame(width: 40, height: 40)
         .accessibilityLabel("Account")
-    }
-
-    private func signOut() {
-        tracker.signedOut()
-        chat.signedOut()
-        session.signOut()
     }
 
     /// "Done ✓" under the day on a finished workout: tap to reopen it.
