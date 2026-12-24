@@ -1,49 +1,89 @@
 import SwiftUI
 import WiloCore
 
-/// The Finish card (#237, M1 part): sets done of planned, volume, time taken, and the rating faces. Done saves;
-/// Keep going just closes it, so a mis-tap costs nothing. Lists this workout's PRs (#236), as the web's card does.
+/// The Finish card, all on one screen: what you did, this workout's PRs (#236), the totals, a thank-you and the rating
+/// faces (#237, #305). Done saves and closes it; Keep going just closes it, so a mis-tap costs nothing. No plan offer.
 struct FinishSheet: View {
     @Environment(TrackerModel.self) private var tracker
     @Environment(\.dismiss) private var dismiss
     @State private var rating: String?
     @State private var saving = false
-    /// Saved: the card becomes the end screen, what you did and a thank-you, and nothing else (#305).
-    @State private var ended: TrackerModel.Finished?
 
     private let faces = [("bad", "😞"), ("good", "🙂"), ("great", "🤩")]
 
     var body: some View {
-        if let ended { endScreen(ended) } else { confirm }
-    }
-
-    /// What you did (exercises, sets ticked, weight moved), then "Thank you, see you next time". No plan offer.
-    private func endScreen(_ f: TrackerModel.Finished) -> some View {
-        let did = whatYouDid(f.workout.exercises)
-        return VStack(spacing: 16) {
-            Text(f.workout.name).font(.title2.bold())
-            ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(did.enumerated()), id: \.offset) { _, d in
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(d.name).font(.body.weight(.medium))
-                            Spacer()
-                            Text(line(d)).foregroundStyle(Theme.bark).monospacedDigit()
-                        }
-                    }
-                    ForEach(Array(f.prs.enumerated()), id: \.offset) { _, pr in
-                        Text("🏆 " + pr.line).font(.body.weight(.semibold))
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+        let st = tracker.stats
+        VStack(spacing: 16) {
+            Text(tracker.current?.name ?? "Workout").font(.title2.bold()).multilineTextAlignment(.center)
+            if st.done == 0 {
+                Spacer(minLength: 0)
+                Text("Nothing checked. Finish it as skipped?").foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+            } else {
+                did
+                Text(total(st)).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Text("Thank you, see you next time 🙂").font(.title3.weight(.semibold)).multilineTextAlignment(.center)
             }
-            .scrollBounceBehavior(.basedOnSize)
-            Text(total(f)).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
-            Text("Thank you, see you next time 🙂").font(.title3.weight(.semibold)).multilineTextAlignment(.center)
-            Button { dismiss() } label: { Text("Close").bold().frame(maxWidth: .infinity) }
-                .buttonStyle(.borderedProminent)
+            rate
+            buttons
+            if tracker.statusIsError { Text(tracker.status).font(.footnote).foregroundStyle(Theme.clay) }
         }
         .padding(24)
+    }
+
+    /// Each exercise with its ticked sets and the weight moved, then the PRs.
+    private var did: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(Array(whatYouDid(tracker.current?.exercises ?? []).enumerated()), id: \.offset) { _, d in
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(d.name).font(.body.weight(.medium))
+                        Spacer()
+                        Text(line(d)).foregroundStyle(Theme.bark).monospacedDigit()
+                    }
+                }
+                ForEach(Array(tracker.prs.enumerated()), id: \.offset) { _, pr in
+                    Text("🏆 " + pr.line).font(.body.weight(.semibold))
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+    }
+
+    private var rate: some View {
+        HStack(spacing: 28) {
+            ForEach(faces, id: \.0) { f in
+                let (key, face) = f
+                Button {
+                    rating = rating == key ? nil : key   // tap again to clear
+                } label: {
+                    Text(face).font(.system(size: 40))
+                        .padding(8)
+                        .background(Circle().fill(rating == key ? Theme.moss.opacity(0.2) : .clear))
+                }
+                .accessibilityLabel(key.capitalized)
+            }
+        }
+    }
+
+    private var buttons: some View {
+        HStack {
+            Button("Keep going") { dismiss() }
+                .buttonStyle(.bordered)
+                .frame(maxWidth: .infinity)
+            Button {
+                saving = true
+                Task {
+                    if await tracker.finish(rating: rating) { dismiss() }
+                    saving = false
+                }
+            } label: {
+                HStack { if saving { ProgressView() }; Text("Done").bold() }.frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .disabled(saving)
     }
 
     private func line(_ d: DidLine) -> String {
@@ -51,80 +91,10 @@ struct FinishSheet: View {
         return d.lbs > 0 ? sets + " · \(whole(d.lbs)) lbs" : sets
     }
 
-    private func total(_ f: TrackerModel.Finished) -> String {
-        let st = f.stats
-        var parts = [st.done == 1 ? "1 set ticked" : "\(st.done) sets ticked"]
+    private func total(_ st: TrackerModel.Stats) -> String {
+        var parts = ["\(st.done) of \(st.planned) sets"]
         if st.volume > 0 { parts.append("\(whole(st.volume)) lbs moved") }
-        if let m = finishedMinutes(f.workout), m > 0, m < 600 { parts.append(m >= 60 ? "\(m / 60) h \(m % 60) min" : "\(m) min") }
-        return parts.joined(separator: " · ")
-    }
-
-    /// Start to finish, now that it's finished (the stats' clock keeps running).
-    private func finishedMinutes(_ c: TrackerModel.Current) -> Int? {
-        guard let start = c.startedAt else { return nil }
-        return Int((c.finishedAt ?? Date()).timeIntervalSince(start) / 60)
-    }
-
-    private var confirm: some View {
-        let st = tracker.stats
-        return VStack(spacing: 20) {
-            Text(st.done == 0 ? "Nothing checked" : "Nice work").font(.title2.bold())
-            VStack(spacing: 4) {
-                Text("\(st.done) of \(st.planned) sets · \(tracker.current?.name ?? "workout")")
-                Text(more(st)).foregroundStyle(.secondary)
-                if st.done == 0 {
-                    Text("Finish it as skipped?").foregroundStyle(.secondary)
-                }
-            }
-            .font(.subheadline)
-            .multilineTextAlignment(.center)
-            if !tracker.prs.isEmpty {
-                VStack(spacing: 4) {
-                    ForEach(Array(tracker.prs.enumerated()), id: \.offset) { _, pr in
-                        Text("🏆 " + pr.line).font(.body.weight(.semibold))
-                    }
-                }
-            }
-            HStack(spacing: 28) {
-                ForEach(faces, id: \.0) { f in
-                    let (key, face) = f
-                    Button {
-                        rating = rating == key ? nil : key   // tap again to clear
-                    } label: {
-                        Text(face).font(.system(size: 40))
-                            .padding(8)
-                            .background(Circle().fill(rating == key ? Theme.moss.opacity(0.2) : .clear))
-                    }
-                    .accessibilityLabel(key.capitalized)
-                }
-            }
-            HStack {
-                Button("Keep going") { dismiss() }
-                    .buttonStyle(.bordered)
-                    .frame(maxWidth: .infinity)
-                Button {
-                    saving = true
-                    Task {
-                        if let f = await tracker.finish(rating: rating) {
-                            withAnimation { ended = f }
-                        }
-                        saving = false
-                    }
-                } label: {
-                    HStack { if saving { ProgressView() }; Text("Done").bold() }.frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(saving)
-            }
-            if tracker.statusIsError { Text(tracker.status).font(.footnote).foregroundStyle(Theme.clay) }
-        }
-        .padding(24)
-    }
-
-    private func more(_ st: TrackerModel.Stats) -> String {
-        var parts: [String] = []
-        if st.volume > 0 { parts.append("\(whole(st.volume)) lbs lifted") }
-        if let m = st.minutes, m < 600 { parts.append(m >= 60 ? "\(m / 60) h \(m % 60) min" : "\(m) min") }
+        if let m = st.minutes, m > 0, m < 600 { parts.append(m >= 60 ? "\(m / 60) h \(m % 60) min" : "\(m) min") }
         return parts.joined(separator: " · ")
     }
 }

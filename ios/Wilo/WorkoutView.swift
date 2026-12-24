@@ -106,7 +106,7 @@ struct WorkoutView: View {
         } message: { _ in
             Text("The sets you've done go with it.")
         }
-        .sheet(isPresented: $finishing) { FinishSheet().presentationDetents([.medium, .large]).presentationBackground(Theme.stone) }
+        .sheet(isPresented: $finishing) { FinishSheet().presentationDetents([.fraction(0.75), .large]).presentationBackground(Theme.stone) }
         // App Store 5.1.1(v): the account and everything in it can be deleted from the app.
         .alert("Delete your account?", isPresented: $confirmDelete) {
             Button("Delete everything", role: .destructive) {

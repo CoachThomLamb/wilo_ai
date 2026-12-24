@@ -926,9 +926,8 @@ final class TrackerModel {
 
     struct Stats { var done: Int; var planned: Int; var volume: Double; var minutes: Int? }
 
-    var stats: Stats { Self.stats(current) }
-
-    private static func stats(_ c: Current?) -> Stats {
+    var stats: Stats {
+        let c = current
         let exs = c?.exercises.filter { !$0.removed } ?? []
         let sets = exs.flatMap(\.sets)
         let volume = exs.filter { !$0.timed }.flatMap { $0.sets.filter(\.done) }
@@ -937,27 +936,22 @@ final class TrackerModel {
         return Stats(done: sets.filter(\.done).count, planned: sets.count, volume: volume, minutes: minutes)
     }
 
-    /// What the end screen shows: the workout as it was finished. The screen behind it may move on to today's next one.
-    struct Finished { var workout: Current; var stats: Stats; var prs: [PR] }
-
     /// Done on the Finish card: status done, the time it finished, and the rating (bad, good or great), in one save.
-    /// On failure (nil) the draft keeps everything and Done can be tapped again.
-    func finish(rating: String?) async -> Finished? {
+    /// On failure (false) the draft keeps everything and Done can be tapped again.
+    @discardableResult
+    func finish(rating: String?) async -> Bool {
         RestAlert.cancel()
-        guard let was = current else { return nil }
+        guard let was = current else { return false }
         saveTasks[was.docId]?.cancel()
-        let prs = prs
         setStatus("Saving…")
-        var c: Current
+        let c: Current
         do {
             c = try await save(was, status: "done", rating: rating) { $0.finishedAt = $0.finishedAt ?? Date() }
         } catch {
             setStatus("Save failed (\(error.localizedDescription)) — tap Done to retry", error: true)
-            return nil
+            return false
         }
-        c.finished = true
-        c.active = false
-        restUntil = nil   // the workout's over: no rest countdown under the end screen
+        restUntil = nil   // the workout's over: no rest countdown
         if var now = held(c.docId) {
             now.finished = true
             now.active = false
@@ -965,7 +959,7 @@ final class TrackerModel {
             put(now)
         }
         setStatus("Saved ✓ " + Self.time(Date()) + " · your coach will see it")
-        return Finished(workout: c, stats: Self.stats(c), prs: prs)
+        return true
     }
 
     /// Back to in progress, so Finish works again.

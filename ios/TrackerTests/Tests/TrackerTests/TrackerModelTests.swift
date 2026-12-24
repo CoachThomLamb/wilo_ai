@@ -286,23 +286,22 @@ final class TrackerModelTests: XCTestCase {
 
     // MARK: Finish
 
-    func testTheEndScreenKeepsTheWorkoutYouFinished() async {
+    func testFinishSavesTheWorkoutThenMovesOnToTodaysNextOne() async {
         let t = await training([today, doc("zsecond", 0, "planned", [ex("x1", "Curl", [false])])])
-        let f = await t.finish(rating: "good")
+        let saved = await t.finish(rating: "good")
         await t.refresh()
         XCTAssertEqual(t.current?.docId, "zsecond")
-        XCTAssertEqual(f?.workout.docId, "today")
-        XCTAssertEqual(f?.stats.done, 1)
+        XCTAssertTrue(saved)
         XCTAssertEqual(FakeServer.doc("today")["status"] as? String, "done")
     }
 
     func testFinishAndReopen() async {
         let t = await training([today])
         let failed = await { FakeServer.saveDown = true; return await t.finish(rating: nil) }()
-        XCTAssertNil(failed)
+        XCTAssertFalse(failed)
         XCTAssertEqual(t.current?.finished, false)
         FakeServer.saveDown = false
-        _ = await t.finish(rating: nil)
+        await t.finish(rating: nil)
         await t.refresh()
         XCTAssertEqual(t.current?.finished, true)
         XCTAssertNil(LiveActivity.card)
