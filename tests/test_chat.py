@@ -53,17 +53,18 @@ class ChatTest(DatabaseTestCase):
         super().setUp()
         self.seed({(ME, 'a'): done('Bench press', [{'lbs': 135, 'reps': 10, 'done': True}], '2026-10-01T00:00:00Z'),
                    (OTHER, 'b'): done('Bench press', [{'lbs': 225, 'reps': 5, 'done': True}], '2026-10-02T00:00:00Z')})
-        self.saved = srv.db, srv.store, firebase_admin.auth.verify_id_token, srv.AUTH, chat._client, chat.allowed_uids
+        self.saved = srv.db, srv.store, firebase_admin.auth.verify_id_token, srv.AUTH, chat._client, chat.allowed_uids, chat.open_to_all
         srv.db, srv.store = (lambda: None), (lambda: self.conn)  # db(): only the Firebase app for the token check
         self.a = self.conn.execute("SELECT id FROM training.workouts WHERE doc_id = 'a'").fetchone()[0]
         firebase_admin.auth.verify_id_token = lambda tok: {'uid': TOKENS[tok]}
         srv.AUTH = True  # as hosted: outside /chat, tools would need an OAuth token
         chat.allowed_uids = lambda: {ME}
+        chat.open_to_all = lambda: False  # the invite list; test_open_to_every_account turns it on
         self.http = TestClient(srv.make_server().streamable_http_app()).__enter__()
 
     def tearDown(self):
         self.http.__exit__(None, None, None)
-        srv.db, srv.store, firebase_admin.auth.verify_id_token, srv.AUTH, chat._client, chat.allowed_uids = self.saved
+        srv.db, srv.store, firebase_admin.auth.verify_id_token, srv.AUTH, chat._client, chat.allowed_uids, chat.open_to_all = self.saved
 
     def rows(self, query, *args):
         return self.conn.execute(query, args).fetchall()
@@ -91,11 +92,16 @@ class ChatTest(DatabaseTestCase):
         self.assertNotIn('cache_control', req['system'][1])
         self.assertEqual(req['cache_control'], {'type': 'ephemeral', 'ttl': '1h'})
         self.assertIn('Today is', req['system'][1]['text'])
-        connector = [t.name for t in __import__('asyncio').run(srv.server.list_tools())]
-        # The connector's tools in their order, then the chat-only offer_choices last (#246), so the cache holds.
+        connector = [t.name for t in __import__('asyncio').run(srv.server.list_tools()) if t.name not in chat.CHAT_SKIPS]
+        # The connector's tools in their order (less the ones the chat skips), then offer_choices last (#246).
         self.assertEqual([t['name'] for t in req['tools']], connector + [chat.CHOICES])
         self.assertNotIn(chat.CHOICES, connector)
         self.assertNotIn('choices', r.json())
+
+    def test_unused_tools_stay_out_of_the_chat(self):
+        names = [t['name'] for t in __import__('asyncio').run(chat.tools())]
+        self.assertFalse(chat.CHAT_SKIPS & set(names))
+        self.assertTrue({'change_workout', 'assign_workout', 'update_profile', chat.CHOICES} <= set(names))
 
     def test_the_workout_on_screen_goes_before_the_message(self):
         fake = self.claude(message('end_turn', text('Go.')))
@@ -287,6 +293,15 @@ class ChatTest(DatabaseTestCase):
         refused = self.post({'message': 'hi'}, token='other-token')  # trying to chat anyway: same words
         self.assertEqual((refused.status_code, refused.json()['error']), (403, chat.WAITLIST_REPLY))
 
+    def test_open_to_every_account(self):
+        """The default (WILO_CHAT_OPEN unset): any signed-in account chats, no invite list."""
+        chat.open_to_all = lambda: True
+        get = lambda token: self.http.get('/chat/access', headers={'Authorization': f'Bearer {token}', 'Origin': TRACKER})
+        self.assertEqual(get('other-token').json(), {'open': True})
+        self.assertEqual(get('forged').status_code, 401)
+        self.claude(message('end_turn', text('hi')))
+        self.assertEqual(self.post({'message': 'hi'}, token='other-token').status_code, 200)
+
     def test_feedback_is_saved_per_chat_for_its_owner_only(self):
         self.claude(message('end_turn', text('hi')))
         chat_id = self.post({'message': 'hello'}).json()['chatId']
@@ -344,6 +359,10 @@ class ChatTest(DatabaseTestCase):
     def test_unpriced_model_counts_at_the_dearest_price(self):
         call = {'model': 'claude-unknown', 'usage': {'input_tokens': 1_000_000}}
         self.assertEqual(token_cost.call_cost(call), max(p[0] for p in token_cost.PRICES.values()))
+
+    def test_sonnet_cache_reads_cost_ten_cents_a_million(self):
+        call = {'model': 'claude-sonnet-5-5', 'usage': {'cache_read_input_tokens': 1_000_000}}
+        self.assertAlmostEqual(token_cost.call_cost(call), 0.10)
 
     def test_cors_preflight_only_for_tracker_hosts(self):
         ok = self.http.options('/chat', headers={'Origin': 'https://wilo2-1ee44--pr-12-abc.web.app'})

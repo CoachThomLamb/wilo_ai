@@ -26,7 +26,7 @@ async function api(path, opts = {}) {
     ...(opts.body ? { "Content-Type": "application/json" } : {}),
     Authorization: "Bearer " + await user.getIdToken() } });
   const out = await res.json().catch(() => ({}));
-  if (!res.ok) throw Object.assign(new Error(out.error || "HTTP " + res.status), { code: res.status === 404 ? "not-found" : res.status });
+  if (!res.ok) throw Object.assign(new Error(out.error || "HTTP " + res.status), { code: res.status === 404 ? "not-found" : res.status, workout: out.workout });
   return out;
 }
 const post = (path, body) => api(path, { method: "POST", body: JSON.stringify(body) });

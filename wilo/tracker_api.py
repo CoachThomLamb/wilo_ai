@@ -4,11 +4,14 @@ The tracker's API (#241): fe/index.html (through fe/store.js) reads and writes i
 Whose data: the uid in the token, never the request. Open to every signed-in account, like the tracker itself.
 
     GET  /tracker/workouts             {"workouts": [{docId, ...doc}]}: every workout, as wilo/data.py builds it
-    POST /tracker/save                 {docId, status?, log?, rating?, finishedAt?, name?, assignedFor?}
-                                    →  {"ok": true}; 404 for a doc id the user doesn't have, unless it has a log
-                                       (a workout logged with no plan: made then). wilo/data.py save_log
+    POST /tracker/save                 {docId, status?, log?, rating?, finishedAt?, name?, assignedFor?, baseUpdatedAt?}
+                                    →  {"ok": true, "updatedAt"}; 404 for a doc id the user doesn't have, unless it has a log
+                                       (a workout logged with no plan: made then); 409 {"error": "stale", "workout"}
+                                       when it changed after baseUpdatedAt (#302). wilo/data.py save_log
     GET  /tracker/records?exclude=id   {"exercises": {record_key: [{lbs, reps}]}}: what the Finish card's PRs
                                        compare against, without the workout on screen
+    POST /account/delete               {"ok": true}: deletes the account and all its data (App Store), the owner's
+                                       refused (403). wilo/data.py delete_account
     POST /tracker/flashback            {docId, log, today}: "this was you a month ago" lines for the Finish card
     GET  /tracker/events               server-sent events: "data: changed" whenever the user's workouts change,
                                        ": ping" every PING seconds so proxies keep it open
@@ -112,7 +115,26 @@ def add_tracker_routes(s):
         out = await in_thread(wilo_data.save_log, uid, body['docId'], body, datetime.now(timezone.utc))
         if out['ok']:
             return JSONResponse(out, headers=headers)
-        return JSONResponse(out, status_code=404 if out['error'] == 'not found' else 400, headers=headers)
+        code = {'not found': 404, 'stale': 409}.get(out['error'], 400)
+        return JSONResponse(out, status_code=code, headers=headers)
+
+    @route('/account/delete', 'POST')
+    async def delete_account(request, uid, headers):
+        """Delete the account and everything stored for it (App Store guideline 5.1.1(v)): Postgres, their files
+        on B2, Firestore, then the Firebase sign-in itself. The owner's account is refused (403)."""
+        try:
+            await in_thread(wilo_data.delete_account, uid)
+            from wilo import media
+            await anyio.to_thread.run_sync(media.delete_user_files, uid)
+            db = srv.db()
+            if db is not None:
+                await anyio.to_thread.run_sync(wilo_data.delete_account_firestore, db, uid)
+                from firebase_admin import auth as firebase_auth
+                await anyio.to_thread.run_sync(firebase_auth.delete_user, uid)
+        except PermissionError as err:
+            return JSONResponse({'error': str(err)}, status_code=403, headers=headers)
+        HUB.publish(uid)
+        return JSONResponse({'ok': True}, headers=headers)
 
     @route('/tracker/records', 'GET')
     async def records(request, uid, headers):

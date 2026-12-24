@@ -1,0 +1,90 @@
+{
+  "about": "The tracker's merge of a new coach plan into the log (#126, #145): mergePlan in fe/index.html, and the iPhone app's port (#279). Each case: the log on screen (`current`, workout defs as makeExercise takes them: `sets` a count or a list of {lbs, reps, done}), the new plan, the plan before the change (`prevPlan`), and the result as exId:name:done/total[:removed]. `sets` checks set values ([lbs, reps, done]) by exId; `media` checks form videos by exId. Run by tests/fe/merge_test.mjs and the Swift tests in ios/.",
+  "cases": [
+    {
+      "name": "the coach adds a set: logged sets stay, the rest come from the plan",
+      "current": [{"exId": "x1", "name": "Bench", "start_weight_lbs": 135, "target": {"reps": 5}, "sets": [{"lbs": 145, "reps": 5, "done": true}, {"lbs": 145, "reps": 4, "done": true}, {}]},
+                  {"exId": "x2", "name": "Row", "sets": 3}],
+      "plan": [{"exId": "x1", "name": "Bench", "start_weight_lbs": 155, "target": {"reps": 3}, "sets": 4}, {"exId": "x2", "name": "Row", "sets": 3}],
+      "prevPlan": [{"exId": "x1", "name": "Bench", "sets": 3}, {"exId": "x2", "name": "Row", "sets": 3}],
+      "expect": ["x1:Bench:2/4", "x2:Row:0/3"],
+      "sets": {"x1": [[145, 5, true], [145, 4, true], [155, 3, false], [155, 3, false]]}
+    },
+    {
+      "name": "the plan's own done flags are ignored: a set is never counted twice",
+      "current": [{"exId": "x1", "name": "Bench", "sets": [{"done": true}, {"done": true}, {}]}],
+      "plan": [{"exId": "x1", "name": "Bench", "sets": [{"done": true}, {"done": true}, {"done": true}]}],
+      "prevPlan": [{"exId": "x1", "name": "Bench", "sets": 3}],
+      "expect": ["x1:Bench:2/3"]
+    },
+    {
+      "name": "your rename stays when the coach's change didn't touch the name",
+      "current": [{"exId": "x2", "name": "Barbell row", "sets": 3}],
+      "plan": [{"exId": "x2", "name": "Row", "sets": 4}],
+      "prevPlan": [{"exId": "x2", "name": "Row", "sets": 3}],
+      "expect": ["x2:Barbell row:0/4"]
+    },
+    {
+      "name": "the coach's rename wins when it changes the name",
+      "current": [{"exId": "x2", "name": "Barbell row", "sets": 3}],
+      "plan": [{"exId": "x2", "name": "Seated row", "sets": 3}],
+      "prevPlan": [{"exId": "x2", "name": "Row", "sets": 3}],
+      "expect": ["x2:Seated row:0/3"]
+    },
+    {
+      "name": "one you deleted stays deleted; one you added stays, at the end",
+      "current": [{"exId": "x1", "name": "Bench", "sets": [{"done": true}, {"done": true}, {}]},
+                  {"exId": "x2", "name": "Barbell row", "sets": 3, "removed": true},
+                  {"exId": "u-mine", "name": "Curls", "sets": 2}],
+      "plan": [{"exId": "x1", "name": "Bench", "sets": 3}, {"exId": "x2", "name": "Row", "sets": 3}, {"exId": "x3", "name": "Squat", "sets": 3}],
+      "prevPlan": [{"exId": "x1", "name": "Bench", "sets": 3}, {"exId": "x2", "name": "Row", "sets": 3}],
+      "expect": ["x1:Bench:2/3", "x2:Barbell row:0/3:removed", "x3:Squat:0/3", "u-mine:Curls:0/2"]
+    },
+    {
+      "name": "the coach drops a started exercise: it stays with its logged sets, first",
+      "current": [{"exId": "x1", "name": "Bench", "sets": 3}, {"exId": "x2", "name": "Row", "sets": [{"done": true}, {}, {}]}],
+      "plan": [{"exId": "x3", "name": "Squat", "sets": 3}],
+      "prevPlan": [{"exId": "x1", "name": "Bench", "sets": 3}, {"exId": "x2", "name": "Row", "sets": 3}],
+      "expect": ["x2:Row:1/1", "x3:Squat:0/3"]
+    },
+    {
+      "name": "the coach drops one nothing was logged on: it's gone",
+      "current": [{"exId": "x1", "name": "Bench", "sets": 3}, {"exId": "x2", "name": "Row", "sets": 3}],
+      "plan": [{"exId": "x3", "name": "Squat", "sets": 3}],
+      "prevPlan": [{"exId": "x1", "name": "Bench", "sets": 3}, {"exId": "x2", "name": "Row", "sets": 3}],
+      "expect": ["x3:Squat:0/3"]
+    },
+    {
+      "name": "merging the same plan again changes nothing",
+      "current": [{"exId": "x2", "name": "Row", "sets": [{"done": true}]}, {"exId": "x3", "name": "Squat", "sets": 3}],
+      "plan": [{"exId": "x2", "name": "Row", "sets": 3}, {"exId": "x3", "name": "Squat", "sets": 3}],
+      "prevPlan": [{"exId": "x2", "name": "Row", "sets": 3}, {"exId": "x3", "name": "Squat", "sets": 3}],
+      "expect": ["x2:Row:1/3", "x3:Squat:0/3"]
+    },
+    {
+      "name": "form videos (#152) stay on the exercise when the coach changes the plan",
+      "current": [{"exId": "x1", "name": "Bench", "sets": 3, "media": [{"key": "users/u/d/x1/a.mp4", "type": "video", "at": "t"}]},
+                  {"exId": "x2", "name": "Row", "sets": 3}],
+      "plan": [{"exId": "x1", "name": "Bench", "sets": 4}, {"exId": "x2", "name": "Row", "sets": 3}],
+      "prevPlan": [{"exId": "x1", "name": "Bench", "sets": 3}, {"exId": "x2", "name": "Row", "sets": 3}],
+      "expect": ["x1:Bench:0/4", "x2:Row:0/3"],
+      "media": {"x1": [{"key": "users/u/d/x1/a.mp4", "type": "video", "at": "t"}], "x2": []}
+    },
+    {
+      "name": "your note stays; the coach's cue comes from the plan (#100)",
+      "current": [{"exId": "x1", "name": "Bench", "sets": 3, "note": "left shoulder", "cue": "old cue"}],
+      "plan": [{"exId": "x1", "name": "Bench", "sets": 3, "cue": "pause at the chest"}],
+      "prevPlan": [{"exId": "x1", "name": "Bench", "sets": 3, "cue": "old cue"}],
+      "expect": ["x1:Bench:0/3"],
+      "fields": {"x1": {"note": "left shoulder", "cue": "pause at the chest"}}
+    },
+    {
+      "name": "a timed exercise takes its seconds from the plan",
+      "current": [{"exId": "x1", "name": "Dead hang", "target": {"duration_sec": [30, 45]}, "sets": [{"reps": 40, "done": true}, {}]}],
+      "plan": [{"exId": "x1", "name": "Dead hang", "target": {"duration_sec": [45, 60]}, "sets": 3}],
+      "prevPlan": [{"exId": "x1", "name": "Dead hang", "target": {"duration_sec": [30, 45]}, "sets": 2}],
+      "expect": ["x1:Dead hang:1/3"],
+      "sets": {"x1": [[0, 40, true], [0, 45, false], [0, 45, false]]}
+    }
+  ]
+}

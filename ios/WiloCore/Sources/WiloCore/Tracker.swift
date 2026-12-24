@@ -1,0 +1,210 @@
+import Foundation
+
+// The tracker's logic, ported from fe/index.html. The cases both run are in tests/fixtures/ (#279): change one side,
+// and the other side's tests say so.
+
+/// An exercise from the plan or the log, ready to log (makeExercise). Sets come from the def's list, or `count` sets
+/// of the plan's starting weight and reps (or seconds). A def with no exId is one you added: "u-" ids.
+/// Unlike the web's makeExercise, `timed` from the server counts too: on Postgres a plan says `timed`, not `target`.
+public func makeExercise(_ def: ExerciseDef, newId: () -> String = { "u-" + UUID().uuidString.prefix(8).lowercased() }) -> Exercise {
+    let timed = def.timed == true || def.target?.duration_sec != nil
+    let defaultLbs = Amount.number(def.start_weight_lbs ?? 0)
+    let defaultReps = Amount.number(Double(timed ? (def.target?.duration_sec?.first ?? 0) : (def.target?.reps ?? 10)))
+    let sets: [LoggedSet]
+    switch def.sets {
+    case .list(let l):
+        sets = l.map { LoggedSet(lbs: $0.lbs ?? defaultLbs, reps: $0.reps ?? defaultReps, done: $0.done ?? false, custom: $0.custom) }
+    case .count(let n):
+        sets = Array(repeating: LoggedSet(lbs: defaultLbs, reps: defaultReps, done: false, custom: nil), count: max(n, 1))
+    case nil:
+        sets = [LoggedSet(lbs: defaultLbs, reps: defaultReps, done: false, custom: nil)]
+    }
+    return Exercise(exId: def.exId ?? newId(), name: def.name, timed: timed, cue: def.cue ?? "", note: def.note ?? "",
+                    custom_name: def.custom_name, removed: def.removed ?? false, media: def.media ?? [], sets: sets)
+}
+
+/// The coach changed the workout you're on (#68, #145): merge the new plan into what you've logged (mergePlan).
+/// - Logged (done) sets stay as logged; the sets still to do come from the new plan. The plan's done flags are ignored.
+/// - Exercises match by exId. Your rename stays unless this change renamed it (`prevPlan`: the plan before).
+/// - Your note, deletion and form videos stay; the cue is the plan's.
+/// - A started exercise the plan dropped keeps its logged sets, first. One you added ("u-") stays, at the end.
+public func mergePlan(_ current: [Exercise], plan: [ExerciseDef], prevPlan: [ExerciseDef] = []) -> [Exercise] {
+    var used = Set<Int>()
+    let merged: [Exercise] = plan.map { def in
+        var fresh = makeExercise(def)
+        for i in fresh.sets.indices { fresh.sets[i].done = false }
+        guard let j = current.indices.first(where: { !used.contains($0) && current[$0].exId == fresh.exId }) else { return fresh }
+        used.insert(j)
+        let old = current[j]
+        let logged = old.sets.filter(\.done)
+        if let before = prevPlan.first(where: { $0.exId == fresh.exId }), before.name != fresh.name {
+            // the coach renamed it: keep fresh.name
+        } else {
+            fresh.name = old.name
+        }
+        fresh.note = old.note.isEmpty ? fresh.note : old.note
+        fresh.removed = old.removed
+        fresh.media = old.media
+        fresh.sets = logged + fresh.sets.dropFirst(logged.count)
+        return fresh
+    }
+    let rest = current.indices.filter { !used.contains($0) }.map { current[$0] }
+    let dropped = rest.filter { !$0.exId.hasPrefix("u-") && !$0.removed && $0.sets.contains(where: \.done) }
+        .map { x -> Exercise in var x = x; x.sets = x.sets.filter(\.done); return x }
+    let added = rest.filter { $0.exId.hasPrefix("u-") }
+    return dropped + merged + added
+}
+
+/// Where the next set is: the first set not done, in order, skipping exercises you took out. Nil when every set is done.
+/// The first set not done after the furthest one done, so a skipped set doesn't pull you back to it. When
+/// nothing is left after that, the first set not done (the ones skipped).
+public func nextSet(_ exercises: [Exercise]) -> (exercise: Int, set: Int)? {
+    var open: [(exercise: Int, set: Int)] = []
+    var furthest = -1
+    for (e, x) in exercises.enumerated() where !x.removed {
+        for (i, s) in x.sets.enumerated() {
+            if s.done { furthest = max(furthest, e * 10_000 + i) }
+            else { open.append((e, i)) }
+        }
+    }
+    return open.first { $0.exercise * 10_000 + $0.set > furthest } ?? open.first
+}
+
+/// "Squat 225×5", "Push-up 12 reps", "Dead hang 45s": a set as the lock screen and the chat say it.
+public func setText(_ x: Exercise, _ i: Int) -> String {
+    let s = x.sets[i]
+    let weighted = (s.lbs.value ?? 0) > 0
+    if x.timed { return "\(x.name) " + (weighted ? "\(s.lbs) lbs × " : "") + "\(s.reps)s" }
+    return weighted ? "\(x.name) \(s.lbs)×\(s.reps)" : "\(x.name) \(s.reps) reps"
+}
+
+/// The workout the app opens on (#181): today's, in progress before planned before done. Nil on a day with none.
+public func todaysWorkout(_ workouts: [Workout], today: String) -> Workout? {
+    let rank = ["in progress": 0, "planned": 1, "done": 2]
+    return workouts.filter { $0.assignedFor?.prefix(10) == today.prefix(10) }
+        .min { (rank[$0.status] ?? 3, $0.docId) < (rank[$1.status] ?? 3, $1.docId) }
+}
+
+/// What the screen starts from for a workout: its log if something was logged, else its plan.
+public func exercises(of w: Workout) -> [Exercise] {
+    (w.log.isEmpty ? w.exercises : w.log).map { makeExercise($0) }
+}
+
+// MARK: Timeline (‹ day ›), like the web's buildTimeline (fe/index.html)
+
+/// A workout's day, YYYY-MM-DD: its assignedFor, or the day it was finished if it has none. Empty when neither.
+public func dayKey(_ w: Workout) -> String {
+    if let a = w.assignedFor, a.count >= 10 { return String(a.prefix(10)) }
+    if let f = w.finishedAt, let d = parseISODate(f) { return localDay(d) }
+    return ""
+}
+
+/// Every workout, oldest first. On the same day: done first (in the order finished), then in progress, then planned.
+public func timeline(_ workouts: [Workout]) -> [Workout] {
+    let rank = ["done": 0, "in progress": 1, "planned": 2]
+    return workouts.sorted {
+        let a = (dayKey($0), rank[$0.status] ?? 3, $0.finishedAt ?? "", $0.docId)
+        let b = (dayKey($1), rank[$1.status] ?? 3, $1.finishedAt ?? "", $1.docId)
+        return a < b
+    }
+}
+
+/// YYYY-MM-DD in the phone's time zone.
+public func localDay(_ d: Date, calendar: Calendar = .current) -> String {
+    let c = calendar.dateComponents([.year, .month, .day], from: d)
+    return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+}
+
+/// "Today", or the day itself ("Mon, Dec 14"): short, to fit the one top bar. "No date" for an empty key.
+public func dayLabel(_ key: String, today: String, calendar: Calendar = .current) -> String {
+    let f = DateFormatter()
+    f.calendar = calendar
+    f.timeZone = calendar.timeZone
+    f.dateFormat = "yyyy-MM-dd"
+    guard let d = f.date(from: key), let t = f.date(from: today) else { return "No date" }
+    let diff = calendar.dateComponents([.day], from: t, to: d).day ?? 0
+    f.setLocalizedDateFormatFromTemplate("EEEMMMd")
+    let date = f.string(from: d)
+    return diff == 0 ? "Today" : date
+}
+
+private func parseISODate(_ s: String) -> Date? {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let d = f.date(from: s) { return d }
+    f.formatOptions = [.withInternetDateTime]
+    return f.date(from: s)
+}
+
+// MARK: Rebase (a stale save, 409)
+
+/// The phone's unsent edits put on top of a newer server copy: what changed between `sent` (the log as the server
+/// last had it) and `local` is applied to `server`, set by set and field by field; everything else is the server's.
+/// An exercise added on the phone (not in `sent`) is appended. Used when a save is refused as stale.
+public func rebase(local: [Exercise], sent: [Exercise], server: [Exercise]) -> [Exercise] {
+    var out = server
+    for l in local {
+        guard let s = sent.first(where: { $0.exId == l.exId }) else {
+            if !out.contains(where: { $0.exId == l.exId }) { out.append(l) }
+            continue
+        }
+        if l == s { continue }
+        guard let i = out.firstIndex(where: { $0.exId == l.exId }) else { out.append(l); continue }
+        if l.name != s.name { out[i].name = l.name }
+        if l.timed != s.timed { out[i].timed = l.timed }
+        if l.cue != s.cue { out[i].cue = l.cue }
+        if l.note != s.note { out[i].note = l.note }
+        if l.custom_name != s.custom_name { out[i].custom_name = l.custom_name }
+        if l.removed != s.removed { out[i].removed = l.removed }
+        if l.media != s.media { out[i].media = l.media }
+        for (k, set) in l.sets.enumerated() where k >= s.sets.count || set != s.sets[k] {
+            if k < out[i].sets.count { out[i].sets[k] = set } else { out[i].sets.append(set) }
+        }
+    }
+    return out
+}
+
+// MARK: Show, don't tell (#305)
+
+/// The cards that changed from `old` to `new`, by exId, for a short highlight: a new exercise, or one whose name,
+/// cue, sets, weights or reps changed. Ticking (done) doesn't count, nor does an exercise taken out.
+public func changedCards(old: [Exercise], new: [Exercise]) -> Set<String> {
+    func shape(_ x: Exercise) -> Exercise {
+        var x = x
+        for i in x.sets.indices { x.sets[i].done = false }
+        return x
+    }
+    var out = Set<String>()
+    for x in new where !x.removed {
+        guard let was = old.first(where: { $0.exId == x.exId }), !was.removed else { out.insert(x.exId); continue }
+        if shape(was) != shape(x) { out.insert(x.exId) }
+    }
+    return out
+}
+
+/// Near the end, with sets left unticked: the last exercise is started, or three quarters of the sets are done.
+/// That's when "Remove what I skipped" is worth a button.
+public func nearTheEnd(_ exercises: [Exercise]) -> Bool {
+    let shown = exercises.filter { !$0.removed }
+    let sets = shown.flatMap(\.sets)
+    let done = sets.filter(\.done).count
+    guard done > 0, done < sets.count else { return false }
+    return shown.last?.sets.contains(where: \.done) == true || done * 4 >= sets.count * 3
+}
+
+/// One line of the end screen: an exercise you did, its sets ticked and the weight moved (lbs × reps).
+public struct DidLine: Equatable, Sendable {
+    public var name: String
+    public var sets: Int
+    public var lbs: Double
+}
+
+/// What you did, for the end screen: each exercise with a set ticked, in order.
+public func whatYouDid(_ exercises: [Exercise]) -> [DidLine] {
+    exercises.filter { !$0.removed }.compactMap { x in
+        let done = x.sets.filter(\.done)
+        guard !done.isEmpty else { return nil }
+        let lbs = x.timed ? 0 : done.reduce(0) { $0 + ($1.lbs.value ?? 0) * ($1.reps.value ?? 0) }
+        return DidLine(name: x.name, sets: done.count, lbs: lbs)
+    }
+}

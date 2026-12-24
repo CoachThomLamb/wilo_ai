@@ -12,8 +12,9 @@ handed to the tools through mcp_server.CHAT_UID.
               →  {"chatId": "...", "reply": "...", "tools": ["recent_workouts", ...],
                   "choices": ["Yes", "No"] (only when the coach called offer_choices: the tracker shows buttons, #246)}
 
-Who may use it: WILO_CHAT_UIDS (comma-separated), default the uid in config/wilo.json. It spends our API key,
-so it is not open to every Google account that can sign in. Each user also has a daily cap (WILO_CHAT_DAILY_LIMIT).
+Who may use it: every signed-in account (Firebase Auth), for the App Store app. WILO_CHAT_OPEN=0 closes it to the
+invite list again: WILO_CHAT_UIDS (comma-separated), default the uid in config/wilo.json. It spends our API key, so
+each user has a daily cap (WILO_CHAT_DAILY_LIMIT) and a total spend cap (WILO_CHAT_SPEND_LIMIT).
 
 Storage: Postgres rows (#241, migrations/003_traces.sql, 006); nothing here touches Firestore but the sign-in check.
 (The Firestore chat_threads / chat_usage / chat_spend / chat_feedback docs from before 2026-12-08 are a backup.)
@@ -29,7 +30,7 @@ Wilo's workout edits in a chat carry its thread and turn id (training.CHAT_TURN 
 
 Env: ANTHROPIC_API_KEY (Render dashboard), WILO_CHAT_MODEL (default claude-sonnet-5-5), WILO_CHAT_EFFORT
 (default medium), WILO_CHAT_UIDS, WILO_CHAT_DAILY_LIMIT (default 100), WILO_CHAT_SPEND_LIMIT (dollars per user,
-default 5), WILO_CHAT_UNCAPPED (no spend cap; default the config uid), WILO_TZ (default America/Toronto).
+default 1), WILO_CHAT_UNCAPPED (no spend cap; default the config uid), WILO_TZ (default America/Toronto).
 """
 
 import json
@@ -54,8 +55,8 @@ EFFORT = os.environ.get('WILO_CHAT_EFFORT', 'medium')
 DAILY_LIMIT = int(os.environ.get('WILO_CHAT_DAILY_LIMIT', 100))
 # Total a user's chat may cost us, in dollars, before the coach stops answering. A setting, not code: change it on
 # Render. The owner (WILO_CHAT_UNCAPPED, default the uid in config/wilo.json) has no cap.
-SPEND_LIMIT = float(os.environ.get('WILO_CHAT_SPEND_LIMIT', 5))
-# What a signed-in account that isn't on WILO_CHAT_UIDS sees, right after sign-in and if it tries to chat.
+SPEND_LIMIT = float(os.environ.get('WILO_CHAT_SPEND_LIMIT', 1))
+# What a signed-in account that isn't on WILO_CHAT_UIDS sees (only with WILO_CHAT_OPEN=0), right after sign-in and if it tries to chat.
 WAITLIST_REPLY = ("Thanks for signing up! If you're on the invite list, your account will be activated shortly. "
                   "If you aren't, stay tuned: we'll email you once Wilo goes into public beta.")
 SPEND_LIMIT_REPLY = ("You've used up the free coaching for now. Your workouts are all saved. "
@@ -114,6 +115,16 @@ def allowed_uids():
     return {u.strip() for u in os.environ.get('WILO_CHAT_UIDS', wilo_data.CONFIG['uid']).split(',') if u.strip()}
 
 
+def open_to_all():
+    """True (the default): any signed-in account may chat, within the daily and spend caps. WILO_CHAT_OPEN=0: only
+    WILO_CHAT_UIDS, the rest see the waitlist."""
+    return os.environ.get('WILO_CHAT_OPEN', '1') != '0'
+
+
+def chat_open(uid):
+    return open_to_all() or uid in allowed_uids()
+
+
 def uncapped_uids():
     return {u.strip() for u in os.environ.get('WILO_CHAT_UNCAPPED', wilo_data.CONFIG['uid']).split(',') if u.strip()}
 
@@ -138,13 +149,22 @@ def spent(db, uid):
                             [uid]).fetchone()[0])
 
 
+# Connector tools the chat leaves out: nobody used them in the chat in 30 days (2026-12-19), and every request carries
+# every tool's definition. coach.md is already the system prompt and the profile is in the context; Day, Week and
+# todos are on their way out (the connector keeps them until then).
+CHAT_SKIPS = {'coaching_method', 'get_profile', 'list_todos', 'add_todo', 'update_todo', 'delete_todo',
+              'get_day', 'recent_days', 'update_day', 'list_events', 'add_event', 'update_event', 'delete_event'}
+
+
 async def tools():
-    """The connector's tools as API tool definitions, in the MCP server's order (stable, so the cache holds)."""
+    """The connector's tools as API tool definitions, in the MCP server's order (stable, so the cache holds), less
+    CHAT_SKIPS."""
     global _tools
     if _tools is None:
         listed = await srv.server.list_tools()
         _tools = [{'name': t.name, 'description': t.description or '',
-                   'input_schema': getattr(t, 'input_schema', None) or getattr(t, 'inputSchema', None)} for t in listed]
+                   'input_schema': getattr(t, 'input_schema', None) or getattr(t, 'inputSchema', None)}
+                  for t in listed if t.name not in CHAT_SKIPS]
         _tools.append(CHOICES_TOOL)  # last, so the connector tools' order (and the cache) stays the same
     return _tools
 
@@ -187,7 +207,7 @@ def context(uid, now):
     local = now.astimezone(TZ)
     profile = wilo_data.profile(srv.store(), uid)
     return (f"Today is {local:%A %Y-%m-%d}, {local:%H:%M} in {TZ.key}.\n\n"
-            f"The user's coaching profile (get_profile):\n{json.dumps(profile, default=str)}")
+            f"The user's coaching profile:\n{json.dumps(profile, default=str)}")
 
 
 def system(ctx):
@@ -390,7 +410,7 @@ def add_chat_routes(s):
         uid = verified_uid(request)
         if uid is None:
             return JSONResponse({'error': 'sign in again'}, status_code=401, headers=headers)
-        if uid in allowed_uids():
+        if chat_open(uid):
             return JSONResponse({'open': True}, headers=headers)
         return JSONResponse({'open': False, 'message': WAITLIST_REPLY}, headers=headers)
 
@@ -406,7 +426,7 @@ def add_chat_routes(s):
         uid = verified_uid(request)
         if uid is None:
             return fail(401, 'sign in again')
-        if uid not in allowed_uids():
+        if not chat_open(uid):
             return fail(403, WAITLIST_REPLY)
         try:
             body = await request.json()

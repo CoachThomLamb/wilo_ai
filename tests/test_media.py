@@ -121,5 +121,46 @@ class MediaTest(DatabaseTestCase):
         self.assertEqual(r.status_code, 401)
 
 
+
+class DeleteUserFilesTest(unittest.TestCase):
+    """Account deletion: every version of every file under users/{uid}/, and nobody else's."""
+
+    class Versions:
+        def __init__(self, keys):
+            self.keys, self.deleted = keys, []
+
+        def get_paginator(self, op):
+            assert op == 'list_object_versions'
+            keys = self.keys
+
+            class P:
+                def paginate(self, Bucket, Prefix):
+                    yield {'Versions': [{'Key': k, 'VersionId': f'v{i}'} for i, k in enumerate(keys) if k.startswith(Prefix)]}
+            return P()
+
+        def delete_objects(self, Bucket, Delete):
+            self.deleted += [o['Key'] for o in Delete['Objects']]
+
+    def setUp(self):
+        self.saved = media._s3, dict(os.environ)
+        os.environ['B2_BUCKET'] = 'test-bucket'
+
+    def tearDown(self):
+        media._s3, env = self.saved
+        os.environ.clear()
+        os.environ.update(env)
+
+    def test_only_their_folder(self):
+        media._s3 = fake = self.Versions(['users/a/w1/x1/1.mp4', 'users/a/w2/x1/2.jpg', 'users/ab/w/x/3.mp4',
+                                          'demos/squat/4.mp4'])
+        self.assertEqual(media.delete_user_files('a'), 2)
+        self.assertEqual(fake.deleted, ['users/a/w1/x1/1.mp4', 'users/a/w2/x1/2.jpg'])
+
+    def test_no_bucket_or_bad_uid_does_nothing(self):
+        media._s3 = None
+        self.assertEqual(media.delete_user_files('a/b'), 0)
+        del os.environ['B2_BUCKET']
+        self.assertEqual(media.delete_user_files('a'), 0)
+
 if __name__ == '__main__':
     unittest.main()

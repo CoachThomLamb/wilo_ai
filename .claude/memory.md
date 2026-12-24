@@ -21,7 +21,7 @@ Earlier: does an AI *plan* make Thom's training better (#25, from 2026-10-05).
 ## Decisions
 - No Qdrant, no admin agent. Firestore holds the data.
 - Pages are plain HTML, not a PWA (no service worker).
-- `wilo/coach.md` is the only place for coaching instructions; Thom writes it.
+- `wilo/coach.md` is the only place for coaching instructions; Claude may rewrite it once the behavior is agreed with Thom.
 - The repo is public: no other users' data in git.
 - Old RunPod/Qwen experiments (`prior-art/`) were deleted in #194; they're in git history (`git checkout c6bb0bb -- prior-art`).
 

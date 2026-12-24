@@ -1,0 +1,594 @@
+import SwiftUI
+import WiloCore
+
+/// The workout screen's state, ported from fe/index.html: the workout you're on, saved to the server 2 s after a change
+/// (POST /tracker/save, the whole log) and to a draft on the phone on every change, with the coach's changes merged in
+/// live (GET /tracker/events, mergePlan).
+@MainActor @Observable
+final class TrackerModel {
+    /// What's on screen, and the draft on the phone (one JSON file, like the web's localStorage draft).
+    struct Current: Codable, Equatable {
+        var docId: String
+        var name: String
+        var assignedFor: String?
+        var exercises: [Exercise]
+        /// How many coach changes the log has merged in (the server's logBase).
+        var logBase: Int
+        /// The plan as last seen: a coach rename since then wins over yours (mergePlan's prevPlan).
+        var plan: [ExerciseDef]
+        var finished: Bool
+        var finishedAt: Date?
+        var startedAt: Date?
+        /// Started with Start workout (or by checking a set): the lock screen card and rest timer run only then, so
+        /// opening Wilo just shows the day. Optional so drafts from before it still read.
+        var active: Bool?
+        var isActive: Bool { active == true && !finished }
+        /// The log as the server last had it (loaded or saved). The phone has unsent edits only when `exercises`
+        /// differs from it; otherwise the server's copy wins, so what you log on the web shows here too. Kept in the
+        /// draft, so a relaunch still knows. nil in drafts from before it: treated as nothing unsent.
+        var sent: [Exercise]?
+        /// The server's updatedAt on the copy `sent` came from: each save sends it, so the server can refuse a save
+        /// based on an older copy (409 stale) instead of overwriting someone else's edits.
+        var base: String?
+        var unsent: Bool { sent != nil && exercises != sent }
+    }
+
+    private(set) var current: Current? { didSet { if current != oldValue { updatePRs() } } }
+    /// Every workout from the server, for ‹ day › (the web's timeline).
+    private(set) var workouts: [Workout] = []
+    /// You stepped to another day with ‹ ›: stay on it (no jumping back to today) and leave the lock screen card,
+    /// which follows today's workout, alone.
+    private(set) var browsing = false
+    /// Loaded once: false until the first fetch answers, so the screen can say "Loading…" instead of "No workout".
+    private(set) var loaded = false
+    /// True once a fetch has answered: until then `workouts` is empty, so the finished count (and the greeting) can't be trusted.
+    private(set) var fetched = false
+    private(set) var status = ""
+    /// Resting until then: checking a set starts the rest timer (#274), shown in the app and on the lock screen.
+    private(set) var restUntil: Date? {
+        didSet {
+            restPaused = nil   // any new rest, or none, ends a pause; pauseRest sets it again after
+            if restUntil == nil { RestAlert.cancel(); LiveActivity.justPR = "" }
+            restEnd?.cancel()
+            guard let until = restUntil else { return }
+            // When the rest runs out, put the card back to the set at once: iOS's own redraw at the stale date can
+            // lag a minute, leaving the clock on 0:00. Runs while the app is awake (open, or just sent away).
+            restEnd = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(max(0, until.timeIntervalSinceNow) + 0.3))
+                guard !Task.isCancelled, let self, !self.browsing else { return }
+                LiveActivity.sync(self.current, restUntil: self.restUntil)
+            }
+        }
+    }
+    private var restEnd: Task<Void, Never>?
+    /// A paused rest: the seconds that were left. Tapping the rest bar pauses it and taps again resume it; while
+    /// paused there's no rest-done alert, and the lock screen card shows the next set.
+    private(set) var restPaused: TimeInterval?
+
+    func toggleRestPause() {
+        if let left = restPaused {
+            restUntil = Date().addingTimeInterval(left)
+        } else if let until = restUntil, until > Date() {
+            let pr = LiveActivity.justPR
+            restUntil = nil
+            LiveActivity.justPR = pr
+            restPaused = until.timeIntervalSinceNow
+        } else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if !browsing { LiveActivity.sync(current, restUntil: restUntil) }
+        RestAlert.schedule(until: restUntil, next: current)
+    }
+    /// The rest between sets, in seconds; 0 is off. Kept on the phone. The web's steps: off, 1:00, 1:30, 2:00, 3:00.
+    var restSeconds: Int = UserDefaults.standard.object(forKey: "restSeconds") as? Int ?? 90 {
+        didSet { UserDefaults.standard.set(restSeconds, forKey: "restSeconds") }
+    }
+    static let restSteps = [0, 60, 90, 120, 180]
+    private(set) var statusIsError = false
+    /// Cards that just changed from somewhere else (the coach, the web): a short highlight, so you see what the chat
+    /// did without it saying so (#305). exIds; cleared after a moment.
+    private(set) var flashed: Set<String> = []
+    private var flashClear: Task<Void, Never>?
+
+    private func flash(_ ids: Set<String>) {
+        guard !ids.isEmpty, !browsing else { return }
+        withAnimation(.easeOut(duration: 0.2)) { flashed = ids }
+        flashClear?.cancel()
+        flashClear = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1.6))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.8)) { self?.flashed = [] }
+        }
+    }
+
+    /// Has this account ever tracked anything (a finished workout, or a set ticked Done)? If not, it's new: the
+    /// empty day opens with the first-open greeting (#305). Ticking without ever tapping Finish still counts.
+    var hasTracked: Bool {
+        workouts.contains { w in
+            w.status == "done" || w.log.contains { e in
+                if case .list(let sets) = e.sets { return sets.contains { $0.done == true } }
+                return false
+            }
+        }
+    }
+
+    // MARK: Personal records (#236), flagged the moment a set is checked
+
+    /// The records from every other workout (GET /tracker/records?exclude=this one); nil until they load, or if they
+    /// couldn't: then nothing is flagged, as the web shows no PRs when the records can't be read.
+    private(set) var records: Records? { didSet { updatePRs() } }
+    private var recordsFor: String?
+    /// This workout's PRs so far: the sets on screen that beat the records (the web's Finish card list). Worked out
+    /// once per change, not by every set row on every redraw (#314).
+    private(set) var prs: [PR] = []
+
+    private func updatePRs() {
+        let now = records.flatMap { r in current.map { mergeRecords(r, $0.exercises).prs } } ?? []
+        if now != prs { prs = now }
+    }
+    /// The PR you just set, for the banner; cleared after a few seconds.
+    private(set) var newPR: PR?
+    private var newPRClear: Task<Void, Never>?
+
+    private func loadRecords() {
+        guard let id = current?.docId, id != recordsFor else { return }
+        recordsFor = id
+        records = nil
+        Task {
+            let r = try? await session.api.records(exclude: id)
+            if current?.docId == id { records = r }
+        }
+    }
+
+    /// After checking set s of exercise e: a PR? Then the banner, a buzz, and a line on the lock screen card.
+    @discardableResult
+    private func flagPR(_ e: Int, _ s: Int) -> Bool {
+        guard let x = current?.exercises[e], x.sets[s].done, isPR(x, x.sets[s], in: prs) else { return false }
+        let k = recordKey(x, x.sets[s])
+        let pr = prs.first { $0.key == k && $0.lbs == (x.sets[s].lbs.value ?? 0) && $0.reps == (x.sets[s].reps.value ?? 0) }
+        withAnimation(.spring(duration: 0.35)) { newPR = pr }
+        LiveActivity.justPR = pr.map { "🏆 New PR · " + $0.line } ?? ""
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        newPRClear?.cancel()
+        newPRClear = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            withAnimation { self?.newPR = nil }
+        }
+        return true
+    }
+
+    private let session: Session
+    private var saveTask: Task<Void, Never>?
+
+    init(session: Session) {
+        self.session = session
+        current = Self.readDraft()
+        LiveActivity.sync(current)   // bring the lock screen card back after a restart or an update
+    }
+
+    // MARK: Other days (‹ day ›)
+
+    /// The workout one step earlier (-1) or later (+1) on the timeline; nil at either end. On a day with nothing
+    /// (no workout today), the nearest one before or after it.
+    func neighbour(_ delta: Int) -> Workout? {
+        let t = timeline(workouts)
+        if let c = current, let i = t.firstIndex(where: { $0.docId == c.docId }) {
+            return t.indices.contains(i + delta) ? t[i + delta] : nil
+        }
+        let key = dayShown
+        return delta < 0 ? t.last { dayKey($0) < key } : t.first { dayKey($0) > key }
+    }
+
+    /// Steps to another day's workout, saving what you logged here first (as the web does).
+    func go(_ delta: Int) async {
+        guard let w = neighbour(delta) else { return }
+        await open(w)
+    }
+
+    /// Back to today's workout (or today's empty day).
+    func goToday() async {
+        if let w = todaysWorkout(workouts, today: Self.today()) {
+            await open(w)
+        } else if current != nil {
+            await leave()
+            browsing = false
+            load(nil)
+        }
+    }
+
+    private func open(_ w: Workout) async {
+        guard w.docId != current?.docId else { return }
+        await leave()
+        browsing = w.docId != todaysWorkout(workouts, today: Self.today())?.docId
+        load(w)
+        if !browsing { LiveActivity.sync(current, restUntil: restUntil) }
+    }
+
+    private func leave() async {
+        saveTask?.cancel()
+        await saveQuietly()
+        restUntil = nil
+        setStatus("")
+    }
+
+    /// The day on screen, YYYY-MM-DD: the workout's day, or today when there's none.
+    var dayShown: String {
+        guard let c = current else { return Self.today() }
+        if let a = c.assignedFor, a.count >= 10 { return String(a.prefix(10)) }
+        if let f = c.finishedAt { return localDay(f) }
+        return Self.today()
+    }
+
+    /// "Done", "In progress", "Planned", or nothing (a day with no workout).
+    var dayState: String {
+        guard let c = current else { return "" }
+        if c.finished { return "Done" }
+        return c.isActive || c.exercises.contains { $0.sets.contains(where: \.done) } ? "In progress" : "Planned"
+    }
+
+    // MARK: Loading and live updates
+
+    /// The workouts, and today's (or the one you're on). Called on start and on every live change.
+    func refresh() async {
+        do {
+            apply(try await session.api.workouts())
+            loaded = true
+            fetched = true
+            if statusIsError { setStatus("") }
+        } catch let f as WiloAPI.Failure where f.signIn {
+            setStatus("Signed out by the server — sign in again", error: true)
+        } catch is CancellationError {
+        } catch let e as URLError where e.code == .cancelled {
+        } catch {
+            loaded = true
+            setStatus("Can't reach Wilo (\(error.localizedDescription)). Your sets are kept on this phone.", error: true)
+        }
+    }
+
+    /// Runs while the app is open: refetches on each change from the web, the coach or anyone (store.js does the same),
+    /// and reconnects quietly 3 s after the stream drops.
+    func live() async {
+        await refresh()
+        while !Task.isCancelled {
+            do {
+                var first = true
+                for try await _ in session.api.changes() {
+                    if first { first = false; continue }   // the connect event: just refreshed
+                    await refresh()
+                }
+            } catch {}
+            try? await Task.sleep(for: .seconds(3))
+            if !Task.isCancelled { await refresh() }   // anything missed while disconnected
+        }
+    }
+
+    func apply(_ workouts: [Workout]) {
+        self.workouts = workouts
+        defer { loadRecords() }   // the workout from the draft, on the first fetch
+        let today = todaysWorkout(workouts, today: Self.today())
+        guard var c = current else {
+            load(today)
+            // A workout just landed on an empty day (the coach planned it): light up every card.
+            if loaded, let x = current { flash(Set(x.exercises.filter { !$0.removed }.map(\.exId))) }
+            return
+        }
+        guard let w = workouts.first(where: { $0.docId == c.docId }) else {
+            // Gone from the server (deleted): keep it only if something was logged and not yet sent.
+            if !c.exercises.contains(where: { $0.sets.contains(where: \.done) }) || today != nil { load(today) }
+            return
+        }
+        let anyDone = c.exercises.contains { $0.sets.contains(where: \.done) }
+        let earlier = (c.assignedFor ?? "").prefix(10) < Self.today()
+        // A new day, or this one is finished and today has another: open today's.
+        if !browsing, let today, today.docId != c.docId, c.finished || (earlier && !anyDone) || w.status == "done" {
+            load(today)
+            return
+        }
+        // Nothing unsent on this phone: take the server's copy, so edits on the web (or by the coach) show here.
+        if !c.unsent {
+            var fresh = make(w)
+            fresh.active = fresh.finished ? false : c.active
+            fresh.startedAt = fresh.startedAt ?? c.startedAt
+            if fresh != c {
+                let lit = changedCards(old: c.exercises, new: fresh.exercises)
+                current = fresh; writeDraft(); loadRecords(); flash(lit)
+            }
+            return
+        }
+        if w.status == "done" && !c.finished {
+            c.finished = true   // finished somewhere else (the web)
+            c.finishedAt = c.finishedAt ?? Self.date(w.finishedAt) ?? Date()
+        }
+        if let name = w.name, !name.isEmpty { c.name = name }
+        // The coach changed the plan since this log last saw it: merge it into what you've logged (#68, #145).
+        if !c.finished && w.planVersion > c.logBase {
+            let before = c.exercises
+            c.exercises = mergePlan(c.exercises, plan: w.exercises, prevPlan: c.plan)
+            c.logBase = w.planVersion
+            c.plan = w.exercises
+            current = c
+            changed()
+            flash(changedCards(old: before, new: c.exercises))
+            setStatus("Your coach updated this workout")
+            return
+        }
+        c.plan = w.exercises
+        if c != current { current = c; writeDraft() } else if !browsing { LiveActivity.sync(c, restUntil: restUntil) }
+    }
+
+    private func load(_ w: Workout?) {
+        saveTask?.cancel()
+        current = w.map(make)
+        writeDraft()
+        if w != nil { loadRecords() }
+    }
+
+    /// A workout from the server as the phone keeps it: the log (or the plan, before anything is logged), with
+    /// coach changes merged in.
+    private func make(_ w: Workout) -> Current {
+        var ex = exercises(of: w)
+        var logBase = w.log.isEmpty ? w.planVersion : (w.logBase ?? 0)
+        if !w.log.isEmpty && w.status != "done" && w.planVersion > logBase {
+            ex = mergePlan(ex, plan: w.exercises)
+            logBase = w.planVersion
+        }
+        return Current(docId: w.docId, name: w.name ?? "Workout", assignedFor: w.assignedFor, exercises: ex,
+                       logBase: logBase, plan: w.exercises, finished: w.status == "done",
+                       finishedAt: Self.date(w.finishedAt), startedAt: Self.date(w.startedAt), sent: ex, base: w.updatedAt)
+    }
+
+    // MARK: Editing
+
+    /// Start workout: the clock, the lock screen card and the rest timer start.
+    func start() {
+        guard let c = current, !c.finished, c.active != true else { return }
+        edit { c in
+            c.active = true
+            if c.startedAt == nil { c.startedAt = Date() }
+        }
+    }
+
+    func toggle(_ e: Int, _ s: Int) {
+        guard let was = current?.exercises[e].sets[s].done else { return }
+        if !was && !browsing { start() }   // checking a set starts the workout too
+        // Rest after a set you check, unless it was the last one; unchecking stops it.
+        restUntil = was ? nil : (restSeconds > 0 ? Date().addingTimeInterval(TimeInterval(restSeconds)) : nil)
+        LiveActivity.justPR = ""
+        edit { c in
+            c.exercises[e].sets[s].done.toggle()
+            if c.exercises[e].sets[s].done && c.startedAt == nil { c.startedAt = Date() }
+        }
+        // A tap you can feel (#305): light for a set, firmer for an exercise's last one; a PR's buzz beats both.
+        // Unticking: nothing.
+        if !flagPR(e, s), let x = current?.exercises[e], x.sets[s].done {
+            UIImpactFeedbackGenerator(style: x.sets.allSatisfy(\.done) ? .medium : .light).impactOccurred()
+        }
+        if !browsing { LiveActivity.sync(current, restUntil: restUntil) }
+        if nextSet(current?.exercises ?? []) == nil { restUntil = nil; LiveActivity.sync(current) }
+        RestAlert.schedule(until: restUntil, next: current)
+    }
+
+    /// − or + on the lock screen (AdjustSetIntent): weight by 5 lbs, reps by 1 (seconds by 5), never below 0.
+    func adjustFromLockScreen(exId: String, set s: Int, field: String, steps: Int) async {
+        guard let e = current?.exercises.firstIndex(where: { $0.exId == exId && !$0.removed }),
+              let x = current?.exercises[e], s < x.sets.count, !x.sets[s].done else { return }
+        let set = x.sets[s]
+        if field == "lbs" {
+            setLbs(e, s, .number(max(0, (set.lbs.value ?? 0) + Double(steps * 5))))
+        } else {
+            setReps(e, s, .number(max(0, (set.reps.value ?? 0) + Double(steps * (x.timed ? 5 : 1)))))
+        }
+        saveTask?.cancel()
+        await saveQuietly()
+    }
+
+    /// Done on the lock screen (DoneSetIntent): checks that set if it's still the one shown, and saves now, not in
+    /// 2 s, since iOS gives the app only a moment in the background.
+    func checkFromLockScreen(exId: String, set s: Int) async {
+        guard let e = current?.exercises.firstIndex(where: { $0.exId == exId && !$0.removed }),
+              let c = current, s < c.exercises[e].sets.count, !c.exercises[e].sets[s].done else { return }
+        toggle(e, s)
+        saveTask?.cancel()
+        await saveQuietly()
+    }
+
+    func setLbs(_ e: Int, _ s: Int, _ v: Amount) { edit { $0.exercises[e].sets[s].lbs = v } }
+    func setReps(_ e: Int, _ s: Int, _ v: Amount) { edit { $0.exercises[e].sets[s].reps = v } }
+    /// Your note on an exercise ("seat 4", "left shoulder pinched"): saved with the log, like the web's "Add note".
+    func setNote(_ e: Int, _ v: String) { edit { $0.exercises[e].note = v } }
+    func setCustom(_ e: Int, _ s: Int, _ v: String) { edit { $0.exercises[e].sets[s].custom = v.isEmpty ? nil : v } }
+
+    /// + Add Set: a copy of the last set, not done.
+    func addSet(_ e: Int) {
+        edit { c in
+            guard var last = c.exercises[e].sets.last else { return }
+            last.done = false
+            c.exercises[e].sets.append(last)
+        }
+    }
+
+    private func edit(_ change: (inout Current) -> Void) {
+        guard var c = current else { return }
+        change(&c)
+        guard c != current else { return }
+        current = c
+        changed()
+    }
+
+    /// Every change: the draft now, the server 2 s later (#68). Only once a set is checked; a failure stays quiet
+    /// (the draft has it, and the next change or Finish retries).
+    private func changed() {
+        writeDraft()
+        saveTask?.cancel()
+        saveTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let self else { return }
+            await self.saveQuietly()
+        }
+    }
+
+    private func saveQuietly() async {
+        guard let c = current, c.unsent, c.exercises.contains(where: { $0.sets.contains(where: \.done) }) else { return }
+        do {
+            try await save(c, status: c.finished ? "done" : "in progress")
+            setStatus("Synced to Wilo " + Self.time(Date()))
+        } catch {
+            setStatus("Not synced yet — kept on this phone", error: true)
+        }
+    }
+
+    /// Saves the whole log. If the server has a newer copy (someone saved since: the web, the coach), it refuses
+    /// (409 stale) and sends its copy: the phone's unsent edits go on top of it (rebase) and it's saved once more.
+    /// Returns what was saved, as the server now has it.
+    @discardableResult
+    private func save(_ c: Current, status: String, rating: String? = nil) async throws -> Current {
+        var c = c
+        let typed = c.exercises
+        for attempt in 0..<2 {
+            do {
+                let updated = try await session.api.save(.init(
+                    docId: c.docId, log: c.exercises, logBase: c.logBase, status: status,
+                    finishedAt: status == "done" ? (c.finishedAt ?? Date()) : nil, rating: rating,
+                    baseUpdatedAt: c.base))
+                c.sent = c.exercises
+                if let updated { c.base = updated }
+                break
+            } catch let f as WiloAPI.Failure where f.stale && attempt == 0 {
+                guard let w = f.staleWorkout else { throw f }
+                let server = make(w)
+                var next = server
+                next.exercises = rebase(local: c.exercises, sent: c.sent ?? server.exercises, server: server.exercises)
+                next.active = c.active
+                next.startedAt = server.startedAt ?? c.startedAt
+                next.finished = c.finished
+                next.finishedAt = c.finishedAt
+                c = next
+            }
+        }
+        if var now = current, now.docId == c.docId {
+            if now.exercises == typed { now.exercises = c.exercises; now.name = c.name; now.plan = c.plan
+                                        now.logBase = c.logBase; now.assignedFor = c.assignedFor }
+            now.sent = c.sent
+            now.base = c.base
+            // Only when something changed: every assignment redraws the whole workout (#314).
+            if now != current { current = now; writeDraft() }
+        }
+        return c
+    }
+
+    // MARK: Finish
+
+    struct Stats { var done: Int; var planned: Int; var volume: Double; var minutes: Int? }
+
+    var stats: Stats {
+        let exs = current?.exercises.filter { !$0.removed } ?? []
+        let sets = exs.flatMap(\.sets)
+        let volume = exs.filter { !$0.timed }.flatMap { $0.sets.filter(\.done) }
+            .reduce(0) { $0 + ($1.lbs.value ?? 0) * ($1.reps.value ?? 0) }
+        let minutes = current?.startedAt.map { Int(Date().timeIntervalSince($0) / 60) }
+        return Stats(done: sets.filter(\.done).count, planned: sets.count, volume: volume, minutes: minutes)
+    }
+
+    /// Done on the Finish card: status done, the time it finished, and the rating (bad, good or great), in one save.
+    /// On failure the draft keeps everything and Done can be tapped again.
+    func finish(rating: String?) async -> Bool {
+        RestAlert.cancel()
+        guard var c = current else { return false }
+        saveTask?.cancel()
+        c.finishedAt = c.finishedAt ?? Date()
+        setStatus("Saving…")
+        do {
+            c = try await save(c, status: "done", rating: rating)
+        } catch {
+            setStatus("Save failed (\(error.localizedDescription)) — tap Done to retry", error: true)
+            return false
+        }
+        c.finished = true
+        c.active = false
+        restUntil = nil   // the workout's over: no rest countdown under the end screen
+        current = c
+        writeDraft()
+        setStatus("Saved ✓ " + Self.time(Date()) + " · your coach will see it")
+        return true
+    }
+
+    /// Back to in progress, so Finish works again.
+    func reopen() async {
+        guard var c = current else { return }
+        do {
+            c.finished = false
+            c.finishedAt = nil
+            c = try await save(c, status: "in progress")
+            current = c
+            writeDraft()
+            setStatus("Reopened")
+        } catch {
+            setStatus("Couldn't reopen (\(error.localizedDescription))", error: true)
+        }
+    }
+
+    func signedOut() {
+        restUntil = nil
+        browsing = false
+        workouts = []
+        records = nil
+        recordsFor = nil
+        saveTask?.cancel()
+        // Nothing of this account stays on the phone for the next one: the workout, its draft, the lock card, the
+        // rest alert.
+        current = nil
+        writeDraft()
+        RestAlert.cancel()
+        loaded = false
+        fetched = false
+    }
+
+    // MARK: Draft and helpers
+
+    private func setStatus(_ text: String, error: Bool = false) {
+        status = text
+        statusIsError = error
+    }
+
+    private static var draftURL: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("workout-draft.json")
+    }
+
+    private func writeDraft() {
+        if let current, let data = try? JSONEncoder().encode(current) {
+            try? data.write(to: Self.draftURL, options: .atomic)
+        } else {
+            try? FileManager.default.removeItem(at: Self.draftURL)
+        }
+        if !browsing { LiveActivity.sync(current, restUntil: restUntil) }   // the lock screen follows every change (M2)
+    }
+
+    private static func readDraft() -> Current? {
+        #if DEBUG
+        // -demoReset: start the demo from the plan again, without what an earlier run logged.
+        if DemoServer.enabled && ProcessInfo.processInfo.arguments.contains("-demoReset") { return nil }
+        #endif
+        guard let data = try? Data(contentsOf: draftURL) else { return nil }
+        return try? JSONDecoder().decode(Current.self, from: data)
+    }
+
+    /// Today as YYYY-MM-DD on this phone, as assignedFor has it.
+    static func today() -> String {
+        let f = DateFormatter()
+        f.calendar = Calendar(identifier: .gregorian)
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: Date())
+    }
+
+    static func time(_ d: Date) -> String { d.formatted(date: .omitted, time: .shortened) }
+
+    static func date(_ iso: String?) -> Date? {
+        // The server's times may carry microseconds (Python's isoformat), which ISO8601DateFormatter doesn't read.
+        guard let iso else { return nil }
+        let plain = iso.replacingOccurrences(of: #"\.\d+"#, with: "", options: .regularExpression)
+        return ISO8601DateFormatter().date(from: plain)
+    }
+}
