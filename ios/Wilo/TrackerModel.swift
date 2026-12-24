@@ -7,8 +7,9 @@ import WiloCore
 @MainActor @Observable
 final class TrackerModel {
     /// What's on screen, and the draft on the phone (one JSON file, like the web's localStorage draft).
-    struct Current: Codable, Equatable {
+    struct Current: Codable, Equatable, Identifiable {
         var docId: String
+        var id: String { docId }
         var name: String
         var assignedFor: String?
         var exercises: [Exercise]
@@ -23,6 +24,11 @@ final class TrackerModel {
         /// opening Wilo just shows the day. Optional so drafts from before it still read.
         var active: Bool?
         var isActive: Bool { active == true && !finished }
+        /// The exercise you're at (exId): the last one you ticked, or the one a skip put in front. Decides the next set.
+        var at: String?
+        /// The last change made here, so a workout left open can be told from one still going past midnight.
+        var touched: Date?
+        var next: (exercise: Int, set: Int)? { nextSet(exercises, at: at) }
         /// The log as the server last had it (loaded or saved). The phone has unsent edits only when `exercises`
         /// differs from it; otherwise the server's copy wins, so what you log on the web shows here too. Kept in the
         /// draft, so a relaunch still knows. nil in drafts from before it: treated as nothing unsent.
@@ -31,6 +37,7 @@ final class TrackerModel {
         /// based on an older copy (409 stale) instead of overwriting someone else's edits.
         var base: String?
         var unsent: Bool { sent != nil && exercises != sent }
+        var anyDone: Bool { exercises.contains { $0.sets.contains(where: \.done) } }
     }
 
     private(set) var current: Current? { didSet { if current != oldValue { updatePRs() } } }
@@ -78,7 +85,31 @@ final class TrackerModel {
         if !browsing { LiveActivity.sync(current, restUntil: restUntil) }
         RestAlert.schedule(until: restUntil, next: current)
     }
-    /// The rest between sets, in seconds; 0 is off. Kept on the phone. The web's steps: off, 1:00, 1:30, 2:00, 3:00.
+    /// The rest you chose for an exercise (restKey: seconds), shown and changed by its name. Kept on the phone.
+    private var restChosen = UserDefaults.standard.dictionary(forKey: "restByExercise") as? [String: Int] ?? [:] {
+        didSet { UserDefaults.standard.set(restChosen, forKey: "restByExercise") }
+    }
+    static let restChoices = [0, 30, 45, 60, 90, 120, 150, 180, 240, 300]
+    /// The exercise being rested after, and since when, so changing its rest changes the countdown too.
+    private var restingAfter: (exId: String, since: Date)?
+
+    func rest(for x: Exercise) -> Int {
+        let plan = workouts.first { $0.docId == current?.docId }?.exercises.first { $0.exId == x.exId }
+        return WiloCore.restSeconds(x.name, chosen: restChosen, coach: plan?.rest_seconds, standard: restSeconds)
+    }
+
+    func setRest(_ x: Exercise, _ seconds: Int) {
+        restChosen[restKey(x.name)] = seconds
+        guard !browsing, restUntil != nil, let r = restingAfter, r.exId == x.exId else { return }
+        let pr = LiveActivity.justPR
+        restUntil = WiloCore.restEnd(from: r.since, seconds: seconds)
+        LiveActivity.justPR = pr
+        LiveActivity.sync(current, restUntil: restUntil)
+        RestAlert.schedule(until: restUntil, next: current)
+    }
+
+    /// The rest for exercises with none of their own, in seconds; 0 is off. Kept on the phone. The web's steps: off,
+    /// 1:00, 1:30, 2:00, 3:00.
     var restSeconds: Int = UserDefaults.standard.object(forKey: "restSeconds") as? Int ?? 90 {
         didSet { UserDefaults.standard.set(restSeconds, forKey: "restSeconds") }
     }
@@ -163,6 +194,8 @@ final class TrackerModel {
     init(session: Session) {
         self.session = session
         current = Self.readDraft()
+        // Yesterday's workout, done or never started, isn't today's: don't show it while the workouts load.
+        if let c = current, !c.unsent, Self.isEarlier(c), c.finished || !(c.isActive || c.anyDone) { load(nil) }
         LiveActivity.sync(current)   // bring the lock screen card back after a restart or an update
     }
 
@@ -183,6 +216,64 @@ final class TrackerModel {
     func go(_ delta: Int) async {
         guard let w = neighbour(delta) else { return }
         await open(w)
+    }
+
+    // MARK: Reschedule
+
+    /// The workout being moved: the live update of its new day can land before the answer, and must not take it off
+    /// the screen first.
+    private var moving: String?
+
+    /// Only a planned workout with nothing ticked, here or on the server: logged sets belong to the day they were done.
+    /// Start tapped by mistake is fine: moving it takes that back.
+    var canReschedule: Bool {
+        guard let c = current, !c.finished, !c.exercises.contains(where: { $0.sets.contains(where: \.done) }) else { return false }
+        return workouts.contains { $0.docId == c.docId && $0.status == "planned" }
+    }
+
+    /// Moves a planned workout to another day; it stays on screen, now on that day. Returns what went wrong, or nil. On
+    /// failure nothing here changes.
+    func reschedule(_ docId: String, to day: String) async -> String? {
+        moving = docId
+        defer { moving = nil }
+        do {
+            try await session.api.move(docId: docId, to: day)
+        } catch let f as WiloAPI.Failure {
+            if f.signIn { return "It wasn't moved: you've been signed out. Sign in again." }
+            guard f.status == 409 || f.message == "not found" else { return "It wasn't moved: Wilo had a problem. Try again in a bit." }
+            Task { await refresh() }   // it changed somewhere else: show how it is now
+            return f.status == 409 ? "It wasn't moved: it's already been started or finished." : "It wasn't moved: this workout was deleted."
+        } catch {
+            return "Couldn't reach Wilo, so the move isn't confirmed. Check your connection and try again."
+        }
+        if let i = workouts.firstIndex(where: { $0.docId == docId }) { workouts[i].assignedFor = day }
+        guard var c = current, c.docId == docId else { return nil }
+        c.assignedFor = day
+        if !c.exercises.contains(where: { $0.sets.contains(where: \.done) }) {
+            c.active = false
+            c.startedAt = nil
+            restUntil = nil
+            LiveActivity.end(docId)
+            browsing = todaysWorkout(workouts, today: Self.today())?.docId != docId
+        }
+        current = c
+        writeDraft()
+        setStatus("Moved to " + dayLabel(day, today: Self.today()))
+        return nil
+    }
+
+    /// The workout Siri talks about: the one on screen, unless that's one for a later day; then today's, if any.
+    /// Reads the workouts first when the app was just woken for Siri. False when they couldn't be read.
+    func todays() async -> (known: Bool, workout: Current?) {
+        guard let c = current, isAhead(c) else { return (true, current) }
+        if !fetched { await refresh() }
+        guard fetched else { return (false, nil) }
+        if let c = current, !isAhead(c) { return (true, c) }
+        return (true, todaysWorkout(workouts, today: Self.today()).map(make))
+    }
+
+    private func isAhead(_ c: Current) -> Bool {
+        !c.isActive && WiloCore.isAhead(day: c.assignedFor, today: Self.today(), exercises: c.exercises)
     }
 
     /// Back to today's workout (or today's empty day).
@@ -264,7 +355,7 @@ final class TrackerModel {
 
     func apply(_ workouts: [Workout]) {
         self.workouts = workouts
-        defer { loadRecords() }   // the workout from the draft, on the first fetch
+        defer { loadRecords(); closeLeftOpen() }   // records: the workout from the draft, on the first fetch
         let today = todaysWorkout(workouts, today: Self.today())
         guard var c = current else {
             load(today)
@@ -277,10 +368,28 @@ final class TrackerModel {
             if !c.exercises.contains(where: { $0.sets.contains(where: \.done) }) || today != nil { load(today) }
             return
         }
-        let anyDone = c.exercises.contains { $0.sets.contains(where: \.done) }
-        let earlier = (c.assignedFor ?? "").prefix(10) < Self.today()
-        // A new day, or this one is finished and today has another: open today's.
-        if !browsing, let today, today.docId != c.docId, c.finished || (earlier && !anyDone) || w.status == "done" {
+        // This one is finished and today has another: open today's.
+        if !browsing, let today, today.docId != c.docId, c.finished || w.status == "done" {
+            load(today)
+            return
+        }
+        // A new day opens on today, with a workout or not: an earlier day's goes, unless you're still at it (training
+        // past midnight). ‹ › still finds it.
+        if !browsing, Self.isEarlier(c) {
+            let over = leftOpen(day: c.assignedFor, today: Self.today(), lastLogged: lastLogged(c, w))
+            if c.finished || w.status == "done" || (over && !c.anyDone) || !(c.isActive || c.anyDone) {
+                if c.unsent && c.anyDone { Task { try? await save(c, status: "done") } }   // a note typed after Finish
+                restUntil = nil
+                load(today)
+                return
+            }
+            if over { closeOnScreen(c, last: lastLogged(c, w)) ; return }
+        }
+        // It's for a later day now (you, the coach or the web moved it) and nothing is ticked: today's screen lets it go,
+        // Start tapped or not. ‹ › still finds it.
+        if !browsing, moving != c.docId, w.status == "planned",
+           WiloCore.isAhead(day: w.assignedFor, today: Self.today(), exercises: c.exercises) {
+            restUntil = nil
             load(today)
             return
         }
@@ -288,6 +397,7 @@ final class TrackerModel {
         if !c.unsent {
             var fresh = make(w)
             fresh.active = fresh.finished ? false : c.active
+            fresh.at = c.at
             fresh.startedAt = fresh.startedAt ?? c.startedAt
             if fresh != c {
                 let lit = changedCards(old: c.exercises, new: fresh.exercises)
@@ -300,10 +410,11 @@ final class TrackerModel {
             c.finishedAt = c.finishedAt ?? Self.date(w.finishedAt) ?? Date()
         }
         if let name = w.name, !name.isEmpty { c.name = name }
+        c.assignedFor = w.assignedFor ?? c.assignedFor   // moved to another day somewhere else
         // The coach changed the plan since this log last saw it: merge it into what you've logged (#68, #145).
         if !c.finished && w.planVersion > c.logBase {
             let before = c.exercises
-            c.exercises = mergePlan(c.exercises, plan: w.exercises, prevPlan: c.plan)
+            c.exercises = mergeInYourOrder(before, plan: w.exercises, prevPlan: c.plan)
             c.logBase = w.planVersion
             c.plan = w.exercises
             current = c
@@ -314,6 +425,75 @@ final class TrackerModel {
         }
         c.plan = w.exercises
         if c != current { current = c; writeDraft() } else if !browsing { LiveActivity.sync(c, restUntil: restUntil) }
+    }
+
+    // MARK: A new day
+
+    private static func isEarlier(_ c: Current) -> Bool {
+        guard let day = c.assignedFor, day.count >= 10 else { return false }
+        return day.prefix(10) < today()
+    }
+
+    /// When a set was last logged, here or anywhere else.
+    private func lastLogged(_ c: Current, _ w: Workout) -> Date? {
+        [c.touched, c.startedAt, Self.date(w.updatedAt)].compactMap { $0 }.max()
+    }
+
+    /// Being closed right now, so a second refresh doesn't close them again.
+    private var closing: Set<String> = []
+
+    /// The workout on screen was left open on an earlier day: done, with the sets you ticked, at the time of the last
+    /// one. It stays on screen if that can't be saved; the next refresh tries again.
+    private func closeOnScreen(_ c: Current, last: Date?) {
+        guard closing.insert(c.docId).inserted else { return }
+        saveTask?.cancel()
+        Task {
+            defer { closing.remove(c.docId) }
+            var c = c
+            c.finishedAt = c.finishedAt ?? last
+            guard (try? await save(c, status: "done")) != nil else { return }
+            closed(c.docId, as: "done")
+            guard current?.docId == c.docId, !browsing else { return }
+            restUntil = nil
+            load(todaysWorkout(workouts, today: Self.today()))
+        }
+    }
+
+    /// Others left open on earlier days (logged on the web, or before this app closed them): done if a set was ticked,
+    /// else planned again, as one you didn't get to. A copy someone changed meanwhile is refused (409) and left alone.
+    private func closeLeftOpen() {
+        for w in workouts where w.status == "in progress" && w.docId != current?.docId
+            && leftOpen(day: w.assignedFor, today: Self.today(), lastLogged: Self.date(w.updatedAt) ?? Self.date(w.startedAt)) {
+            let c = make(w), status = c.anyDone ? "done" : "planned"
+            if !c.anyDone && w.exercises.isEmpty { continue }   // no plan to go back to
+            guard closing.insert(w.docId).inserted else { continue }
+            Task {
+                defer { closing.remove(w.docId) }
+                let saved: Void? = try? await {
+                    _ = try await session.api.save(.init(
+                        docId: w.docId, log: c.exercises, logBase: c.logBase, status: status,
+                        finishedAt: status == "done" ? (Self.date(w.updatedAt) ?? Date()) : nil, baseUpdatedAt: w.updatedAt))
+                }()
+                if saved != nil { closed(w.docId, as: status) }
+            }
+        }
+    }
+
+    private func closed(_ docId: String, as status: String) {
+        if let i = workouts.firstIndex(where: { $0.docId == docId }) { workouts[i].status = status }
+    }
+
+    /// On a day with no workout: the one you missed this week and the next one planned, to do today instead.
+    var offers: [Workout] {
+        guard current == nil else { return [] }
+        return [missed(workouts, today: Self.today()), nextPlanned(workouts, today: Self.today())].compactMap { $0 }
+    }
+
+    /// Moves one to today and opens it.
+    func doToday(_ w: Workout) async {
+        if let error = await reschedule(w.docId, to: Self.today()) { return setStatus(error, error: true) }
+        await goToday()
+        setStatus("Moved to today")
     }
 
     private func load(_ w: Workout?) {
@@ -329,7 +509,7 @@ final class TrackerModel {
         var ex = exercises(of: w)
         var logBase = w.log.isEmpty ? w.planVersion : (w.logBase ?? 0)
         if !w.log.isEmpty && w.status != "done" && w.planVersion > logBase {
-            ex = mergePlan(ex, plan: w.exercises)
+            ex = mergeInYourOrder(ex, plan: w.exercises)
             logBase = w.planVersion
         }
         return Current(docId: w.docId, name: w.name ?? "Workout", assignedFor: w.assignedFor, exercises: ex,
@@ -349,14 +529,18 @@ final class TrackerModel {
     }
 
     func toggle(_ e: Int, _ s: Int) {
-        guard let was = current?.exercises[e].sets[s].done else { return }
+        guard let x = current?.exercises[e] else { return }
+        let was = x.sets[s].done, id = x.exId, rest = rest(for: x)
         if !was && !browsing { start() }   // checking a set starts the workout too
         // Rest after a set you check, unless it was the last one; unchecking stops it.
-        restUntil = was ? nil : (restSeconds > 0 ? Date().addingTimeInterval(TimeInterval(restSeconds)) : nil)
+        restingAfter = was ? nil : (id, Date())
+        restUntil = was || rest == 0 ? nil : Date().addingTimeInterval(TimeInterval(rest))
         LiveActivity.justPR = ""
         edit { c in
             c.exercises[e].sets[s].done.toggle()
             if c.exercises[e].sets[s].done && c.startedAt == nil { c.startedAt = Date() }
+            // What's next follows what you tick, wherever it is in the list. A mistaken tick undone doesn't count.
+            c.at = c.exercises[e].sets.contains(where: \.done) ? id : nil
         }
         // A tap you can feel (#305): light for a set, firmer for an exercise's last one; a PR's buzz beats both.
         // Unticking: nothing.
@@ -364,7 +548,12 @@ final class TrackerModel {
             UIImpactFeedbackGenerator(style: x.sets.allSatisfy(\.done) ? .medium : .light).impactOccurred()
         }
         if !browsing { LiveActivity.sync(current, restUntil: restUntil) }
-        if nextSet(current?.exercises ?? []) == nil { restUntil = nil; LiveActivity.sync(current) }
+        nextChanged()
+    }
+
+    /// What's next may have changed: the rest alert names it, and with nothing left there's no rest.
+    private func nextChanged() {
+        if current?.next == nil { restUntil = nil; LiveActivity.sync(current) }
         RestAlert.schedule(until: restUntil, next: current)
     }
 
@@ -398,6 +587,59 @@ final class TrackerModel {
     func setNote(_ e: Int, _ v: String) { edit { $0.exercises[e].note = v } }
     func setCustom(_ e: Int, _ s: Int, _ v: String) { edit { $0.exercises[e].sets[s].custom = v.isEmpty ? nil : v } }
 
+    /// + Add Exercise: at the end; checking its first set moves it up, like any other.
+    func addExercise(_ x: Exercise) { edit { $0.exercises.append(x) } }
+
+    // MARK: The menu on each exercise
+
+    private func isNext(_ c: Current, _ e: Int) -> Bool { c.next?.exercise == e }
+
+    func canSkip(_ e: Int) -> Bool { current.map { $0.exercises.indices.contains(e) && skipPast($0.exercises, e) != nil } ?? false }
+
+    /// Skip: under the next exercise with sets left. If it was up, that one is now.
+    func skip(_ exId: String) {
+        edit { c in
+            guard let e = c.exercises.firstIndex(where: { $0.exId == exId }), let to = skipPast(c.exercises, e) else { return }
+            if isNext(c, e) { c.at = c.exercises[to].exId }
+            c.exercises.insert(c.exercises.remove(at: e), at: to)
+        }
+        nextChanged()
+    }
+
+    /// Marked, not dropped, so a coach change or a newer copy from the server can't bring it back.
+    func delete(_ exId: String) {
+        edit { c in
+            guard let e = c.exercises.firstIndex(where: { $0.exId == exId }) else { return }
+            c.exercises[e].removed = true
+        }
+        nextChanged()
+    }
+
+    /// Another exercise in its place. Sets you'd done of the old one stay, above it.
+    func replace(_ exId: String, with x: Exercise) {
+        edit { c in
+            guard let e = c.exercises.firstIndex(where: { $0.exId == exId }) else { return }
+            if isNext(c, e) { c.at = x.exId }
+            let did = c.exercises[e].sets.filter(\.done)
+            if did.isEmpty { c.exercises[e].removed = true } else { c.exercises[e].sets = did }
+            c.exercises.insert(x, at: e + 1)
+        }
+        nextChanged()
+    }
+
+    /// Your order, from the Reorder screen. Next is the one you're in the middle of, else the first with sets left.
+    func reorder(_ ids: [String]) {
+        edit { c in
+            let was = c.exercises.map(\.exId)
+            c.exercises = ordered(c.exercises, like: ids)
+            guard c.exercises.map(\.exId) != was else { return }
+            let here = c.exercises.first { $0.exId == c.at && !$0.removed }
+            if let here, here.sets.contains(where: \.done), here.sets.contains(where: { !$0.done }) { return }
+            c.at = firstOpen(c.exercises)
+        }
+        nextChanged()
+    }
+
     /// + Add Set: a copy of the last set, not done.
     func addSet(_ e: Int) {
         edit { c in
@@ -411,6 +653,7 @@ final class TrackerModel {
         guard var c = current else { return }
         change(&c)
         guard c != current else { return }
+        c.touched = Date()
         current = c
         changed()
     }
@@ -457,7 +700,13 @@ final class TrackerModel {
                 guard let w = f.staleWorkout else { throw f }
                 let server = make(w)
                 var next = server
-                next.exercises = rebase(local: c.exercises, sent: c.sent ?? server.exercises, server: server.exercises)
+                let sent = c.sent ?? server.exercises
+                next.exercises = rebase(local: c.exercises, sent: sent, server: server.exercises)
+                // You moved some since the last save: your order.
+                if c.exercises.map(\.exId) != sent.map(\.exId) {
+                    next.exercises = ordered(next.exercises, like: c.exercises.map(\.exId))
+                }
+                next.at = c.at
                 next.active = c.active
                 next.startedAt = server.startedAt ?? c.startedAt
                 next.finished = c.finished

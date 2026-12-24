@@ -8,6 +8,9 @@ struct WorkoutView: View {
     @Environment(TrackerModel.self) private var tracker
     @Environment(ChatModel.self) private var chat
     @State private var finishing = false
+    @State private var adding = false
+    /// The exercise you just added, to scroll to it.
+    @State private var added: String?
     @State private var chatting = false
     @State private var chatSize: PresentationDetent = .medium
     @State private var confirmReopen = false
@@ -18,6 +21,12 @@ struct WorkoutView: View {
     /// Bumped to scroll the workout to the set you're on: opening the app (or its lock screen card), a new workout,
     /// the chat opening over the bottom half.
     @State private var jump = 0
+    /// From an exercise's menu: the one to replace from the list, the one to delete (asked when it has sets done).
+    @State private var replacing: Exercise?
+    @State private var deleting: Exercise?
+    @State private var reordering = false
+    /// The workout to move to another day, from Reschedule by its name.
+    @State private var rescheduling: TrackerModel.Current?
 
     var body: some View {
         NavigationStack {
@@ -56,7 +65,8 @@ struct WorkoutView: View {
         .onChange(of: phase) { _, now in if now == .active { jump += 1 } }
         // Chat-first (#222): a day with nothing on it opens with Wilo's chat, full, Wilo speaking first.
         .onChange(of: tracker.loaded) { _, loaded in
-            if loaded && tracker.current == nil && chat.waitlist == nil && !chatting {
+            // Not over a workout you could do today instead.
+            if loaded && tracker.current == nil && tracker.offers.isEmpty && chat.waitlist == nil && !chatting {
                 chat.refreshDay()
                 chat.greeting = chat.log.messages.isEmpty
                 openChat(.tall)
@@ -66,6 +76,33 @@ struct WorkoutView: View {
         .onChange(of: tracker.current?.docId) { old, new in
             if chatting && old == nil && new != nil { chatSize = .medium }
             jump += 1
+        }
+        .sheet(isPresented: $adding) {
+            AddExerciseSheet { tracker.addExercise($0); added = $0.exId }
+                .presentationDetents([.large])
+                .presentationBackground(Theme.stone)
+        }
+        .sheet(item: $replacing) { old in
+            AddExerciseSheet(title: "Replace \(old.name)") { tracker.replace(old.exId, with: $0); added = $0.exId }
+                .presentationDetents([.large])
+                .presentationBackground(Theme.stone)
+        }
+        .sheet(isPresented: $reordering) {
+            ReorderSheet(exercises: (tracker.current?.exercises ?? []).filter { !$0.removed }) { tracker.reorder($0) }
+                .presentationDetents([.large])
+                .presentationBackground(Theme.stone)
+        }
+        .sheet(item: $rescheduling) { w in
+            RescheduleSheet(docId: w.docId, name: w.name, day: tracker.dayShown)
+                .presentationDetents([.large])
+                .presentationBackground(Theme.stone)
+        }
+        .alert("Delete \(deleting?.name ?? "")?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+               presenting: deleting) { x in
+            Button("Delete", role: .destructive) { tracker.delete(x.exId) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("The sets you've done go with it.")
         }
         .sheet(isPresented: $finishing) { FinishSheet().presentationDetents([.medium, .large]).presentationBackground(Theme.stone) }
         // App Store 5.1.1(v): the account and everything in it can be deleted from the app.
@@ -94,7 +131,7 @@ struct WorkoutView: View {
 
     @ViewBuilder private var content: some View {
         if let c = tracker.current {
-            let next = nextSet(c.exercises)
+            let next = c.next
             ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
@@ -103,10 +140,25 @@ struct WorkoutView: View {
                     // can't leave the lazy list holding a card under another one's place (#316).
                     ForEach(Shown.rows(c.exercises)) { r in
                         ExerciseSection(exercise: r.exercise, index: r.index,
-                                        next: next?.exercise == r.index ? next?.set : nil, typing: $typing)
+                                        next: next?.exercise == r.index ? next?.set : nil, typing: $typing,
+                                        menu: c.finished || tracker.browsing ? nil : { menu($0, r.exercise) })
+                    }
+                    if !c.finished && !tracker.browsing {
+                        Button { typing = false; chatting = false; adding = true } label: {
+                            Text("+ Add Exercise")
+                                .font(.system(size: 16, weight: .medium))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 13)
+                                .overlay(RoundedRectangle(cornerRadius: 10).stroke(Theme.moss.opacity(0.6)))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Theme.moss)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 14)
                     }
                     if c.isActive {
-                        Button { typing = false; finishing = true } label: {
+                        Button { typing = false; chatting = false; finishing = true } label: {
                             Text("Finish")
                                 .font(.system(size: 18, weight: .medium))
                                 .frame(maxWidth: .infinity)
@@ -124,6 +176,14 @@ struct WorkoutView: View {
             .scrollDismissesKeyboard(.interactively)
             .background(Theme.stone)
             .onAppear { goToNext(proxy, c, animated: false) }
+            .onChange(of: added) { _, id in
+                guard let id else { return }
+                added = nil
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(350))   // the sheet is on its way down
+                    withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(id, anchor: .center) }
+                }
+            }
             .onChange(of: jump) { goToNext(proxy, c, animated: true) }
             // Show, don't tell (#305): bring the card the chat just changed into the half the chat leaves.
             .onChange(of: tracker.flashed) { _, lit in
@@ -135,13 +195,9 @@ struct WorkoutView: View {
             }
             }
         } else if tracker.loaded {
-            ContentUnavailableView {
-                Label("No workout today", systemImage: "figure.walk")
-            } description: {
-                Text("Ask Wilo to plan one.")
-            } actions: {
-                Button("Ask Wilo") { chat.greeting = chat.log.messages.isEmpty; openChat(.tall) }
-                    .buttonStyle(.borderedProminent).tint(Theme.moss)
+            ScrollView {
+                EmptyDay { chat.greeting = chat.log.messages.isEmpty; openChat(.tall) }
+                    .containerRelativeFrame(.vertical)
             }
         } else {
             VStack(spacing: 12) {
@@ -173,7 +229,7 @@ struct WorkoutView: View {
             Toggle("Local server (localhost:8000)", isOn: Binding(get: { session.useLocalServer },
                                                                   set: { session.useLocalServer = $0 }))
             #endif
-            Button("Rest timer: \(restLabel)", systemImage: "timer") {
+            Button("Usual rest: \(restLabel)", systemImage: "timer") {
                 let steps = TrackerModel.restSteps
                 tracker.restSeconds = steps[((steps.firstIndex(of: tracker.restSeconds) ?? 0) + 1) % steps.count]
             }
@@ -227,6 +283,21 @@ struct WorkoutView: View {
         .background(Theme.stone)
     }
 
+    private func menu(_ action: ExerciseAction, _ x: Exercise) {
+        typing = false
+        switch action {
+        case .skip: tracker.skip(x.exId)
+        case .reorder: chatting = false; reordering = true   // iOS shows one sheet at a time: the chat closes first
+        case .delete: if x.sets.contains(where: \.done) { deleting = x } else { tracker.delete(x.exId) }
+        case .replace:
+            // Wilo asks what to put there, with a few options on buttons (coach.md). It can only change the plan's
+            // exercises, so one you added is replaced from the list; so is any while the chat isn't open to you.
+            if x.exId.hasPrefix("u-") || chat.waitlist != nil { chatting = false; replacing = x; return }
+            openChat(.medium)
+            Task { await chat.send("Replace \(x.name). What are my options?") }
+        }
+    }
+
     private func openChat(_ size: PresentationDetent) {
         typing = false
         chat.refreshDay()
@@ -237,7 +308,7 @@ struct WorkoutView: View {
 
     /// Scroll so the exercise with the next set to do sits at the top. Not on a finished workout or another day.
     private func goToNext(_ proxy: ScrollViewProxy, _ c: TrackerModel.Current, animated: Bool) {
-        guard !c.finished, !tracker.browsing, let n = nextSet(c.exercises), n.exercise > 0 else { return }
+        guard !c.finished, !tracker.browsing, let n = c.next, n.exercise > 0 else { return }
         let id = c.exercises[n.exercise].exId
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(150))  // after the list lays out
@@ -282,8 +353,22 @@ struct WorkoutView: View {
     /// The workout's name, big, with the save status under it (the web's header).
     private func titleBlock(_ c: TrackerModel.Current) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(c.name.isEmpty ? "Workout" : c.name)
-                .font(.system(size: 28, weight: .bold))
+            HStack(alignment: .firstTextBaseline) {
+                Text(c.name.isEmpty ? "Workout" : c.name)
+                    .font(.system(size: 28, weight: .bold))
+                Spacer()
+                if tracker.canReschedule {
+                    Button { typing = false; chatting = false; rescheduling = c } label: {
+                        Label("Reschedule", systemImage: "calendar")
+                            .font(.system(size: 14, weight: .medium))
+                            .fixedSize()
+                            .padding(.vertical, 8)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Theme.moss)
+                }
+            }
             if !tracker.status.isEmpty {
                 Text(tracker.status)
                     .font(.system(size: 12))
@@ -381,6 +466,50 @@ private struct Shown: Identifiable {
     }
 }
 
+/// Today with no workout: the one you missed and the next one, to do today instead, or ask Wilo for one.
+private struct EmptyDay: View {
+    @Environment(TrackerModel.self) private var tracker
+    @State private var moving: String?
+    let ask: () -> Void
+
+    var body: some View {
+        let today = TrackerModel.today()
+        VStack(spacing: 14) {
+            Image(systemName: "figure.walk").font(.system(size: 44)).foregroundStyle(Theme.bark)
+            // Never reached Wilo yet: don't claim there's nothing.
+            Text(tracker.fetched ? "Nothing planned today" : "Can't reach Wilo").font(.system(size: 22, weight: .semibold))
+            ForEach(tracker.offers) { w in
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(w.name ?? "Workout").font(.system(size: 17, weight: .semibold)).foregroundStyle(Theme.moss)
+                        Text((dayKey(w) < today ? "Missed " : "Next: ") + dayLabel(dayKey(w), today: today))
+                            .font(.system(size: 13)).foregroundStyle(Theme.bark)
+                    }
+                    Spacer(minLength: 8)
+                    Button {
+                        moving = w.docId
+                        Task { await tracker.doToday(w); moving = nil }
+                    } label: {
+                        Text("Do it today").opacity(moving == w.docId ? 0 : 1)
+                            .overlay { if moving == w.docId { ProgressView() } }
+                    }
+                    .buttonStyle(.borderedProminent).tint(Theme.moss)
+                    .disabled(moving != nil)
+                    .accessibilityLabel("Do \(w.name ?? "Workout") today")
+                }
+                .padding(14)
+                .background(Theme.field, in: RoundedRectangle(cornerRadius: 14))
+            }
+            Button("Ask Wilo to plan one", action: ask)
+                .buttonStyle(.bordered).tint(Theme.moss)
+                .padding(.top, 4)
+        }
+        .padding(.horizontal, 20)
+    }
+}
+
+private enum ExerciseAction { case skip, replace, reorder, delete }
+
 /// One exercise, laid out like the web tracker (fe/index.html): name, note, coach cue, then a compact set table.
 /// Flat on the page with a hairline under it; the note and cue take no room when there's none.
 private struct ExerciseSection: View {
@@ -390,15 +519,60 @@ private struct ExerciseSection: View {
     /// The set to do next, when it's in this exercise.
     let next: Int?
     var typing: FocusState<Bool>.Binding
+    /// Nil on a finished workout or another day: no menu.
+    let menu: ((ExerciseAction) -> Void)?
 
     private var custom: String? { exercise.custom_name.flatMap { $0.isEmpty ? nil : $0 } }
 
+    /// The rest after each set of this exercise: always in sight, one tap to change, remembered for next time.
+    private var restMenu: some View {
+        let rest = tracker.rest(for: exercise)
+        let label = { (s: Int) in s == 0 ? "No rest" : RestBar.clock(s) }
+        return Menu {
+            Picker("Rest after each set", selection: Binding(get: { rest }, set: { tracker.setRest(exercise, $0) })) {
+                // The coach can plan one that isn't in the list, such as 1:15.
+                ForEach(Set(TrackerModel.restChoices + [rest]).sorted(), id: \.self) { Text(label($0)).tag($0) }
+            }
+        } label: {
+            Label(label(rest), systemImage: "timer")
+                .labelStyle(.titleAndIcon)
+                .font(.system(size: 14, weight: .medium).monospacedDigit())
+                .foregroundStyle(rest == 0 ? Theme.bark : Theme.moss)
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(Theme.field, in: Capsule())
+                .fixedSize()
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("\(exercise.name) rest, \(rest == 0 ? "none" : RestBar.clock(rest))")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(exercise.name)
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(Theme.moss)
-                .padding(.bottom, 4)
+            HStack {
+                Text(exercise.name)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(Theme.moss)
+                Spacer()
+                if let menu {
+                    restMenu
+                    Menu {
+                        Button("Skip for now", systemImage: "arrow.turn.right.down") { menu(.skip) }
+                            .disabled(!tracker.canSkip(index))
+                        Button("Replace", systemImage: "arrow.triangle.2.circlepath") { menu(.replace) }
+                        Button("Reorder", systemImage: "arrow.up.arrow.down") { menu(.reorder) }
+                        Button("Delete", systemImage: "trash", role: .destructive) { menu(.delete) }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(Theme.bark)
+                            .frame(width: 40, height: 30)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("\(exercise.name) options")
+                }
+            }
+            .padding(.bottom, 4)
             // Your note, typed while you train (the web's "Add note"); one quiet line when empty.
             TextField("Add note", text: Binding(get: { exercise.note }, set: { tracker.setNote(index, $0) }), axis: .vertical)
                 .font(.system(size: 15))

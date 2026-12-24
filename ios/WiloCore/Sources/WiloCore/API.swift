@@ -125,6 +125,13 @@ public struct WiloAPI: Sendable {
         return (try? JSONDecoder().decode(Out.self, from: data))?.updatedAt
     }
 
+    /// Moves a planned workout to another day, YYYY-MM-DD (POST /tracker/move). The server refuses one that's started
+    /// or done (409) or isn't the user's (404).
+    public func move(docId: String, to day: String) async throws {
+        _ = try await send(try await request("tracker/move", method: "POST",
+                                             body: try JSONEncoder().encode(["docId": docId, "day": day])))
+    }
+
     #if canImport(Darwin)
     /// Live updates (GET /tracker/events): yields each time the user's workouts change (the web, the coach, anyone),
     /// and once on connecting. Ends when the connection drops; the caller reconnects (the web waits 3 s).

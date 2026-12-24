@@ -8,6 +8,9 @@ Whose data: the uid in the token, never the request. Open to every signed-in acc
                                     →  {"ok": true, "updatedAt"}; 404 for a doc id the user doesn't have, unless it has a log
                                        (a workout logged with no plan: made then); 409 {"error": "stale", "workout"}
                                        when it changed after baseUpdatedAt (#302). wilo/data.py save_log
+    POST /tracker/move                 {docId, day: YYYY-MM-DD} -> {"ok": true, "assignedFor"}: a planned workout to another
+                                       day; 404 not theirs, 409 {"error": "not planned", "status"} once started or
+                                       done. wilo/data.py move
     GET  /tracker/records?exclude=id   {"exercises": {record_key: [{lbs, reps}]}}: what the Finish card's PRs
                                        compare against, without the workout on screen
     POST /account/delete               {"ok": true}: deletes the account and all its data (App Store), the owner's
@@ -116,6 +119,17 @@ def add_tracker_routes(s):
         if out['ok']:
             return JSONResponse(out, headers=headers)
         code = {'not found': 404, 'stale': 409}.get(out['error'], 400)
+        return JSONResponse(out, status_code=code, headers=headers)
+
+    @route('/tracker/move', 'POST')
+    async def move(request, uid, headers):
+        try:
+            body = await request.json()
+            assert isinstance(body, dict) and isinstance(body.get('docId'), str)
+        except Exception:
+            return JSONResponse({'error': 'send {"docId", "day": "YYYY-MM-DD"}'}, status_code=400, headers=headers)
+        out = await in_thread(wilo_data.move, uid, body['docId'], body.get('day'))
+        code = 200 if out['ok'] else {'not found': 404, 'not planned': 409}.get(out['error'], 400)
         return JSONResponse(out, status_code=code, headers=headers)
 
     @route('/account/delete', 'POST')

@@ -8,6 +8,7 @@ import json
 import os
 import threading
 import time
+from datetime import timedelta
 
 import firebase_admin.auth
 import psycopg
@@ -78,7 +79,8 @@ def tick(log, ex=0, i=0, **values):
 
 class TrackerApiTest(ServerTestCase):
     def test_everything_needs_sign_in(self):
-        for method, path in (('get', '/tracker/workouts'), ('post', '/tracker/save'), ('get', '/tracker/records'),
+        for method, path in (('get', '/tracker/workouts'), ('post', '/tracker/save'), ('post', '/tracker/move'),
+                             ('get', '/tracker/records'),
                              ('get', '/tracker/events')):
             with self.subTest(path=path):
                 r = getattr(self.http, method)(path, headers={'Authorization': 'Bearer forged', 'Origin': TRACKER})
@@ -110,6 +112,49 @@ class TrackerApiTest(ServerTestCase):
         self.save({'docId': doc_id, 'status': 'in progress'})
         self.assertEqual(self.workouts()[doc_id]['finishedAt'], '2026-10-08T15:00:00.000Z')
         self.assertEqual(self.save({'docId': doc_id, 'status': 'finished'}).status_code, 400)
+
+    def move(self, doc_id, day, token='my-token'):
+        return self.http.post('/tracker/move', json={'docId': doc_id, 'day': day}, headers=self.h(token))
+
+    def test_move_a_planned_workout(self):
+        doc_id = self.plan()
+        before = self.workouts()[doc_id]
+        r = self.move(doc_id, '2026-10-20')
+        self.assertEqual((r.status_code, r.json()), (200, {'ok': True, 'assignedFor': '2026-10-20'}))
+        self.assertEqual(self.workouts()[doc_id], {**before, 'assignedFor': '2026-10-20'})  # only its day changed
+        self.assertEqual(self.move(doc_id, '2026-10-20').status_code, 200)  # again: nothing to do
+        self.assertEqual(self.conn.execute("SELECT by, source, new FROM training.edits WHERE field = 'date'").fetchall(),
+                         [('user', 'tracker', '2026-10-20')])
+        # The coach reads the new day.
+        self.assertIn('2026-10-20', wilo_data.summary(self.conn, UID, '2026-10-08'))
+        self.assertIn('next planned: 2026-10-20', wilo_data.current(self.conn, UID, before['assignedFor']))
+
+    def test_move_refuses_what_is_not_the_users_or_not_planned(self):
+        doc_id = self.plan()
+        before = self.workouts()[doc_id]
+        self.assertEqual(self.move(doc_id, '2026-10-20', 'other-token').status_code, 404)
+        self.assertEqual(self.move(doc_id, '2026-10-20', 'forged').status_code, 401)
+        self.assertEqual(self.move('no-such', '2026-10-20').status_code, 404)
+        for day in (None, '', '2026-02-30', 'tomorrow', '2026-10-20T23:00:00Z', 20261020):
+            with self.subTest(day=day):
+                self.assertEqual(self.move(doc_id, day).status_code, 400)
+        self.assertEqual(self.workouts()[doc_id], before)
+        for status in ('in progress', 'done'):
+            self.save({'docId': doc_id, 'status': status, 'log': tick(before['exercises'])})
+            r = self.move(doc_id, '2026-10-20')
+            self.assertEqual((r.status_code, r.json()), (409, {'ok': False, 'error': 'not planned', 'status': status}))
+            self.assertEqual(self.workouts()[doc_id]['assignedFor'], before['assignedFor'])
+
+    def test_move_to_a_day_with_a_workout_keeps_both(self):
+        first, other = self.plan(), self.plan(now=NOW + timedelta(minutes=5))
+        self.assertNotEqual(first, other)
+        self.move(other, '2026-10-20')
+        there = self.workouts()[other]
+        self.assertEqual(self.move(first, '2026-10-20').status_code, 200)
+        after = self.workouts()
+        self.assertEqual(after[other], there)
+        self.assertEqual({w['assignedFor'] for w in after.values()}, {'2026-10-20'})
+        self.assertEqual(len(after), 2)
 
     def test_a_note_on_an_old_done_workout_keeps_its_times(self):
         doc_id = self.plan()

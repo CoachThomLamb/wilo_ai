@@ -27,11 +27,17 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd"
         f.locale = Locale(identifier: "en_US_POSIX")
-        let plan: [[String: Any]] = [
-            ["exId": "x1", "name": "Squat", "cue": "Brace hard, sit between your heels, drive up fast", "custom_name": "RPE", "sets": [["lbs": 185, "reps": 5, "custom": "7"], ["lbs": 205, "reps": 5, "custom": "8"], ["lbs": 225, "reps": 5]]],
+        var plan: [[String: Any]] = [
+            ["exId": "x1", "name": "Squat", "cue": "Brace hard, sit between your heels, drive up fast", "custom_name": "RPE", "rest_seconds": 150, "sets": [["lbs": 185, "reps": 5, "custom": "7"], ["lbs": 205, "reps": 5, "custom": "8"], ["lbs": 225, "reps": 5]]],
             ["exId": "x2", "name": "Romanian deadlift", "sets": [["lbs": 135, "reps": 8], ["lbs": 135, "reps": 8]]],
             ["exId": "x3", "name": "Plank", "timed": true, "sets": [["lbs": "", "reps": 45], ["lbs": "", "reps": 45]]],
         ]
+        // `-demoLong`: four more exercises, enough to scroll.
+        if ProcessInfo.processInfo.arguments.contains("-demoLong") {
+            for (i, name) in ["Leg press", "Leg curl", "Leg extension", "Back extension"].enumerated() {
+                plan.append(["exId": "x\(i + 4)", "name": name, "sets": [["lbs": 100, "reps": 10], ["lbs": 100, "reps": 10]]])
+            }
+        }
         return ["docId": "demo-legs", "id": "demo-legs", "name": "Legs", "status": "planned",
                 "assignedFor": f.string(from: Date()), "changes": 1, "exercises": plan, "log": []]
     }
@@ -64,11 +70,45 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
              "finishedAt": day(3) + "T18:00:00Z"],
             ["docId": "demo-push", "name": "Push", "status": "done", "assignedFor": day(1), "exercises": push, "log": push,
              "rating": "good", "finishedAt": day(1) + "T18:00:00Z"],
-        ].suffix(keep))
+        ].suffix(keep)) + next
     }()
+
+    /// `-demoNext`: a workout planned for tomorrow too, to reschedule onto an occupied day.
+    private static var next: [[String: Any]] {
+        let args = ProcessInfo.processInfo.arguments
+        // `-demoLeftOpen`: one started two days ago and never finished, a set ticked.
+        let old = localDay(Calendar.current.date(byAdding: .day, value: -2, to: Date())!)
+        let sets: [[String: Any]] = [["lbs": 95, "reps": 8, "done": true], ["lbs": 95, "reps": 8]]
+        let open: [[String: Any]] = !args.contains("-demoLeftOpen") ? [] : [
+            ["docId": "demo-open", "name": "Shoulders", "status": "in progress", "assignedFor": old, "startedAt": old + "T17:00:00Z",
+             "updatedAt": old + "T17:30:00Z", "exercises": [["exId": "s1", "name": "Shoulder press", "sets": sets.map { ["lbs": $0["lbs"]!, "reps": 8] }]],
+             "log": [["exId": "s1", "name": "Shoulder press", "sets": sets]]]]
+        guard args.contains("-demoNext") else { return open }
+        let day = Calendar.current.date(byAdding: .day, value: 1, to: Date())!
+        return open + [["docId": "demo-next", "name": "Upper body", "status": "planned", "assignedFor": localDay(day), "log": [],
+                 "exercises": [["exId": "n1", "name": "Overhead press", "sets": [["lbs": 95, "reps": 8], ["lbs": 95, "reps": 8]]]]]]
+    }
 
     /// The plan before the last coach change, for "Undo".
     nonisolated(unsafe) private static var undoPlan: [[String: Any]]?
+
+    nonisolated(unsafe) private static var replacing = ""
+    private static let swaps = ["Hack squat", "Goblet squat", "Split squat"]
+
+    /// The coach takes `replacing` out of the plan and puts `name` in its place.
+    static func swap(for name: String) {
+        lock.lock()
+        var plan = doc["exercises"] as? [[String: Any]] ?? []
+        undoPlan = plan
+        if let i = plan.firstIndex(where: { $0["name"] as? String == replacing }) {
+            plan[i] = ["exId": "x\(plan.count + 20)", "name": name, "sets": [["lbs": "", "reps": 8], ["lbs": "", "reps": 8]]]
+        }
+        doc["exercises"] = plan
+        doc["changes"] = (doc["changes"] as? Int ?? 1) + 1
+        let open = streams
+        lock.unlock()
+        for s in open { s.client?.urlProtocol(s, didLoad: Data("data: changed\n\n".utf8)) }
+    }
 
     /// "Undo": the plan as it was before the coach's last change.
     static func undoChange() {
@@ -175,6 +215,27 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
             Self.lock.unlock()
             reply(200, try! JSONSerialization.data(withJSONObject: ["ok": true, "updatedAt": stamp]))
             for o in open { o.client?.urlProtocol(o, didLoad: Data("data: changed\n\n".utf8)) }
+        case "/tracker/move":
+            // As the server: only a planned workout. `-demoMoveFails`: the server is down for it.
+            let body = request.httpBody ?? request.httpBodyStream.map(Self.read) ?? Data()
+            let m = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] ?? [:]
+            if ProcessInfo.processInfo.arguments.contains("-demoMoveFails") { return reply(503, Data("{}".utf8)) }
+            Self.lock.lock()
+            let at = Self.past.firstIndex { $0["docId"] as? String == m["docId"] as? String }
+            guard let day = m["day"] as? String, at != nil || Self.doc["docId"] as? String == m["docId"] as? String else {
+                Self.lock.unlock()
+                return reply(404, Data(#"{"error":"not found"}"#.utf8))
+            }
+            guard (at.map { Self.past[$0] } ?? Self.doc)["status"] as? String == "planned" else {
+                Self.lock.unlock()
+                return reply(409, Data(#"{"error":"not planned"}"#.utf8))
+            }
+            if let at { Self.past[at]["assignedFor"] = day } else { Self.doc["assignedFor"] = day }
+            let open = Self.streams
+            Self.lock.unlock()
+            // The live update first, as the real one can be: the app must keep the workout on screen.
+            for o in open { o.client?.urlProtocol(o, didLoad: Data("data: changed\n\n".utf8)) }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) { [self] in reply(200, Data(#"{"ok":true}"#.utf8)) }
         case "/tracker/records":
             // Worked out from the other workouts, as the server does (records_from_history): squat best 195 × 5.
             let exclude = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
@@ -206,7 +267,15 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
                 let m = message.lowercased()
                 Self.lock.lock(); let none = Self.empty; Self.lock.unlock()
                 // The first-open and coming-back buttons (#305), as coach.md answers them.
-                if m == "track what i'm doing" {
+                if m.hasPrefix("replace ") {
+                    Self.replacing = message.dropFirst(8).components(separatedBy: ". ")[0]
+                    out["reply"] = "What do you want instead of \(Self.replacing)?"
+                    out["choices"] = Self.swaps
+                } else if Self.swaps.contains(message) {
+                    Self.swap(for: message)
+                    out["reply"] = "Done"
+                    out["tools"] = ["change_workout"]
+                } else if m == "track what i'm doing" {
                     out["reply"] = "What are you doing?"
                 } else if m == "tell me what to do" {
                     out["reply"] = "Where are you training?"

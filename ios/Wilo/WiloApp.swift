@@ -23,7 +23,7 @@ struct WiloApp: App {
             await tracker.adjustFromLockScreen(exId: exId, set: set, field: field, steps: steps)
         }
         UNUserNotificationCenter.current().delegate = NotificationPresenter.shared
-        WhatsNextIntent.handler = { Spoken.next(tracker) }
+        WhatsNextIntent.handler = { await Spoken.next(tracker) }
         LogSetIntent.handler = { await Spoken.logged(tracker) }
     }
 
