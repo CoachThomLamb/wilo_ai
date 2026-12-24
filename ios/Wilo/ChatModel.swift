@@ -16,7 +16,7 @@ final class ChatModel {
     var greeting = false
     /// The greeting shows on an empty chat, once the workouts are in: before that a returning account would look new.
     var greets: Bool { greeting && log.messages.isEmpty && tracker.fetched && !tracker.hasTracked }
-    /// After "Bad" or "Great": asking what to do better, or what made it great.
+    /// After "Bad" or "Good": asking what to do better, or what made it good.
     private(set) var ratingNote: String?
     private(set) var thanks: String?
 
@@ -142,8 +142,8 @@ final class ChatModel {
         guard let chatId = log.chatId else { return }
         log.rated = rating
         write()
-        ratingNote = rating == "good" ? nil : (rating == "great" ? "Nice! What made it great?" : "Thanks. What should Wilo do better?")
-        thanks = rating == "good" ? "Thanks!" : nil
+        ratingNote = rating == "fine" ? nil : (rating == "good" ? "Nice! What made it good?" : "Thanks. What should Wilo do better?")
+        thanks = rating == "fine" ? "Thanks!" : nil
         let api = session.api
         Task { try? await api.chatFeedback(chatId: chatId, rating: rating) }
     }

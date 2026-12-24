@@ -717,6 +717,17 @@ final class TrackerModel {
     func setReps(_ e: Int, _ s: Int, _ v: Amount) { edit { $0.exercises[e].sets[s].reps = v } }
     /// Your note on an exercise ("seat 4", "left shoulder pinched"): saved with the log, like the web's "Add note".
     func setNote(_ e: Int, _ v: String) { edit { $0.exercises[e].note = v } }
+    /// The custom field (a column of its own, such as "Side" or "Incline"): add it, rename it, or take it away with "",
+    /// and what was typed in it goes too.
+    func setCustomName(_ exId: String, _ name: String) {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        edit { c in
+            guard let e = c.exercises.firstIndex(where: { $0.exId == exId }) else { return }
+            c.exercises[e].custom_name = name.isEmpty ? nil : name
+            if name.isEmpty { for s in c.exercises[e].sets.indices { c.exercises[e].sets[s].custom = nil } }
+        }
+    }
+
     func setCustom(_ e: Int, _ s: Int, _ v: String) { edit { $0.exercises[e].sets[s].custom = v.isEmpty ? nil : v } }
 
     /// + Add Exercise: at the end; checking its first set moves it up, like any other.

@@ -8,6 +8,7 @@ handed to the tools through mcp_server.CHAT_UID.
 
     POST /chat   Authorization: Bearer <Firebase ID token>
                  {"message": "...", "chatId": "<from an earlier reply, or omitted for a new chat>",
+                  "tz": <optional: the user's time zone, "Europe/London", so "today" is theirs>,
                   "screen": <optional: the workout on the tracker's screen, see screen_line>}
               →  {"chatId": "...", "reply": "...", "tools": ["recent_workouts", ...],
                   "choices": ["Yes", "No"] (only when the coach called offer_choices: the tracker shows buttons, #246)}
@@ -30,7 +31,8 @@ Wilo's workout edits in a chat carry its thread and turn id (training.CHAT_TURN 
 
 Env: ANTHROPIC_API_KEY (Render dashboard), WILO_CHAT_MODEL (default claude-sonnet-5-5), WILO_CHAT_EFFORT
 (default medium), WILO_CHAT_UIDS, WILO_CHAT_DAILY_LIMIT (default 100), WILO_CHAT_SPEND_LIMIT (dollars per user,
-default 1), WILO_CHAT_UNCAPPED (no spend cap; default the config uid), WILO_TZ (default America/Toronto).
+default 1), WILO_CHAT_UNCAPPED (no spend cap; default the config uid), WILO_TZ (default America/Toronto: the day
+when a request names no time zone).
 """
 
 import json
@@ -40,7 +42,6 @@ import secrets
 import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
 
 import anthropic
 
@@ -61,7 +62,6 @@ WAITLIST_REPLY = ("Thanks for signing up! If you're on the invite list, your acc
                   "If you aren't, stay tuned: we'll email you once Wilo goes into public beta.")
 SPEND_LIMIT_REPLY = ("You've used up the free coaching for now. Your workouts are all saved. "
                      "Thom will get in touch about keeping Wilo going.")
-TZ = ZoneInfo(os.environ.get('WILO_TZ', 'America/Toronto'))
 MAX_STEPS = 12  # model calls per message: enough for a read-heavy plan, a stop for a runaway loop
 MAX_MESSAGE = 4000
 RATINGS = ('bad', 'fine', 'good')  # "How's Wilo doing?" in the chat (POST /chat/feedback); was bad/good/great
@@ -201,12 +201,12 @@ async def run_tool(name, args):
     return text, bool(res.is_error)
 
 
-def context(uid, now):
+def context(uid, now, tz):
     """What the coach knows when a chat starts. Frozen with the chat: changing it later would edit the prompt
     under earlier turns. The coach reads anything fresher through the tools."""
-    local = now.astimezone(TZ)
+    local = now.astimezone(tz)
     profile = wilo_data.profile(srv.store(), uid)
-    return (f"Today is {local:%A %Y-%m-%d}, {local:%H:%M} in {TZ.key}.\n\n"
+    return (f"Today is {local:%A %Y-%m-%d}, {local:%H:%M} in {tz.key}.\n\n"
             f"The user's coaching profile:\n{json.dumps(profile, default=str)}")
 
 
@@ -219,19 +219,19 @@ def system(ctx):
             {'type': 'text', 'text': ctx}]
 
 
-def use_quota(db, uid, now):
+def use_quota(db, uid, now, tz):
     """Whether this request is under today's cap. The count is today's turns: the request's own turn row
     (start_turn) is what counts it."""
-    midnight = now.astimezone(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+    midnight = now.astimezone(tz).replace(hour=0, minute=0, second=0, microsecond=0)
     return db.execute('SELECT count(*) FROM traces.turns WHERE uid = %s AND at >= %s',
                       [uid, midnight]).fetchone()[0] < DAILY_LIMIT
 
 
-def load_thread(conn, uid, chat_id, now):
+def load_thread(conn, uid, chat_id, now, tz):
     """(chat_id, context, history), a new thread when chat_id is None or the chat has been idle for over IDLE.
     None if it isn't this user's."""
     if chat_id is None:
-        chat_id, ctx = secrets.token_urlsafe(12), context(uid, now)
+        chat_id, ctx = secrets.token_urlsafe(12), context(uid, now, tz)
         conn.execute('INSERT INTO traces.threads (id, uid, created_at, context) VALUES (%s, %s, %s, %s)',
                      [chat_id, uid, now, ctx])
         return chat_id, ctx, []
@@ -241,7 +241,7 @@ def load_thread(conn, uid, chat_id, now):
         return None
     created, ctx, last = row
     if now - (last or created) > IDLE or ctx is None:  # no context: expired (traces.expire_content)
-        return load_thread(conn, uid, None, now)
+        return load_thread(conn, uid, None, now, tz)
     turns = conn.execute('SELECT messages FROM traces.turns WHERE thread_id = %s AND uid = %s AND messages IS NOT NULL '
                          'ORDER BY at, id', [chat_id, uid]).fetchall()
     return chat_id, ctx, [m for (msgs,) in turns for m in msgs]
@@ -435,13 +435,13 @@ def add_chat_routes(s):
             assert chat_id is None or isinstance(chat_id, str)
         except Exception:
             return fail(400, f'send {{"message": "...", "chatId": optional}}, message up to {MAX_MESSAGE} characters')
-        db, now = srv.store(), datetime.now(timezone.utc)
+        db, now, tz = srv.store(), datetime.now(timezone.utc), srv.zone(body.get('tz'))
         capped = uid not in uncapped_uids()
         if capped and spent(db, uid) >= SPEND_LIMIT:
             return fail(402, SPEND_LIMIT_REPLY)
-        if not use_quota(db, uid, now):
+        if not use_quota(db, uid, now, tz):
             return fail(429, f"that's {DAILY_LIMIT} messages today; the coach is back tomorrow")
-        thread = load_thread(db, uid, chat_id, now)
+        thread = load_thread(db, uid, chat_id, now, tz)
         if thread is None:
             return fail(404, 'chat not found; start a new one')
         chat_id, ctx, history = thread
@@ -449,6 +449,7 @@ def add_chat_routes(s):
         text = f'{line}\n{message.strip()}' if line else message.strip()
         turn_id, started = start_turn(db, uid, chat_id, now, text), time.monotonic()
         reset, linked = srv.CHAT_UID.set(uid), training.CHAT_TURN.set((chat_id, turn_id))
+        there = srv.CHAT_TZ.set(tz)
         try:
             new, reply, used, calls, choices = await turn(ctx, history, text)
         except anthropic.APIError as err:
@@ -457,6 +458,7 @@ def add_chat_routes(s):
             return fail(502, 'the coach is unavailable right now; try again in a minute')
         finally:
             srv.CHAT_UID.reset(reset)
+            srv.CHAT_TZ.reset(there)
             training.CHAT_TURN.reset(linked)
         save_turn(db, uid, turn_id, now, history, new, calls, int((time.monotonic() - started) * 1000))
         out = {'chatId': chat_id, 'reply': reply, 'tools': used}

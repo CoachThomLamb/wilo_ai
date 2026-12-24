@@ -226,11 +226,11 @@ class ReadTest(PgTestCase):
     def test_summary_and_current(self):
         out = wilo_data.summary(self.conn, UID, '2026-11-05', 14).splitlines()
         self.assertEqual(out, ['2026-11-04 legs: Calf raises 2×10@60 | Leg press 10@90 10@180 10@270 (note: knee ok)'
-                               ' | crane-plane 6 R | not done: Treadmill', 'planned: 2026-11-06 chest (3 exercises)'])
+                               ' | crane-plane [Side] 6 R | not done: Treadmill', 'planned: 2026-11-06 chest (3 exercises)'])
         ex = lambda k: self.ex(UID, 'next', k)
         self.assertEqual(wilo_data.current(self.conn, UID, '2026-11-06').splitlines(), [
             f'chest (workout {self.wid(UID, "next")}, 2026-11-06, planned)', f'{ex("x1")} Treadmill: plan 300s',
-            f'{ex("x2")} Leg press: plan 10@90 3×10@200', f'{ex("x3")} crane-plane: plan 6 R 6 L'])
+            f'{ex("x2")} Leg press: plan 10@90 3×10@200', f'{ex("x3")} crane-plane [Side]: plan 6 R 6 L'])
         self.assertEqual(wilo_data.current(self.conn, UID, '2026-11-05'), 'nothing in progress or planned for '
                          f'2026-11-05; next planned: 2026-11-06 chest (workout {self.wid(UID, "next")})')
 

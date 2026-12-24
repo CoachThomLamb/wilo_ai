@@ -49,6 +49,7 @@ final class MergePlanTests: XCTestCase {
             for (id, media) in c.media ?? [:] { XCTAssertEqual(by(id).media, media, c.name) }
             for (id, fields) in c.fields ?? [:] {
                 if let note = fields["note"] { XCTAssertEqual(by(id).note, note, c.name) }
+                if let field = fields["custom_name"] { XCTAssertEqual(by(id).custom_name, field, c.name) }
                 if let cue = fields["cue"] { XCTAssertEqual(by(id).cue, cue, c.name) }
             }
         }

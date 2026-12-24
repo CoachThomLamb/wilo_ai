@@ -146,10 +146,10 @@ extension WiloAPI {
     /// 429 (the daily limit).
     public static func plainChatRefusal(_ f: Failure) -> Bool { [402, 403, 429].contains(f.status) }
 
-    /// Sends a message (POST /chat). chatId nil starts a new chat. A 404 means the chat is gone: start a new one.
+    /// Sends a message (POST /chat). chatId nil starts a new chat. tz: so the coach's "today" is yours. A 404 means the chat is gone: start a new one.
     public func chat(_ message: String, chatId: String?, screen: ChatScreen?) async throws -> ChatReply {
-        struct Body: Encodable { var message: String; var chatId: String?; var screen: ChatScreen? }
-        var r = try await request("chat", method: "POST", body: try JSONEncoder().encode(Body(message: message, chatId: chatId, screen: screen)))
+        struct Body: Encodable { var message: String; var chatId: String?; var screen: ChatScreen?; var tz: String }
+        var r = try await request("chat", method: "POST", body: try JSONEncoder().encode(Body(message: message, chatId: chatId, screen: screen, tz: TimeZone.current.identifier)))
         r.timeoutInterval = 180   // the coach can call several tools; the server may also be waking up
         return try JSONDecoder().decode(ChatReply.self, from: try await send(r))
     }
@@ -166,7 +166,7 @@ extension WiloAPI {
         _ = try await send(try await request("account/delete", method: "POST"))
     }
 
-    /// "How's Wilo doing?" (POST /chat/feedback): bad, good or great, and an optional note.
+    /// "How's Wilo doing?" (POST /chat/feedback): bad, fine or good, and an optional note.
     public func chatFeedback(chatId: String, rating: String, note: String? = nil) async throws {
         struct Body: Encodable { var chatId: String; var rating: String; var note: String? }
         _ = try await send(try await request("chat/feedback", method: "POST",
