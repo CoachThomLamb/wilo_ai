@@ -603,7 +603,11 @@ private struct ExerciseSection: View {
                     Text(exercise.timed ? "secs" : "reps")
                     if let custom {
                         // Tap the column's name to change it or take it away.
-                        Button(action: nameField) { Text(custom).lineLimit(1).underline(menu != nil, pattern: .dot) }
+                        Button(action: nameField) {
+                            Text(custom).lineLimit(1).underline(menu != nil, pattern: .dot)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12).contentShape(Rectangle()).padding(.vertical, -12)   // a full-size tap
+                        }
                             .buttonStyle(.plain)
                             .disabled(menu == nil)
                             .accessibilityLabel("\(custom), custom field")
