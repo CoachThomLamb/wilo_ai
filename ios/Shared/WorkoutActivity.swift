@@ -47,6 +47,8 @@ struct AdjustSetIntent: LiveActivityIntent {
     static var title: LocalizedStringResource = "Change set"
     static var description = IntentDescription("Change the next set's weight or reps.")
 
+    /// Which workout: exIds repeat from one to the next, and the app may be showing another day.
+    @Parameter(title: "Workout") var docId: String
     @Parameter(title: "Exercise") var exId: String
     @Parameter(title: "Set") var set: Int
     /// "lbs" or "reps".
@@ -55,17 +57,18 @@ struct AdjustSetIntent: LiveActivityIntent {
     @Parameter(title: "Steps") var steps: Int
 
     init() {}
-    init(exId: String, set: Int, field: String, steps: Int) {
+    init(docId: String, exId: String, set: Int, field: String, steps: Int) {
+        self.docId = docId
         self.exId = exId
         self.set = set
         self.field = field
         self.steps = steps
     }
 
-    @MainActor static var handler: ((String, Int, String, Int) async -> Void)?
+    @MainActor static var handler: ((String, String, Int, String, Int) async -> Void)?
 
     func perform() async throws -> some IntentResult {
-        await AdjustSetIntent.handler?(exId, set, field, steps)
+        await AdjustSetIntent.handler?(docId, exId, set, field, steps)
         return .result()
     }
 }
@@ -76,19 +79,22 @@ struct DoneSetIntent: LiveActivityIntent {
     static var title: LocalizedStringResource = "Done"
     static var description = IntentDescription("Check off the next set.")
 
+    /// Which workout: exIds repeat from one to the next, and the app may be showing another day.
+    @Parameter(title: "Workout") var docId: String
     @Parameter(title: "Exercise") var exId: String
     @Parameter(title: "Set") var set: Int
 
     init() {}
-    init(exId: String, set: Int) {
+    init(docId: String, exId: String, set: Int) {
+        self.docId = docId
         self.exId = exId
         self.set = set
     }
 
-    @MainActor static var handler: ((String, Int) async -> Void)?
+    @MainActor static var handler: ((String, String, Int) async -> Void)?
 
     func perform() async throws -> some IntentResult {
-        await DoneSetIntent.handler?(exId, set)
+        await DoneSetIntent.handler?(docId, exId, set)
         return .result()
     }
 }

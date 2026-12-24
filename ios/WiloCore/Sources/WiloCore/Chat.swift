@@ -136,7 +136,7 @@ private struct LossyString: Decodable {
     init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
         if let s = try? c.decode(String.self) { value = s }
-        else if let n = try? c.decode(Double.self) { value = n == n.rounded() ? String(Int(n)) : String(n) }
+        else if let n = try? c.decode(Double.self) { value = Amount.number(n).description }
         else { value = "" }
     }
 }

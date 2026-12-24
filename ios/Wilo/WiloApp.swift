@@ -18,9 +18,11 @@ struct WiloApp: App {
         let tracker = TrackerModel(session: session)
         _tracker = State(initialValue: tracker)
         _chat = State(initialValue: ChatModel(session: session, tracker: tracker))
-        DoneSetIntent.handler = { exId, set in await tracker.checkFromLockScreen(exId: exId, set: set) }
-        AdjustSetIntent.handler = { exId, set, field, steps in
-            await tracker.adjustFromLockScreen(exId: exId, set: set, field: field, steps: steps)
+        DoneSetIntent.handler = { docId, exId, set in
+            await tracker.checkFromLockScreen(docId: docId, exId: exId, set: set)
+        }
+        AdjustSetIntent.handler = { docId, exId, set, field, steps in
+            await tracker.adjustFromLockScreen(docId: docId, exId: exId, set: set, field: field, steps: steps)
         }
         UNUserNotificationCenter.current().delegate = NotificationPresenter.shared
         WhatsNextIntent.handler = { await Spoken.next(tracker) }

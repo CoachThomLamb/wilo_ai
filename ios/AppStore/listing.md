@@ -82,7 +82,7 @@ because of the AI chat.
 
 Before the first chat message, the chat shows "Wilo's coach is an AI": messages and the workouts it reads go to
 Anthropic, with a link to the privacy policy and an "OK, chat with Wilo" button. Nothing goes to the AI until it's
-tapped (from build 14; in build 13, Replace could send a message first, so don't submit 13). The privacy policy names Anthropic too.
+tapped (from build 14; submit 15, which also stops sets being lost). The privacy policy names Anthropic too.
 `ios/Wilo/PrivacyInfo.xcprivacy` lists the same data types as the App Privacy table above.
 
 ## Export compliance

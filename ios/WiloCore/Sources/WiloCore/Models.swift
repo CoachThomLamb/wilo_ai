@@ -8,11 +8,11 @@ public enum Amount: Codable, Equatable, Sendable, CustomStringConvertible {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
-        if let n = try? c.decode(Double.self) {
+        if let n = try? c.decode(Double.self), n.isFinite {
             self = .number(n)
         } else if let s = try? c.decode(String.self) {
             let t = s.trimmingCharacters(in: .whitespaces)
-            self = Double(t).map(Amount.number) ?? .blank
+            self = Amount(typed: t)
         } else if c.decodeNil() {
             self = .blank
         } else {
@@ -29,13 +29,20 @@ public enum Amount: Codable, Equatable, Sendable, CustomStringConvertible {
         }
     }
 
+    /// What was typed ("22.5", or "22,5" where that's the decimal sign); blank when it isn't a number.
+    public init(typed text: String) {
+        let n = Double(text.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: "."))
+        self = n.flatMap { $0.isFinite ? .number($0) : nil } ?? .blank
+    }
+
     public var value: Double? { if case .number(let n) = self { return n } else { return nil } }
 
     /// 225, 22.5, or "" when blank.
     public var description: String {
         switch self {
         case .blank: return ""
-        case .number(let n): return n == n.rounded() ? String(Int(n)) : String(n)
+        // A number too long for an Int is shown as it is: converting it would crash.
+        case .number(let n): return n == n.rounded() && abs(n) < 1e15 ? String(Int(n)) : String(n)
         }
     }
 }

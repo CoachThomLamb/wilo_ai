@@ -267,6 +267,12 @@ public func missed(_ workouts: [Workout], today: String) -> Workout? {
     return timeline(workouts).last { $0.status == "planned" && dayKey($0) < today && dayKey($0) >= pickedDay(from) }
 }
 
+/// Whether the server time `a` is before `b`: a copy fetched before the last save landed. False when either is missing.
+public func isOlder(_ a: String?, than b: String?) -> Bool {
+    guard let a = a.flatMap(parseISODate), let b = b.flatMap(parseISODate) else { return false }
+    return a < b
+}
+
 private func parseISODate(_ s: String) -> Date? {
     let f = ISO8601DateFormatter()
     f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -296,6 +302,13 @@ public func rebase(local: [Exercise], sent: [Exercise], server: [Exercise]) -> [
         if l.custom_name != s.custom_name { out[i].custom_name = l.custom_name }
         if l.removed != s.removed { out[i].removed = l.removed }
         if l.media != s.media { out[i].media = l.media }
+        // Cut down to the sets you'd done (Replace): yours, not the server's longer list by position, plus any set
+        // ticked somewhere else meanwhile.
+        if l.sets.count < s.sets.count {
+            let ticked = out[i].sets.enumerated().filter { k, set in set.done && !(k < s.sets.count && s.sets[k].done) }
+            out[i].sets = l.sets + ticked.map(\.element)
+            continue
+        }
         for (k, set) in l.sets.enumerated() where k >= s.sets.count || set != s.sets[k] {
             if k < out[i].sets.count { out[i].sets[k] = set } else { out[i].sets.append(set) }
         }
@@ -330,6 +343,9 @@ public func nearTheEnd(_ exercises: [Exercise]) -> Bool {
     guard done > 0, done < sets.count else { return false }
     return shown.last?.sets.contains(where: \.done) == true || done * 4 >= sets.count * 3
 }
+
+/// A total for the screen, "12,345". Safe for any number typed: converting one too long for an Int would crash.
+public func whole(_ n: Double) -> String { n.rounded().formatted(.number.precision(.fractionLength(0))) }
 
 /// One line of the end screen: an exercise you did, its sets ticked and the weight moved (lbs × reps).
 public struct DidLine: Equatable, Sendable {
