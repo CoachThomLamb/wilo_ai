@@ -232,7 +232,7 @@ struct WorkoutView: View {
             Toggle("Local server (localhost:8000)", isOn: Binding(get: { session.useLocalServer },
                                                                   set: { session.useLocalServer = $0 }))
             #endif
-            Button("Rest timer: \(restLabel)", systemImage: "timer") {
+            Button("Usual rest: \(restLabel)", systemImage: "timer") {
                 let steps = TrackerModel.restSteps
                 tracker.restSeconds = steps[((steps.firstIndex(of: tracker.restSeconds) ?? 0) + 1) % steps.count]
             }
@@ -485,6 +485,29 @@ private struct ExerciseSection: View {
 
     private var custom: String? { exercise.custom_name.flatMap { $0.isEmpty ? nil : $0 } }
 
+    /// The rest after each set of this exercise: always in sight, one tap to change, remembered for next time.
+    private var restMenu: some View {
+        let rest = tracker.rest(for: exercise)
+        let label = { (s: Int) in s == 0 ? "No rest" : RestBar.clock(s) }
+        return Menu {
+            Picker("Rest after each set", selection: Binding(get: { rest }, set: { tracker.setRest(exercise, $0) })) {
+                // The coach can plan one that isn't in the list, such as 1:15.
+                ForEach(Set(TrackerModel.restChoices + [rest]).sorted(), id: \.self) { Text(label($0)).tag($0) }
+            }
+        } label: {
+            Label(label(rest), systemImage: "timer")
+                .labelStyle(.titleAndIcon)
+                .font(.system(size: 14, weight: .medium).monospacedDigit())
+                .foregroundStyle(rest == 0 ? Theme.bark : Theme.moss)
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(Theme.field, in: Capsule())
+                .fixedSize()
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel("\(exercise.name) rest, \(rest == 0 ? "none" : RestBar.clock(rest))")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
@@ -493,6 +516,7 @@ private struct ExerciseSection: View {
                     .foregroundStyle(Theme.moss)
                 Spacer()
                 if let menu {
+                    restMenu
                     Menu {
                         Button("Skip for now", systemImage: "arrow.turn.right.down") { menu(.skip) }
                             .disabled(!tracker.canSkip(index))

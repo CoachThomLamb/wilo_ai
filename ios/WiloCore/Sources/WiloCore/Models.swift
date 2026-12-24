@@ -110,6 +110,8 @@ public struct ExerciseDef: Codable, Equatable, Sendable {
     public var custom_name: String?
     public var removed: Bool?
     public var media: [Media]?
+    /// Rest between sets, in seconds, when the coach set one in the plan (0: none).
+    public var rest_seconds: Int?
 }
 
 /// A workout doc from GET /tracker/workouts: the coach's plan (`exercises`) and what was logged (`log`).

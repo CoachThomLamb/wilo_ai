@@ -82,7 +82,31 @@ final class TrackerModel {
         if !browsing { LiveActivity.sync(current, restUntil: restUntil) }
         RestAlert.schedule(until: restUntil, next: current)
     }
-    /// The rest between sets, in seconds; 0 is off. Kept on the phone. The web's steps: off, 1:00, 1:30, 2:00, 3:00.
+    /// The rest you chose for an exercise (restKey: seconds), shown and changed by its name. Kept on the phone.
+    private var restChosen = UserDefaults.standard.dictionary(forKey: "restByExercise") as? [String: Int] ?? [:] {
+        didSet { UserDefaults.standard.set(restChosen, forKey: "restByExercise") }
+    }
+    static let restChoices = [0, 30, 45, 60, 90, 120, 150, 180, 240, 300]
+    /// The exercise being rested after, and since when, so changing its rest changes the countdown too.
+    private var restingAfter: (exId: String, since: Date)?
+
+    func rest(for x: Exercise) -> Int {
+        let plan = workouts.first { $0.docId == current?.docId }?.exercises.first { $0.exId == x.exId }
+        return WiloCore.restSeconds(x.name, chosen: restChosen, coach: plan?.rest_seconds, standard: restSeconds)
+    }
+
+    func setRest(_ x: Exercise, _ seconds: Int) {
+        restChosen[restKey(x.name)] = seconds
+        guard !browsing, restUntil != nil, let r = restingAfter, r.exId == x.exId else { return }
+        let pr = LiveActivity.justPR
+        restUntil = WiloCore.restEnd(from: r.since, seconds: seconds)
+        LiveActivity.justPR = pr
+        LiveActivity.sync(current, restUntil: restUntil)
+        RestAlert.schedule(until: restUntil, next: current)
+    }
+
+    /// The rest for exercises with none of their own, in seconds; 0 is off. Kept on the phone. The web's steps: off,
+    /// 1:00, 1:30, 2:00, 3:00.
     var restSeconds: Int = UserDefaults.standard.object(forKey: "restSeconds") as? Int ?? 90 {
         didSet { UserDefaults.standard.set(restSeconds, forKey: "restSeconds") }
     }
@@ -421,10 +445,12 @@ final class TrackerModel {
     }
 
     func toggle(_ e: Int, _ s: Int) {
-        guard let was = current?.exercises[e].sets[s].done, let id = current?.exercises[e].exId else { return }
+        guard let x = current?.exercises[e] else { return }
+        let was = x.sets[s].done, id = x.exId, rest = rest(for: x)
         if !was && !browsing { start() }   // checking a set starts the workout too
         // Rest after a set you check, unless it was the last one; unchecking stops it.
-        restUntil = was ? nil : (restSeconds > 0 ? Date().addingTimeInterval(TimeInterval(restSeconds)) : nil)
+        restingAfter = was ? nil : (id, Date())
+        restUntil = was || rest == 0 ? nil : Date().addingTimeInterval(TimeInterval(rest))
         LiveActivity.justPR = ""
         edit { c in
             c.exercises[e].sets[s].done.toggle()
