@@ -61,9 +61,23 @@ final class ChatModel {
         write()
     }
 
+    /// Asked from a button before the AI notice was agreed to. Dropped if the chat is closed without agreeing.
+    private var waiting: String?
+
+    func agreed() async {
+        guard let text = waiting else { return }
+        waiting = nil
+        await send(text)
+    }
+
+    func closed() { waiting = nil }
+
     func send(_ raw: String) async {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !busy else { return }
+        // Nothing goes to the AI before the notice is agreed to (App Store 5.1.2(i)), whichever button sent it: the
+        // chat is showing the notice, and this goes when it's agreed.
+        guard UserDefaults.standard.bool(forKey: "aiConsent") else { waiting = text; return }
         refreshDay()
         if greets { log.messages.append(ChatMessage(role: .coach, text: Self.greetingText)) }
         greeting = false
@@ -152,6 +166,7 @@ final class ChatModel {
 
     func signedOut() {
         waitlist = nil
+        waiting = nil
         start()
     }
 

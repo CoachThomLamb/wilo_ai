@@ -55,6 +55,7 @@ struct ChatSheet: View {
             .modifier(ClearNavigationBackground())
             .safeAreaInset(edge: .top, spacing: 0) { header }
             .safeAreaInset(edge: .bottom) { if agreed { inputBar } }
+            .onDisappear { chat.closed() }
             // No top bar (#305): swipe down to close; a new chat starts each day by itself.
             .toolbar(.hidden, for: .navigationBar)
         }
@@ -104,6 +105,7 @@ struct ChatSheet: View {
             Link("Privacy policy", destination: URL(string: "https://hiwilo.com/privacy.html")!).tint(Theme.moss)
             Button {
                 tap(); withAnimation { agreed = true }
+                Task { await chat.agreed() }
             } label: {
                 Text("OK, chat with Wilo").frame(maxWidth: .infinity)
             }

@@ -196,7 +196,11 @@ struct WorkoutView: View {
             }
         } else if tracker.loaded {
             ScrollView {
-                EmptyDay { chat.greeting = chat.log.messages.isEmpty; openChat(.tall) }
+                // The tap is the ask: Wilo gets it at once, with nothing more to type.
+                EmptyDay {
+                    openChat(.tall)
+                    if chat.waitlist == nil { Task { await chat.send("Plan me a workout for today.") } }
+                }
                     .containerRelativeFrame(.vertical)
             }
         } else {
