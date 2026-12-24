@@ -73,16 +73,16 @@ enum Spoken {
     }
 
     static func logged(_ tracker: TrackerModel) async -> String {
-        // A later day's workout is on screen: a set logged now goes on today's.
+        // Another day's workout may be on screen: a set logged now goes on yours. Not loaded yet: open today's.
         guard let today = await tracker.todays().workout, !today.finished else { return await next(tracker) }
-        if tracker.current?.docId != today.docId { await tracker.goToday() }
-        guard let c = tracker.current, !c.finished else { return await next(tracker) }
+        if tracker.held(today.docId) == nil { await tracker.goToday() }
+        guard let c = tracker.held(today.docId), !c.finished else { return await next(tracker) }
         let s = LiveActivity.state(c)
         guard !s.allDone else { return await next(tracker) }
-        await tracker.checkFromLockScreen(exId: s.exId, set: s.set)
-        let after = LiveActivity.state(tracker.current ?? c)
+        await tracker.checkFromLockScreen(docId: c.docId, exId: s.exId, set: s.set)
+        let after = LiveActivity.state(tracker.held(c.docId) ?? c)
         // A personal record? Say so first (#236).
-        let x = tracker.current?.exercises.first { $0.exId == s.exId }
+        let x = tracker.current?.docId == c.docId ? tracker.current?.exercises.first { $0.exId == s.exId } : nil
         let pr = x.map { x in s.set < x.sets.count && isPR(x, x.sets[s.set], in: tracker.prs) } == true
         let logged = pr ? "Logged. New personal record!" : "Logged."
         if after.allDone { return "\(logged) That was the last set. Finish the workout in the app when you're ready." }

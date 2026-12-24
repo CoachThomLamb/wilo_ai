@@ -16,6 +16,8 @@ struct WorkoutView: View {
     @State private var confirmReopen = false
     @State private var confirmDelete = false
     @State private var deleteError: String?
+    /// Signing out clears the phone, and something logged couldn't be saved first: ask.
+    @State private var confirmSignOut = false
     @FocusState private var typing: Bool
     @Environment(\.scenePhase) private var phase
     /// Bumped to scroll the workout to the set you're on: opening the app (or its lock screen card), a new workout,
@@ -121,6 +123,12 @@ struct WorkoutView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(deleteError ?? "")
+        }
+        .alert("Some sets aren't saved", isPresented: $confirmSignOut) {
+            Button("Sign out anyway", role: .destructive) { signOut() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Wilo couldn't be reached. Signing out now loses the sets that are only on this phone.")
         }
         .confirmationDialog("Reopen this workout?", isPresented: $confirmReopen, titleVisibility: .visible) {
             Button("Reopen") { Task { await tracker.reopen() } }
@@ -238,9 +246,7 @@ struct WorkoutView: View {
                 tracker.restSeconds = steps[((steps.firstIndex(of: tracker.restSeconds) ?? 0) + 1) % steps.count]
             }
             Button("Sign out", systemImage: "rectangle.portrait.and.arrow.right") {
-                tracker.signedOut()
-                chat.signedOut()
-                session.signOut()
+                Task { if await tracker.sendAll() { signOut() } else { confirmSignOut = true } }
             }
             Button("Delete account…", systemImage: "trash", role: .destructive) { confirmDelete = true }
         } label: {
@@ -250,6 +256,12 @@ struct WorkoutView: View {
         .foregroundStyle(Theme.moss)
         .frame(width: 40, height: 40)
         .accessibilityLabel("Account")
+    }
+
+    private func signOut() {
+        tracker.signedOut()
+        chat.signedOut()
+        session.signOut()
     }
 
     /// "Done ✓" under the day on a finished workout: tap to reopen it.
@@ -718,6 +730,7 @@ private struct AmountField: View {
             .onAppear { text = value.description }
             .onChange(of: text) { _, t in
                 let parsed = Self.parse(t)
+                if (parsed.value ?? 0) >= 1_000_000 { text = value.description; return }   // a slip: nothing weighs that
                 if parsed != value { onChange(parsed) }
             }
             .onChange(of: value) { _, v in
@@ -726,7 +739,7 @@ private struct AmountField: View {
     }
 
     static func parse(_ t: String) -> Amount {
-        Double(t.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")).map(Amount.number) ?? .blank
+        Amount(typed: t)
     }
 }
 

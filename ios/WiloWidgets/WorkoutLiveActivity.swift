@@ -9,7 +9,7 @@ import WidgetKit
 struct WorkoutLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: WorkoutActivity.self) { context in
-            LockScreenView(name: context.attributes.workoutName, state: context.state,
+            LockScreenView(docId: context.attributes.docId, name: context.attributes.workoutName, state: context.state,
                            resting: Self.resting(context))
                 .activityBackgroundTint(Theme.stone)
                 .activitySystemActionForegroundColor(Theme.moss)
@@ -42,9 +42,9 @@ struct WorkoutLiveActivity: Widget {
                         Text("Open Wilo to finish.").font(.subheadline)
                     } else {
                         HStack(spacing: 10) {
-                            Amounts(state: s)
+                            Amounts(docId: context.attributes.docId, state: s)
                             Spacer(minLength: 4)
-                            CheckBox(state: s, size: 44)
+                            CheckBox(docId: context.attributes.docId, state: s, size: 44)
                         }
                         .padding(.horizontal, 4)
                     }
@@ -74,6 +74,7 @@ struct WorkoutLiveActivity: Widget {
 }
 
 private struct LockScreenView: View {
+    let docId: String
     let name: String
     let state: WorkoutActivity.ContentState
     let resting: Date?
@@ -128,9 +129,9 @@ private struct LockScreenView: View {
                 Text("Open Wilo to finish.").font(.subheadline).foregroundStyle(.secondary)
             } else {
                 HStack(spacing: 8) {
-                    Amounts(state: state)
+                    Amounts(docId: docId, state: state)
                     Spacer(minLength: 0)
-                    CheckBox(state: state)
+                    CheckBox(docId: docId, state: state)
                 }
                 .id("\(state.exId)-\(state.set)")
                 .transition(.push(from: .bottom))
@@ -160,19 +161,21 @@ private struct SetMarks: View {
 
 /// The weight and the reps (or seconds), each with − and +.
 private struct Amounts: View {
+    let docId: String
     let state: WorkoutActivity.ContentState
 
     var body: some View {
         HStack(spacing: 8) {
             if let w = state.weight {
-                Adjuster(value: w, unit: "lbs", field: "lbs", state: state)
+                Adjuster(docId: docId, value: w, unit: "lbs", field: "lbs", state: state)
             }
-            Adjuster(value: state.amount, unit: state.amountUnit, field: "reps", state: state)
+            Adjuster(docId: docId, value: state.amount, unit: state.amountUnit, field: "reps", state: state)
         }
     }
 }
 
 private struct Adjuster: View {
+    let docId: String
     let value: String
     let unit: String
     let field: String
@@ -192,7 +195,7 @@ private struct Adjuster: View {
     }
 
     private func step(_ steps: Int, _ symbol: String) -> some View {
-        Button(intent: AdjustSetIntent(exId: state.exId, set: state.set, field: field, steps: steps)) {
+        Button(intent: AdjustSetIntent(docId: docId, exId: state.exId, set: state.set, field: field, steps: steps)) {
             // 48 pt: big enough to hit between sets, with gloves or sweaty hands.
             Image(systemName: symbol)
                 .font(.title3.weight(.bold))
@@ -220,11 +223,12 @@ private struct RestClock: View {
 
 /// The set's check box, like the one in the app: tap to tick the set Done.
 private struct CheckBox: View {
+    let docId: String
     let state: WorkoutActivity.ContentState
     var size: CGFloat = 52
 
     var body: some View {
-        Button(intent: DoneSetIntent(exId: state.exId, set: state.set)) {
+        Button(intent: DoneSetIntent(docId: docId, exId: state.exId, set: state.set)) {
             Image(systemName: "checkmark")
                 .font(.system(size: size * 0.45, weight: .bold))
                 .foregroundStyle(Theme.moss)

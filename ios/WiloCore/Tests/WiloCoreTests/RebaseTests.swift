@@ -34,4 +34,32 @@ final class RebaseTests: XCTestCase {
         let out = rebase(local: sent + [added], sent: sent, server: sent)
         XCTAssertEqual(out.map(\.exId), ["x1", "x2"])
     }
+
+    func testAnExerciseCutToItsDoneSetsStaysCut() {
+        // Replace, partway: only the set you did is left. The web ticked another one meanwhile: that one stays too.
+        let sent = [ex("x1", "Bench", [set(135, 5), set(155, 5), set(175, 5)])]
+        let local = [ex("x1", "Bench", [set(155, 5, done: true)])]
+        XCTAssertEqual(rebase(local: local, sent: sent, server: sent)[0].sets, [set(155, 5, done: true)])
+        let web = [ex("x1", "Bench", [set(135, 5), set(155, 5), set(175, 5, done: true)])]
+        XCTAssertEqual(rebase(local: local, sent: sent, server: web)[0].sets, [set(155, 5, done: true), set(175, 5, done: true)])
+    }
+}
+
+/// Numbers no one lifts, and a copy from before the last save.
+final class AmountTests: XCTestCase {
+    func testAnyNumberTypedCanBeShown() {
+        XCTAssertEqual(Amount(typed: "22,5").description, "22.5")
+        XCTAssertEqual(Amount(typed: "225").description, "225")
+        XCTAssertEqual(Amount(typed: "").value, nil)
+        XCTAssertEqual(Amount(typed: "nan"), .blank)
+        XCTAssertEqual(Amount(typed: "inf"), .blank)
+        XCTAssertFalse(Amount(typed: "9999999999999999999").description.isEmpty)
+        XCTAssertFalse(whole(1e30).isEmpty)
+    }
+
+    func testIsOlder() {
+        XCTAssertTrue(isOlder("2026-12-24T10:00:00.100Z", than: "2026-12-24T10:00:00.200Z"))
+        XCTAssertFalse(isOlder("2026-12-24T10:00:00.200Z", than: "2026-12-24T10:00:00.200Z"))
+        XCTAssertFalse(isOlder(nil, than: "2026-12-24T10:00:00.200Z"))
+    }
 }
