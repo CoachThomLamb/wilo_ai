@@ -251,7 +251,8 @@ async function send(text) {
     const res = await fetch(SERVER + "/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer " + await user.getIdToken() },
-      body: JSON.stringify({ message: text, chatId: chat.chatId, screen: screen() }),
+      body: JSON.stringify({ message: text, chatId: chat.chatId, screen: screen(),
+        tz: Intl.DateTimeFormat().resolvedOptions().timeZone }),
     });
     const body = await res.json().catch(() => ({}));
     if (res.status === 404) chat.chatId = null;   // chat gone: the next message starts a new one

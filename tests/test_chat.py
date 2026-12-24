@@ -6,6 +6,7 @@ Firebase token check, and a scripted stand-in for the Claude API (no network, no
 
 import json
 import unittest
+import unittest.mock
 
 import firebase_admin.auth
 from anthropic.types.beta import BetaMessage
@@ -317,6 +318,22 @@ class ChatTest(DatabaseTestCase):
         self.assertEqual(rate({'chatId': 'nope', 'rating': 'bad'}).status_code, 404)
         self.assertEqual(rate({'chatId': chat_id, 'rating': 'bad'}, token='forged').status_code, 401)
         self.assertEqual(feedback(), [(ME, 'good', 'knew my last leg day')])
+
+    def test_today_is_the_users_own(self):
+        """The coach's date is the phone's time zone, in its context and its tools, and doesn't leak out."""
+        seen = []
+        with unittest.mock.patch.object(srv.wilo_data, 'current', lambda db, uid, day: seen.append(day) or 'none'):
+            for tz in ('Pacific/Kiritimati', 'Pacific/Pago_Pago'):  # 25 hours apart: never the same day
+                self.claude(message('tool_use', tool_use('current_workout', {})), message('end_turn', text('ok')))
+                r = self.post({'message': 'hi', 'tz': tz})
+                self.assertEqual(r.status_code, 200)
+                ctx = self.conn.execute('SELECT context FROM traces.threads WHERE id = %s', [r.json()['chatId']]).fetchone()[0]
+                self.assertIn(tz, ctx)
+                self.assertIn(seen[-1], ctx)
+        self.assertEqual(len(set(seen)), 2)
+        self.assertIsNone(srv.CHAT_TZ.get())
+        for bad in ('Not/AZone', '../../etc/passwd', 7, None, ''):
+            self.assertEqual(srv.zone(bad), srv.TZ)
 
     def test_daily_cap(self):
         saved, chat.DAILY_LIMIT = chat.DAILY_LIMIT, 1

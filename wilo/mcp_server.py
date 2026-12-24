@@ -49,11 +49,22 @@ AUTH = False  # set when serving with sign-in; then current_uid() comes only fro
 CHAT_UID = ContextVar('chat_uid', default=None)  # set by /chat (wilo/chat.py) after it verifies the Firebase ID token
 _db = None
 _local = threading.local()  # one Postgres connection per thread: sync tools run in worker threads
-TZ = ZoneInfo(os.environ.get('WILO_TZ', 'America/Toronto'))  # the user's day, same as the chat's (wilo/chat.py)
+TZ = ZoneInfo(os.environ.get('WILO_TZ', 'America/Toronto'))  # the day when nobody says where the user is
+
+
+CHAT_TZ = ContextVar('chat_tz', default=None)  # the user's own, from the phone or browser, while /chat runs
+
+
+def zone(name):
+    """The time zone called `name`, or TZ when it's missing or not one we know."""
+    try:
+        return ZoneInfo(name) if name and isinstance(name, str) and len(name) <= 64 else TZ
+    except (KeyError, ValueError, OSError):  # ZoneInfoNotFoundError is a KeyError
+        return TZ
 
 
 def _today():
-    return datetime.now(TZ).date().isoformat()
+    return datetime.now(CHAT_TZ.get() or TZ).date().isoformat()
 
 
 def db():

@@ -707,9 +707,14 @@ def _media(e):
     return f' [{", ".join(parts)}]' if parts else ''
 
 
+def _field(e):
+    """' [Side]' when the exercise has a custom column, so the next plan can carry it over (#232)."""
+    return f' [{_tag_key(e)}]' if _tag_key(e) else ''
+
+
 def _done_line(e, timed):
     done = [s for s in e.get('sets', []) if s.get('done')]
-    return f'{e["name"].strip()} {_sets(done, timed)}{_note(e)}{_media(e)}' if done else None
+    return f'{e["name"].strip()}{_field(e)} {_sets(done, timed)}{_note(e)}{_media(e)}' if done else None
 
 
 def summary(db, uid, today, days=14):
@@ -759,7 +764,7 @@ def current(db, uid, today):
         timed = e.get('timed')
         mine = log.pop(e.get('exId'), None)
         name = (mine or e)['name'].strip()
-        line = f'{e["id"]} {name}: plan {_sets(e.get("sets", []), timed)}'
+        line = f'{e["id"]} {name}{_field(mine or e)}: plan {_sets(e.get("sets", []), timed)}'
         if mine and mine.get('removed'):
             line += ' | removed by the user'
         elif mine:
@@ -769,7 +774,7 @@ def current(db, uid, today):
     for e in log.values():   # what's left: exercises the user added in the tracker
         if not e.get('removed'):
             done = [s for s in e.get('sets', []) if s.get('done')]
-            lines.append(f'{e["id"]} {e["name"].strip()} (added by the user): done '
+            lines.append(f'{e["id"]} {e["name"].strip()}{_field(e)} (added by the user): done '
                          f'{_sets(done, e.get("timed")) if done else "none"}{_note(e)}')
     return '\n'.join(lines)
 

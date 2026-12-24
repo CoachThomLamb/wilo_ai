@@ -215,7 +215,6 @@ struct WorkoutView: View {
             VStack(spacing: 12) {
                 ProgressView()
                 Text("Loading today's workout…").foregroundStyle(.secondary)
-                Text("The server can take a minute to wake up.").font(.footnote).foregroundStyle(.tertiary)
             }
         }
     }
@@ -538,6 +537,15 @@ private struct ExerciseSection: View {
     /// Nil on a finished workout or another day: no menu.
     let menu: ((ExerciseAction) -> Void)?
 
+    @State private var naming = false
+    @State private var fieldName = ""
+
+    private func nameField() {
+        typing.wrappedValue = false
+        fieldName = custom ?? ""
+        naming = true
+    }
+
     private var custom: String? { exercise.custom_name.flatMap { $0.isEmpty ? nil : $0 } }
 
     /// The rest after each set of this exercise: always in sight, one tap to change, remembered for next time.
@@ -606,7 +614,14 @@ private struct ExerciseSection: View {
                     Text("Set").frame(width: 28)
                     if !exercise.timed { Text("lbs") }
                     Text(exercise.timed ? "secs" : "reps")
-                    if let custom { Text(custom).lineLimit(1) }
+                    if let custom {
+                        // Tap the column's name to change it or take it away.
+                        Button(action: nameField) { Text(custom).lineLimit(1).underline(menu != nil, pattern: .dot) }
+                            .buttonStyle(.plain)
+                            .disabled(menu == nil)
+                            .accessibilityLabel("\(custom), custom field")
+                            .accessibilityHint(menu == nil ? "" : "Renames or removes it")
+                    }
                     Text("✓").frame(width: 40)
                 }
                 .font(.system(size: 12, weight: .medium))
@@ -616,16 +631,29 @@ private struct ExerciseSection: View {
                 }
             }
             .padding(.top, 2)
-            Button { tracker.addSet(index) } label: {
-                Text("+ Add Set")
-                    .font(.system(size: 16))
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 13)
-                    .background(Theme.field, in: RoundedRectangle(cornerRadius: 10))
+            HStack(spacing: 10) {
+                Button { tracker.addSet(index) } label: { Self.chip("+ Add Set").frame(maxWidth: .infinity) }
+                // A column of your own on this exercise (the web's "+ Field").
+                if custom == nil && menu != nil {
+                    Button(action: nameField) { Self.chip("+ Field").frame(width: 96) }
+                        .accessibilityLabel("Add a custom field to \(exercise.name)")
+                }
             }
             .buttonStyle(.plain)
             .foregroundStyle(.primary)
             .padding(.top, 14)
+        }
+        .alert(custom == nil ? "Add a field" : "Custom field", isPresented: $naming) {
+            TextField("Side, incline, RPE…", text: $fieldName)
+            Button("Save") { tracker.setCustomName(exercise.exId, fieldName) }
+                .disabled(fieldName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            if custom != nil {
+                Button("Remove field", role: .destructive) { tracker.setCustomName(exercise.exId, "") }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(custom == nil ? "It gets its own column on \(exercise.name), to fill in for each set."
+                 : "Removing it clears what you typed in it.")
         }
         .padding(.horizontal, 16)
         .padding(.top, 14)
@@ -633,6 +661,17 @@ private struct ExerciseSection: View {
         // Just changed by the coach (or the web): a short glow, then it fades (#305).
         .background(Theme.moss.opacity(tracker.flashed.contains(exercise.exId) ? 0.18 : 0))
         .overlay(alignment: .bottom) { Rectangle().fill(Theme.bark.opacity(0.2)).frame(height: 1) }
+    }
+}
+
+private extension ExerciseSection {
+    static func chip(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 16))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 13)
+            .background(Theme.field, in: RoundedRectangle(cornerRadius: 10))
+            .contentShape(Rectangle())
     }
 }
 

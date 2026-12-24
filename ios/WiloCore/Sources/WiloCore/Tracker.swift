@@ -25,7 +25,7 @@ public func makeExercise(_ def: ExerciseDef, newId: () -> String = { "u-" + UUID
 
 /// The coach changed the workout you're on (#68, #145): merge the new plan into what you've logged (mergePlan).
 /// - Logged (done) sets stay as logged; the sets still to do come from the new plan. The plan's done flags are ignored.
-/// - Exercises match by exId. Your rename stays unless this change renamed it (`prevPlan`: the plan before).
+/// - Exercises match by exId. Your rename and your custom field stay unless this change set them (`prevPlan`: the plan before).
 /// - Your note, deletion and form videos stay; the cue is the plan's.
 /// - A started exercise the plan dropped keeps its logged sets, first. One you added ("u-") stays, at the end.
 public func mergePlan(_ current: [Exercise], plan: [ExerciseDef], prevPlan: [ExerciseDef] = []) -> [Exercise] {
@@ -37,11 +37,10 @@ public func mergePlan(_ current: [Exercise], plan: [ExerciseDef], prevPlan: [Exe
         used.insert(j)
         let old = current[j]
         let logged = old.sets.filter(\.done)
-        if let before = prevPlan.first(where: { $0.exId == fresh.exId }), before.name != fresh.name {
-            // the coach renamed it: keep fresh.name
-        } else {
-            fresh.name = old.name
-        }
+        let before = prevPlan.first { $0.exId == fresh.exId }
+        // The coach renamed it, or set its custom field: theirs. Otherwise yours stays.
+        if before == nil || before?.name == fresh.name { fresh.name = old.name }
+        if before == nil || before?.custom_name == fresh.custom_name { fresh.custom_name = old.custom_name ?? (before == nil ? fresh.custom_name : nil) }
         fresh.note = old.note.isEmpty ? fresh.note : old.note
         fresh.removed = old.removed
         fresh.media = old.media

@@ -148,7 +148,7 @@ struct ChatSheet: View {
             VStack(spacing: 8) {
                 Text("How's Wilo doing?").font(.subheadline).foregroundStyle(.secondary)
                 HStack(spacing: 8) {
-                    ForEach([("bad", "Bad"), ("good", "Good"), ("great", "Great")], id: \.0) { r in
+                    ForEach([("bad", "Bad"), ("fine", "Fine"), ("good", "Good")], id: \.0) { r in
                         Button(r.1) { chat.rate(r.0) }
                             .buttonStyle(.bordered).buttonBorderShape(.capsule).tint(Theme.moss)
                     }
@@ -235,7 +235,7 @@ private struct Thinking: View {
         TimelineView(.periodic(from: .now, by: 1)) { ctx in
             HStack(spacing: 8) {
                 ProgressView()
-                Text(ctx.date.timeIntervalSince(start) > 12 ? "Still thinking (the server may be waking up)…" : "Thinking…")
+                Text(ctx.date.timeIntervalSince(start) > 12 ? "Still thinking…" : "Thinking…")
                     .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 14).padding(.vertical, 10)

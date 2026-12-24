@@ -79,6 +79,30 @@
       "fields": {"x1": {"note": "left shoulder", "cue": "pause at the chest"}}
     },
     {
+      "name": "a custom field you added stays when the coach changes something else",
+      "current": [{"exId": "x1", "name": "Bench", "sets": 3, "custom_name": "Side"}],
+      "plan": [{"exId": "x1", "name": "Bench", "sets": 4}],
+      "prevPlan": [{"exId": "x1", "name": "Bench", "sets": 3}],
+      "expect": ["x1:Bench:0/4"],
+      "fields": {"x1": {"custom_name": "Side"}}
+    },
+    {
+      "name": "a custom field the coach changes is the coach's",
+      "current": [{"exId": "x1", "name": "Bench", "sets": 3, "custom_name": "Side"}],
+      "plan": [{"exId": "x1", "name": "Bench", "sets": 3, "custom_name": "RPE"}],
+      "prevPlan": [{"exId": "x1", "name": "Bench", "sets": 3}],
+      "expect": ["x1:Bench:0/3"],
+      "fields": {"x1": {"custom_name": "RPE"}}
+    },
+    {
+      "name": "a custom field the coach adds shows with no earlier plan to compare",
+      "current": [{"exId": "x1", "name": "Bench", "sets": 3}],
+      "plan": [{"exId": "x1", "name": "Bench", "sets": 3, "custom_name": "RPE"}],
+      "prevPlan": [],
+      "expect": ["x1:Bench:0/3"],
+      "fields": {"x1": {"custom_name": "RPE"}}
+    },
+    {
       "name": "a timed exercise takes its seconds from the plan",
       "current": [{"exId": "x1", "name": "Dead hang", "target": {"duration_sec": [30, 45]}, "sets": [{"reps": 40, "done": true}, {}]}],
       "plan": [{"exId": "x1", "name": "Dead hang", "target": {"duration_sec": [45, 60]}, "sets": 3}],

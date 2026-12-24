@@ -470,8 +470,10 @@
       const logged = old.sets.filter(s => s.done);
       const before = prevPlan.find(p => p.exId === fresh.exId);
       const name = before && before.name !== fresh.name ? fresh.name : old.name;
+      const custom_name = before && (before.custom_name || null) !== fresh.custom_name ? fresh.custom_name
+        : old.custom_name || (before ? null : fresh.custom_name);
       // The coach's plan sets the cue; your note and your deletion stay (#100).
-      return { ...fresh, instanceId: old.instanceId, name, note: old.note || fresh.note, removed: old.removed,
+      return { ...fresh, instanceId: old.instanceId, name, custom_name, note: old.note || fresh.note, removed: old.removed,
                media: old.media || [], sets: [...logged, ...fresh.sets.slice(logged.length)] };
     });
     const rest = current.filter(x => !used.has(x));
