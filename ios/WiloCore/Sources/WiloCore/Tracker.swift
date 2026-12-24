@@ -244,6 +244,29 @@ public func isAhead(day: String?, today: String, exercises: [Exercise]) -> Bool 
     return day.prefix(10) > today.prefix(10) && !exercises.contains { $0.sets.contains(where: \.done) }
 }
 
+// MARK: A new day
+
+/// No set logged for this long, and a workout from an earlier day is over (training past midnight isn't).
+public let quietAfter: TimeInterval = 4 * 3600
+
+/// Whether an unfinished workout was left open: its day has passed and nothing was logged for a while. A workout
+/// belongs to its day.
+public func leftOpen(day: String?, today: String, lastLogged: Date?, now: Date = Date()) -> Bool {
+    guard let day, day.count >= 10, day.prefix(10) < today.prefix(10) else { return false }
+    return lastLogged.map { now.timeIntervalSince($0) >= quietAfter } ?? true
+}
+
+/// The next planned workout after today, to offer on a day with none.
+public func nextPlanned(_ workouts: [Workout], today: String) -> Workout? {
+    timeline(workouts).first { $0.status == "planned" && dayKey($0) > today }
+}
+
+/// The latest planned workout you didn't get to, from the last week.
+public func missed(_ workouts: [Workout], today: String) -> Workout? {
+    guard let d = dayDate(today), let from = gregorian(.current).date(byAdding: .day, value: -7, to: d) else { return nil }
+    return timeline(workouts).last { $0.status == "planned" && dayKey($0) < today && dayKey($0) >= pickedDay(from) }
+}
+
 private func parseISODate(_ s: String) -> Date? {
     let f = ISO8601DateFormatter()
     f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

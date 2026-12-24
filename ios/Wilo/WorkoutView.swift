@@ -65,7 +65,8 @@ struct WorkoutView: View {
         .onChange(of: phase) { _, now in if now == .active { jump += 1 } }
         // Chat-first (#222): a day with nothing on it opens with Wilo's chat, full, Wilo speaking first.
         .onChange(of: tracker.loaded) { _, loaded in
-            if loaded && tracker.current == nil && chat.waitlist == nil && !chatting {
+            // Not over a workout you could do today instead.
+            if loaded && tracker.current == nil && tracker.offers.isEmpty && chat.waitlist == nil && !chatting {
                 chat.refreshDay()
                 chat.greeting = chat.log.messages.isEmpty
                 openChat(.tall)
@@ -194,13 +195,9 @@ struct WorkoutView: View {
             }
             }
         } else if tracker.loaded {
-            ContentUnavailableView {
-                Label("No workout today", systemImage: "figure.walk")
-            } description: {
-                Text("Ask Wilo to plan one.")
-            } actions: {
-                Button("Ask Wilo") { chat.greeting = chat.log.messages.isEmpty; openChat(.tall) }
-                    .buttonStyle(.borderedProminent).tint(Theme.moss)
+            ScrollView {
+                EmptyDay { chat.greeting = chat.log.messages.isEmpty; openChat(.tall) }
+                    .containerRelativeFrame(.vertical)
             }
         } else {
             VStack(spacing: 12) {
@@ -466,6 +463,48 @@ private struct Shown: Identifiable {
 
     static func rows(_ exercises: [Exercise]) -> [Shown] {
         exercises.indices.filter { !exercises[$0].removed }.map { Shown(index: $0, exercise: exercises[$0]) }
+    }
+}
+
+/// Today with no workout: the one you missed and the next one, to do today instead, or ask Wilo for one.
+private struct EmptyDay: View {
+    @Environment(TrackerModel.self) private var tracker
+    @State private var moving: String?
+    let ask: () -> Void
+
+    var body: some View {
+        let today = TrackerModel.today()
+        VStack(spacing: 14) {
+            Image(systemName: "figure.walk").font(.system(size: 44)).foregroundStyle(Theme.bark)
+            // Never reached Wilo yet: don't claim there's nothing.
+            Text(tracker.fetched ? "Nothing planned today" : "Can't reach Wilo").font(.system(size: 22, weight: .semibold))
+            ForEach(tracker.offers) { w in
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(w.name ?? "Workout").font(.system(size: 17, weight: .semibold)).foregroundStyle(Theme.moss)
+                        Text((dayKey(w) < today ? "Missed " : "Next: ") + dayLabel(dayKey(w), today: today))
+                            .font(.system(size: 13)).foregroundStyle(Theme.bark)
+                    }
+                    Spacer(minLength: 8)
+                    Button {
+                        moving = w.docId
+                        Task { await tracker.doToday(w); moving = nil }
+                    } label: {
+                        Text("Do it today").opacity(moving == w.docId ? 0 : 1)
+                            .overlay { if moving == w.docId { ProgressView() } }
+                    }
+                    .buttonStyle(.borderedProminent).tint(Theme.moss)
+                    .disabled(moving != nil)
+                    .accessibilityLabel("Do \(w.name ?? "Workout") today")
+                }
+                .padding(14)
+                .background(Theme.field, in: RoundedRectangle(cornerRadius: 14))
+            }
+            Button("Ask Wilo to plan one", action: ask)
+                .buttonStyle(.bordered).tint(Theme.moss)
+                .padding(.top, 4)
+        }
+        .padding(.horizontal, 20)
     }
 }
 

@@ -26,6 +26,8 @@ final class TrackerModel {
         var isActive: Bool { active == true && !finished }
         /// The exercise you're at (exId): the last one you ticked, or the one a skip put in front. Decides the next set.
         var at: String?
+        /// The last change made here, so a workout left open can be told from one still going past midnight.
+        var touched: Date?
         var next: (exercise: Int, set: Int)? { nextSet(exercises, at: at) }
         /// The log as the server last had it (loaded or saved). The phone has unsent edits only when `exercises`
         /// differs from it; otherwise the server's copy wins, so what you log on the web shows here too. Kept in the
@@ -35,6 +37,7 @@ final class TrackerModel {
         /// based on an older copy (409 stale) instead of overwriting someone else's edits.
         var base: String?
         var unsent: Bool { sent != nil && exercises != sent }
+        var anyDone: Bool { exercises.contains { $0.sets.contains(where: \.done) } }
     }
 
     private(set) var current: Current? { didSet { if current != oldValue { updatePRs() } } }
@@ -191,6 +194,8 @@ final class TrackerModel {
     init(session: Session) {
         self.session = session
         current = Self.readDraft()
+        // Yesterday's workout, done or never started, isn't today's: don't show it while the workouts load.
+        if let c = current, !c.unsent, Self.isEarlier(c), c.finished || !(c.isActive || c.anyDone) { load(nil) }
         LiveActivity.sync(current)   // bring the lock screen card back after a restart or an update
     }
 
@@ -350,7 +355,7 @@ final class TrackerModel {
 
     func apply(_ workouts: [Workout]) {
         self.workouts = workouts
-        defer { loadRecords() }   // the workout from the draft, on the first fetch
+        defer { loadRecords(); closeLeftOpen() }   // records: the workout from the draft, on the first fetch
         let today = todaysWorkout(workouts, today: Self.today())
         guard var c = current else {
             load(today)
@@ -363,12 +368,22 @@ final class TrackerModel {
             if !c.exercises.contains(where: { $0.sets.contains(where: \.done) }) || today != nil { load(today) }
             return
         }
-        let anyDone = c.exercises.contains { $0.sets.contains(where: \.done) }
-        let earlier = (c.assignedFor ?? "").prefix(10) < Self.today()
-        // A new day, or this one is finished and today has another: open today's.
-        if !browsing, let today, today.docId != c.docId, c.finished || (earlier && !anyDone) || w.status == "done" {
+        // This one is finished and today has another: open today's.
+        if !browsing, let today, today.docId != c.docId, c.finished || w.status == "done" {
             load(today)
             return
+        }
+        // A new day opens on today, with a workout or not: an earlier day's goes, unless you're still at it (training
+        // past midnight). ‹ › still finds it.
+        if !browsing, Self.isEarlier(c) {
+            let over = leftOpen(day: c.assignedFor, today: Self.today(), lastLogged: lastLogged(c, w))
+            if c.finished || w.status == "done" || (over && !c.anyDone) || !(c.isActive || c.anyDone) {
+                if c.unsent && c.anyDone { Task { try? await save(c, status: "done") } }   // a note typed after Finish
+                restUntil = nil
+                load(today)
+                return
+            }
+            if over { closeOnScreen(c, last: lastLogged(c, w)) ; return }
         }
         // It's for a later day now (you, the coach or the web moved it) and nothing is ticked: today's screen lets it go,
         // Start tapped or not. ‹ › still finds it.
@@ -410,6 +425,75 @@ final class TrackerModel {
         }
         c.plan = w.exercises
         if c != current { current = c; writeDraft() } else if !browsing { LiveActivity.sync(c, restUntil: restUntil) }
+    }
+
+    // MARK: A new day
+
+    private static func isEarlier(_ c: Current) -> Bool {
+        guard let day = c.assignedFor, day.count >= 10 else { return false }
+        return day.prefix(10) < today()
+    }
+
+    /// When a set was last logged, here or anywhere else.
+    private func lastLogged(_ c: Current, _ w: Workout) -> Date? {
+        [c.touched, c.startedAt, Self.date(w.updatedAt)].compactMap { $0 }.max()
+    }
+
+    /// Being closed right now, so a second refresh doesn't close them again.
+    private var closing: Set<String> = []
+
+    /// The workout on screen was left open on an earlier day: done, with the sets you ticked, at the time of the last
+    /// one. It stays on screen if that can't be saved; the next refresh tries again.
+    private func closeOnScreen(_ c: Current, last: Date?) {
+        guard closing.insert(c.docId).inserted else { return }
+        saveTask?.cancel()
+        Task {
+            defer { closing.remove(c.docId) }
+            var c = c
+            c.finishedAt = c.finishedAt ?? last
+            guard (try? await save(c, status: "done")) != nil else { return }
+            closed(c.docId, as: "done")
+            guard current?.docId == c.docId, !browsing else { return }
+            restUntil = nil
+            load(todaysWorkout(workouts, today: Self.today()))
+        }
+    }
+
+    /// Others left open on earlier days (logged on the web, or before this app closed them): done if a set was ticked,
+    /// else planned again, as one you didn't get to. A copy someone changed meanwhile is refused (409) and left alone.
+    private func closeLeftOpen() {
+        for w in workouts where w.status == "in progress" && w.docId != current?.docId
+            && leftOpen(day: w.assignedFor, today: Self.today(), lastLogged: Self.date(w.updatedAt) ?? Self.date(w.startedAt)) {
+            let c = make(w), status = c.anyDone ? "done" : "planned"
+            if !c.anyDone && w.exercises.isEmpty { continue }   // no plan to go back to
+            guard closing.insert(w.docId).inserted else { continue }
+            Task {
+                defer { closing.remove(w.docId) }
+                let saved: Void? = try? await {
+                    _ = try await session.api.save(.init(
+                        docId: w.docId, log: c.exercises, logBase: c.logBase, status: status,
+                        finishedAt: status == "done" ? (Self.date(w.updatedAt) ?? Date()) : nil, baseUpdatedAt: w.updatedAt))
+                }()
+                if saved != nil { closed(w.docId, as: status) }
+            }
+        }
+    }
+
+    private func closed(_ docId: String, as status: String) {
+        if let i = workouts.firstIndex(where: { $0.docId == docId }) { workouts[i].status = status }
+    }
+
+    /// On a day with no workout: the one you missed this week and the next one planned, to do today instead.
+    var offers: [Workout] {
+        guard current == nil else { return [] }
+        return [missed(workouts, today: Self.today()), nextPlanned(workouts, today: Self.today())].compactMap { $0 }
+    }
+
+    /// Moves one to today and opens it.
+    func doToday(_ w: Workout) async {
+        if let error = await reschedule(w.docId, to: Self.today()) { return setStatus(error, error: true) }
+        await goToday()
+        setStatus("Moved to today")
     }
 
     private func load(_ w: Workout?) {
@@ -569,6 +653,7 @@ final class TrackerModel {
         guard var c = current else { return }
         change(&c)
         guard c != current else { return }
+        c.touched = Date()
         current = c
         changed()
     }

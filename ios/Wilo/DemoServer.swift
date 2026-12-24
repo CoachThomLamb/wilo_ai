@@ -75,9 +75,17 @@ final class DemoServer: URLProtocol, @unchecked Sendable {
 
     /// `-demoNext`: a workout planned for tomorrow too, to reschedule onto an occupied day.
     private static var next: [[String: Any]] {
-        guard ProcessInfo.processInfo.arguments.contains("-demoNext") else { return [] }
+        let args = ProcessInfo.processInfo.arguments
+        // `-demoLeftOpen`: one started two days ago and never finished, a set ticked.
+        let old = localDay(Calendar.current.date(byAdding: .day, value: -2, to: Date())!)
+        let sets: [[String: Any]] = [["lbs": 95, "reps": 8, "done": true], ["lbs": 95, "reps": 8]]
+        let open: [[String: Any]] = !args.contains("-demoLeftOpen") ? [] : [
+            ["docId": "demo-open", "name": "Shoulders", "status": "in progress", "assignedFor": old, "startedAt": old + "T17:00:00Z",
+             "updatedAt": old + "T17:30:00Z", "exercises": [["exId": "s1", "name": "Shoulder press", "sets": sets.map { ["lbs": $0["lbs"]!, "reps": 8] }]],
+             "log": [["exId": "s1", "name": "Shoulder press", "sets": sets]]]]
+        guard args.contains("-demoNext") else { return open }
         let day = Calendar.current.date(byAdding: .day, value: 1, to: Date())!
-        return [["docId": "demo-next", "name": "Upper body", "status": "planned", "assignedFor": localDay(day), "log": [],
+        return open + [["docId": "demo-next", "name": "Upper body", "status": "planned", "assignedFor": localDay(day), "log": [],
                  "exercises": [["exId": "n1", "name": "Overhead press", "sets": [["lbs": 95, "reps": 8], ["lbs": 95, "reps": 8]]]]]]
     }
 
